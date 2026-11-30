@@ -6462,12 +6462,29 @@
   }
 
   function openRelogin(a) {
-    var pass = input('password', '', '平台密码（不落盘）');
+    var pass = input('password', '', '平台密码（只用于换会话）');
     var msg = el('span', 'hint-text', '');
+    /* 记住密码：默认关。打开会在**本机**保存一份混淆后的密文，
+       会话过期时自动重登；换机器/删掉 data/.vault-key 就解不开了。 */
+    var remember = el('input');
+    remember.type = 'checkbox';
+    remember.checked = !!a.auto_login;
+    var remWrap = el('label', 'switch');
+    remWrap.appendChild(remember);
+    remWrap.appendChild(el('span', '', '记住密码（会话过期自动重登）'));
+
     var submit = btn('登录', 'btn-primary', function () {
       submit.disabled = true;
-      post('/api/accounts/' + a.id + '/login', { password: pass.value }).then(function (r) {
-        toast('登录成功');
+      var password = pass.value;
+      post('/api/accounts/' + a.id + '/login', { password: password }).then(function () {
+        if (!remember.checked) {
+          return post('/api/accounts/' + a.id + '/auto-login', { enabled: false });
+        }
+        return post('/api/accounts/' + a.id + '/auto-login', {
+          enabled: true, password: password
+        });
+      }).then(function () {
+        toast(remember.checked ? '登录成功，已记住密码（本机混淆保存）' : '登录成功');
         closeInspector();
         renderPage();
       }).catch(function (e) {
@@ -6478,6 +6495,12 @@
     body.appendChild(el('p', 'env-note',
       '平台密码只在登录那一刻使用，换完 cookie 就丢；这里不会保存它。'));
     body.appendChild(fieldWrap('平台密码', pass, '账号 ' + (a.display || a.username)));
+    var remField = el('div', 'field field-wide');
+    remField.appendChild(remWrap);
+    body.appendChild(remField);
+    body.appendChild(el('p', 'hint-text',
+      '记住密码 = 在本机保存一份混淆后的密文（data/.vault-key 是钥匙）。'
+      + '能防误传数据库/截图，防不住有本机读权限的人；换机器就解不开，需要重输。'));
     body.appendChild(actionRow([submit, msg]));
     body.appendChild(hintBlock([
       '这个平台的登录会弹验证码？用「验证码登录」：先自动识别图片码，识别不出再把图给你输入。',

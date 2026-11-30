@@ -565,6 +565,18 @@ class ConsoleHandler(BaseHTTPRequestHandler):
                     return self._json(200, self.service.login_account(
                         viewer, account_id, str(payload.get("password") or "")
                     ))
+                if parts[1] == "auto-login":
+                    # 打开/关闭「记住密码」：打开时必须当场登录成功才保存
+                    payload = self._body_json()
+                    if not isinstance(payload, dict):
+                        raise ConsoleError(
+                            "请求体必须是 JSON 对象", kind="bad_request", status=400
+                        )
+                    return self._json(200, self.service.set_auto_login(
+                        viewer, account_id,
+                        enabled=bool(payload.get("enabled")),
+                        password=str(payload.get("password") or ""),
+                    ))
                 if parts[1] == "session":
                     # 粘贴会话登录：用户在自己浏览器登好，把 Cookie 整行粘过来
                     payload = self._body_json()

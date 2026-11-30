@@ -435,6 +435,7 @@ POST_CASES: list[tuple[str, dict[str, Any], set[int], str | None, bool]] = [
     # 粘贴会话：平台不存在 → 404；缺 jwt 这类关键项 → 400（拿不到会话就别试）
     ("/api/platforms/ghost/session", {"cookie": "a=1"}, {404}, "unknown_platform", True),
     ("/api/accounts/999/session", {"cookie": "a=1"}, {404}, "not_found", True),
+    ("/api/accounts/999/auto-login", {"enabled": False}, {404}, "not_found", True),
     # 交互式登录：平台不在已核实清单里 → 501 not_supported（不是 500）
     ("/api/accounts/login/start",
      {"platform": FAKE, "username": "u", "password": "p"},

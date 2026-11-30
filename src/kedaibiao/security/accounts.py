@@ -52,6 +52,8 @@ class PlatformAccount:
     last_login_at: str | None = None
     last_login_ok: bool | None = None
     last_login_note: str = ""
+    #: 是否「记住密码」（勾选后会话过期可自动重登）。**默认关**。
+    auto_login: bool = False
 
     @property
     def display(self) -> str:
@@ -83,6 +85,7 @@ class PlatformAccount:
             "last_login_at": self.last_login_at,
             "last_login_ok": self.last_login_ok,
             "last_login_note": self.last_login_note,
+            "auto_login": bool(self.auto_login),
         }
 
 
@@ -118,11 +121,28 @@ class AccountStore(SqliteStore):
         旧库里可能已经有重复（用户反复点「新增」失败留下的），所以顺序是
         **先去重，再建唯一索引** —— 反过来会直接建索引失败。
         """
+        self._ensure_columns()
         self._dedupe()
         self._conn.execute(
             "CREATE UNIQUE INDEX IF NOT EXISTS idx_accounts_unique "
             "ON platform_accounts(owner_id, platform, username) WHERE username != ''"
         )
+
+    #: 后加的列：(名字, 声明)。老库靠 ALTER TABLE 补，避免用户升级后打不开。
+    _EXTRA_COLUMNS = (
+        ("secret", "TEXT NOT NULL DEFAULT ''"),
+        ("auto_login", "INTEGER NOT NULL DEFAULT 0"),
+    )
+
+    def _ensure_columns(self) -> None:
+        rows = self.fetchall("PRAGMA table_info(platform_accounts)")
+        have = {str(r["name"]) for r in rows}
+        for name, ddl in self._EXTRA_COLUMNS:
+            if name in have:
+                continue
+            with self.cursor() as cur:
+                cur.execute(f"ALTER TABLE platform_accounts ADD COLUMN {name} {ddl}")
+            log.info("账号表补列：%s", name)
 
     def _dedupe(self) -> int:
         """保留每个 (归属, 平台, 用户名) 最早的一条，删掉其余；返回删除数。
@@ -319,6 +339,21 @@ class AccountStore(SqliteStore):
             str(account.cookie_path(session_dir)),
         )
 
+    def set_auto_login(
+        self, account_id: int, *, secret: str | None, enabled: bool
+    ) -> PlatformAccount | None:
+        """写入/清除「记住的密码」（密文由调用方加密，本层只管存取）。"""
+        self.execute(
+            "UPDATE platform_accounts SET secret=?, auto_login=? WHERE id=?",
+            (secret or "", 1 if enabled else 0, account_id),
+        )
+        return self.get(account_id)
+
+    def login_secret(self, account_id: int) -> str:
+        """取该账号记住的密码**密文**（空串 = 没记）。"""
+        row = self.fetchone("SELECT secret FROM platform_accounts WHERE id=?", (account_id,))
+        return str(row["secret"] or "") if row else ""
+
     def record_login(self, account_id: int, *, ok: bool, note: str = "") -> None:
         self.execute(
             """UPDATE platform_accounts
@@ -352,6 +387,10 @@ class AccountStore(SqliteStore):
         if row is None:
             return None
         ok = row["last_login_ok"]
+        # sqlite3.Row 的 `in` 判的是**值**不是列名，所以先取列名集合；
+        # 老库可能还没补 auto_login 列。
+        columns = set(row.keys())
+        auto_login = bool(row["auto_login"]) if "auto_login" in columns else False
         return PlatformAccount(
             id=int(row["id"]),
             owner_id=int(row["owner_id"]),
@@ -363,4 +402,5 @@ class AccountStore(SqliteStore):
             last_login_at=row["last_login_at"],
             last_login_ok=None if ok is None else bool(ok),
             last_login_note=row["last_login_note"] or "",
+            auto_login=auto_login,
         )

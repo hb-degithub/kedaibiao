@@ -1479,6 +1479,20 @@ class ConsoleService:
                         kind=PLATFORM_ERROR, status=502,
                     ) from exc
                 if not logged_in:
+                    # 会话失效：如果用户勾了「记住密码」，先用它自动重登一次
+                    account = self._with_accounts(
+                        lambda st: st.active_for(
+                            viewer.user_id if (viewer and viewer.authenticated) else 0,
+                            platform,
+                        )
+                    )
+                    if (
+                        account is not None
+                        and self._auto_login(account)
+                        and await adapter.refresh_session(creds)
+                    ):
+                        logged_in = True
+                if not logged_in:
                     # 平台自己知道为什么失效（例如东软：刷新令牌也过期）——
                     # 带上原因，用户才知道该去「账号」页重登，而不是去改密码。
                     note = str(getattr(adapter, "last_session_error", "") or "").strip()
@@ -2061,6 +2075,83 @@ class ConsoleService:
                 except Exception:  # noqa: BLE001
                     log.debug("关闭适配器失败", exc_info=True)
             runtime.close()
+
+    # -- 记住密码（本机混淆保存）：会话过期时自动重登 ----------------------
+
+    def _vault_key(self) -> bytes:
+        from kedaibiao.security.vault import load_or_create_key
+
+        return load_or_create_key(Path(self.root) / "data")
+
+    def set_auto_login(
+        self, viewer: Viewer, account_id: int, *,
+        enabled: bool, password: str = "",
+    ) -> dict[str, Any]:
+        """打开/关闭「记住密码」。
+
+        打开时**必须当场登录一次成功**才保存 —— 否则等于存了一个错密码，
+        下次会话过期时会静默失败，用户还以为自己开着自动重登。
+
+        保存的是**本机混淆后的密文**（见 :mod:`kedaibiao.security.vault`）：
+        能防误传数据库/截图，防不住有本机读权限的人。控制台默认关闭。
+        """
+        from kedaibiao.security.vault import VaultError, decrypt, encrypt
+
+        account = self._require_account(viewer, account_id)
+        if not enabled:
+            self._with_accounts(
+                lambda st: st.set_auto_login(account.id, secret=None, enabled=False)
+            )
+            return {"auto_login": False, "note": "已关闭记住密码，密文已清除"}
+
+        secret = password
+        if not secret:
+            stored = self._with_accounts(lambda st: st.login_secret(account.id))
+            if stored:
+                try:
+                    secret = decrypt(self._vault_key(), stored)
+                except VaultError:
+                    secret = ""
+        if not secret:
+            raise ConsoleError(
+                "打开自动重登需要输入一次平台密码", kind="bad_request", status=400
+            )
+
+        ok, note = self._login_account(account, secret)
+        self._with_accounts(lambda st: st.record_login(account.id, ok=ok, note=note))
+        if not ok:
+            raise ConsoleError(
+                f"登录没过，密码没保存：{note or '平台拒绝'}",
+                kind=PLATFORM_ERROR, status=502,
+            )
+        token = encrypt(self._vault_key(), secret)
+        self._with_accounts(
+            lambda st: st.set_auto_login(account.id, secret=token, enabled=True)
+        )
+        return {
+            "auto_login": True,
+            "note": "已记住（本机混淆保存），会话过期会自动重登",
+        }
+
+    def _auto_login(self, account: PlatformAccount) -> bool:
+        """用记住的密码重登一次；没开自动重登或解不开就返回 False。"""
+        from kedaibiao.security.vault import VaultError, decrypt
+
+        if not account.auto_login:
+            return False
+        stored = self._with_accounts(lambda st: st.login_secret(account.id))
+        if not stored:
+            return False
+        try:
+            secret = decrypt(self._vault_key(), stored)
+        except VaultError as exc:
+            log.warning("自动重登失败：记住的密码解不开（%s）", exc)
+            return False
+        ok, note = self._login_account(account, secret)
+        self._with_accounts(
+            lambda st: st.record_login(account.id, ok=ok, note=note or "会话过期后自动重登")
+        )
+        return ok
 
     def update_account(
         self, viewer: Viewer, account_id: int, *,
@@ -5332,6 +5423,18 @@ class ConsoleService:
                 if asyncio.run(adapter.refresh_session(credentials)):
                     self._job_log(job_id, "ok", "✓ 会话就绪")
                     return
+                # 勾了「记住密码」就自动重登一次，成功则继续跑
+                platform = str(getattr(adapter, "name", "") or "")
+                account = (
+                    self._with_accounts(
+                        lambda st, _p=platform: st.active_any(_p)
+                    ) if platform else None
+                )
+                if account is not None and self._auto_login(account):
+                    self._job_log(job_id, "info", "↻ 会话失效，已用记住的密码自动重登")
+                    if asyncio.run(adapter.refresh_session(credentials)):
+                        self._job_log(job_id, "ok", "✓ 会话就绪")
+                        return
                 raise RuntimeError("登录失败：请到「账号」页重新登录一次")
             except Exception as exc:  # noqa: BLE001 - 分类后再决定重试还是上抛
                 transient = self._is_transient_network_error(exc)
