@@ -350,6 +350,16 @@ def _confidence_text(value: Any) -> str:
 MAX_OVERRIDE_TEXT = 8000
 
 
+def _cookie_names(header: str) -> list[str]:
+    """从 ``a=1; b=2`` 里取名字（只用于回显「存了哪几项」，不返回值）。"""
+    names: list[str] = []
+    for part in (header or "").split(";"):
+        name, sep, _ = part.strip().partition("=")
+        if sep and name:
+            names.append(name.strip())
+    return names
+
+
 def _normalise_answer_overrides(raw: Any) -> list[dict[str, Any]] | None:
     """校验控制台传来的人工答案覆盖，形状不对直接 400。
 
@@ -1926,6 +1936,131 @@ class ConsoleService:
             )
         fresh = self._with_accounts(lambda st: st.get(account.id))
         return (fresh or account).public()
+
+    # -- 「粘贴会话」登录（用户自己登，我们只存会话）---------------------
+
+    def session_login_info(self, platform: str) -> dict[str, Any]:
+        """告诉前端：这个平台该去哪儿登录、粘贴什么、缺什么算没登好。"""
+        from kedaibiao.browser.capture import (
+            LOGIN_URLS,
+            REQUIRED_COOKIES,
+            TOKEN_COOKIE_NAMES,
+        )
+
+        scope = self._check_platform(platform)
+        return {
+            "platform": scope,
+            "login_url": LOGIN_URLS.get(scope, ""),
+            "token_cookie": TOKEN_COOKIE_NAMES.get(scope, ""),
+            "required": list(REQUIRED_COOKIES.get(scope, ())),
+            "steps": [
+                "点上面的「打开平台登录」——在**你自己的浏览器**里登录（验证码/滑块/短信都在你那边过）",
+                "登录成功后按 F12 打开开发者工具 → Network",
+                "随便点一个请求，复制请求头里的 `Cookie:` 整行",
+                "粘到下面，点「验证并保存」——会用这个会话真打一次只读接口，通了才保存",
+            ],
+        }
+
+    def import_session(
+        self,
+        viewer: Viewer,
+        platform: str = "",
+        cookie_text: str = "",
+        *,
+        account_id: int | None = None,
+    ) -> dict[str, Any]:
+        """把用户粘贴的会话存成该账号的登录态，并**真打一次接口**验证。
+
+        为什么要验证：未登录的登录页也会下发匿名 cookie（例如 pinco 的
+        ``csrfToken``），只看「有没有关键项」会把匿名会话当成登录成功，
+        用户以为成了，一读数据就 403。所以存盘之后必须真调一个受保护接口。
+        """
+        from kedaibiao.browser.capture import (
+            CaptureError,
+            missing_required,
+            normalize_session_input,
+            save_session_cookie,
+        )
+
+        if not viewer.authenticated:
+            raise ConsoleError("未登录", kind="unauthorized", status=401)
+        # 账号维度调用时可以不传平台：从账号上取，省得前端两处对不上
+        if not platform and account_id:
+            account0 = self._require_account(viewer, account_id)
+            platform = account0.platform
+        scope = self._check_platform(platform)
+        try:
+            header = normalize_session_input(scope, cookie_text)
+        except CaptureError as exc:
+            raise ConsoleError(str(exc), kind="bad_request", status=400) from exc
+
+        missing = missing_required(scope, header)
+        if missing:
+            raise ConsoleError(
+                f"缺少关键 cookie：{', '.join(missing)}。"
+                "请确认复制的是**已登录**状态下的整行 Cookie，而不是登录页的。",
+                kind="bad_request",
+                status=400,
+            )
+
+        account = (
+            self._require_account(viewer, account_id)
+            if account_id
+            else self._with_accounts(
+                lambda st: st.active_for(viewer.user_id, scope)
+            )
+        )
+        if account is None:
+            raise ConsoleError(
+                f"这个平台还没有绑定账号：先在账号页新增一个 {scope} 账号"
+                "（用户名随便填，反正登录态靠粘贴），再回来粘会话",
+                kind="no_credentials",
+                status=400,
+            )
+        settings = load_settings(root=self.root, environ=self.environ)
+        cookie_file = account.cookie_path(settings.session_dir)
+        save_session_cookie(str(cookie_file), header)
+
+        ok, note = self._verify_session(scope, str(cookie_file))
+        self._with_accounts(lambda st: st.record_login(account.id, ok=ok, note=note or "粘贴会话"))
+        if not ok:
+            raise ConsoleError(
+                f"会话验证没过：{note}。"
+                "常见原因：粘的是登录页的匿名 cookie、复制的不是整行、或者令牌已过期。",
+                kind="platform_error",
+                status=502,
+            )
+        fresh = self._with_accounts(lambda st: st.get(account.id)) or account
+        return {
+            "ok": True,
+            "account": fresh.public(),
+            "cookie_file": str(cookie_file),
+            "cookies": sorted(set(_cookie_names(header))),
+        }
+
+    @staticmethod
+    def _verify_session(platform: str, cookie_file: str) -> tuple[bool, str]:
+        """用落盘后的会话真打一次只读接口。返回 ``(ok, 失败原因)``。"""
+        runtime = build_runtime(root=".", cookie_file=cookie_file)
+        adapter: Any = None
+        try:
+            adapter = runtime.make_adapter(platform)
+            restore_adapter_session(adapter, cookie_file)
+            if not asyncio.run(adapter.is_logged_in()):
+                return False, "会话未被识别为已登录"
+            asyncio.run(adapter.list_courses())
+            return True, ""
+        except Exception as exc:  # noqa: BLE001 - 验证失败要原样告诉用户
+            if isinstance(exc, (TypeError, KeyError, AttributeError, ValueError)):
+                return False, "接口返回了非预期内容（很可能未登录，拿到的是登录页）"
+            return False, f"{type(exc).__name__}: {exc}"
+        finally:
+            if adapter is not None:
+                try:
+                    asyncio.run(adapter.close())
+                except Exception:  # noqa: BLE001
+                    log.debug("关闭适配器失败", exc_info=True)
+            runtime.close()
 
     def update_account(
         self, viewer: Viewer, account_id: int, *,

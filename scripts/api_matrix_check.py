@@ -385,6 +385,8 @@ GET_CASES: list[tuple[str, set[int], str | None, bool]] = [
     ("/api/platforms/" + FAKE + "/actions", {200}, None, True),
     ("/api/platforms/" + FAKE + "/logs", {200}, None, True),
     ("/api/platforms/" + FAKE + "/course-tree?course=c1", {200}, None, True),
+    ("/api/platforms/" + FAKE + "/session/login-info", {200}, None, True),
+    ("/api/platforms/ghost/session/login-info", {404}, "unknown_platform", True),
     ("/api/platforms/ghost/actions", {404}, "unknown_platform", True),
     ("/api/platforms/ghost/logs", {404}, "unknown_platform", True),
     ("/api/platforms/ghost/course-tree?course=x", {404}, "unknown_platform", True),
@@ -430,6 +432,9 @@ POST_CASES: list[tuple[str, dict[str, Any], set[int], str | None, bool]] = [
     ("/api/accounts", {"platform": "ghost", "username": "u"}, {404}, "unknown_platform", True),
     ("/api/accounts/999/activate", {}, {404}, "not_found", True),
     ("/api/accounts/999/login", {"password": "x"}, {404}, "not_found", True),
+    # 粘贴会话：平台不存在 → 404；缺 jwt 这类关键项 → 400（拿不到会话就别试）
+    ("/api/platforms/ghost/session", {"cookie": "a=1"}, {404}, "unknown_platform", True),
+    ("/api/accounts/999/session", {"cookie": "a=1"}, {404}, "not_found", True),
     # 交互式登录：平台不在已核实清单里 → 501 not_supported（不是 500）
     ("/api/accounts/login/start",
      {"platform": FAKE, "username": "u", "password": "p"},

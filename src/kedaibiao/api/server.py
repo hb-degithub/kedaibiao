@@ -379,6 +379,8 @@ class ConsoleHandler(BaseHTTPRequestHandler):
 
         if path.startswith("/api/platforms/"):
             parts = path[len("/api/platforms/") :].split("/")
+            if len(parts) == 3 and parts[1] == "session" and parts[2] == "login-info":
+                return self._json(200, svc.session_login_info(parts[0]))
             if len(parts) == 2 and parts[1] == "logs" and parts[0]:
                 return self._json(200, svc.platform_logs(
                     parts[0], limit=self._int_param("limit", 200)
@@ -480,6 +482,20 @@ class ConsoleHandler(BaseHTTPRequestHandler):
                 password=str(payload.get("password") or ""),
             ))
 
+        # -- 粘贴会话（用户自己登，我们只存会话） --
+        if path.startswith("/api/platforms/") and path.endswith("/session"):
+            name = path[len("/api/platforms/") : -len("/session")].strip("/")
+            if name and "/" not in name:
+                payload = self._body_json()
+                if not isinstance(payload, dict):
+                    raise ConsoleError(
+                        "请求体必须是 JSON 对象", kind="bad_request", status=400
+                    )
+                return self._json(200, self.service.import_session(
+                    viewer, name, str(payload.get("cookie") or ""),
+                    account_id=payload.get("account_id"),
+                ))
+
         # -- 交互式登录（验证码先自动过，不行再人工） --
         if path == "/api/accounts/login/start":
             payload = self._body_json()
@@ -548,6 +564,19 @@ class ConsoleHandler(BaseHTTPRequestHandler):
                         raise ConsoleError("请求体必须是 JSON 对象", kind="bad_request", status=400)
                     return self._json(200, self.service.login_account(
                         viewer, account_id, str(payload.get("password") or "")
+                    ))
+                if parts[1] == "session":
+                    # 粘贴会话登录：用户在自己浏览器登好，把 Cookie 整行粘过来
+                    payload = self._body_json()
+                    if not isinstance(payload, dict):
+                        raise ConsoleError(
+                            "请求体必须是 JSON 对象", kind="bad_request", status=400
+                        )
+                    return self._json(200, self.service.import_session(
+                        viewer,
+                        str(payload.get("platform") or ""),
+                        str(payload.get("cookie") or ""),
+                        account_id=account_id,
                     ))
                 if parts[1] == "update":
                     payload = self._body_json()

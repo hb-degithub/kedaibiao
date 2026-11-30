@@ -6248,6 +6248,7 @@
       actions: [
         btn('新增账号', 'btn-sm btn-primary', function () { openAddAccount(); }),
         btn('验证码登录', 'btn-sm', function () { openCaptchaLogin(); }),
+        btn('粘贴会话登录', 'btn-sm btn-primary', function () { openSessionLogin(); }),
         btn('刷新', 'btn-sm', function () { renderPage(); })
       ]
     }));
@@ -6558,6 +6559,89 @@
 
   /* 后端行为：先自动识别图片码（用已配的大模型），识别不出/码不对就把验证码
      图交回来，由人输入。这里只负责：开会话、轮询状态、把图与输入框摆出来。 */
+  /* ======================================== 粘贴会话登录（用户自己登，我们只存会话） */
+
+  /* 为什么留着这条路：有些平台（比如 U校园 的极验滑块）在无头环境里过不去。
+     让用户在自己浏览器里登好，把 Cookie 整行粘回来 —— 我们不接触密码，
+     也不碰验证码。存之前会**真打一次只读接口**验证，通了才算成功。 */
+  function openSessionLogin(prefill) {
+    prefill = prefill || {};
+    var platSel = el('select');
+    state.platforms.forEach(function (p) {
+      var o = el('option', '', (p.display_name || p.name) + '（' + p.name + '）');
+      o.value = p.name;
+      platSel.appendChild(o);
+    });
+    if (prefill.platform) { platSel.value = prefill.platform; }
+    else if (state.platform) { platSel.value = state.platform; }
+
+    var infoHost = el('div', '');
+    var msg = el('span', 'hint-text', '');
+    var cookieBox = el('textarea');
+    cookieBox.rows = 5;
+    cookieBox.className = 'input mono';
+    cookieBox.placeholder = 'a=1; b=2; jwt=eyJhbGciOi…（整行 Cookie）\n也可以只粘令牌，会按平台自动补成 jwt=<值>';
+
+    function loadInfo() {
+      clear(infoHost);
+      get('/api/platforms/' + encodeURIComponent(platSel.value) + '/session/login-info')
+        .then(function (info) {
+          var box = el('div', '');
+          if (info.login_url) {
+            var link = el('a', 'btn btn-sm', '打开平台登录 ↗');
+            link.href = info.login_url;
+            link.target = '_blank';
+            link.rel = 'noopener noreferrer';
+            box.appendChild(actionRow([link,
+              el('span', 'hint-text', '在**你自己的浏览器**里登录，验证码/滑块/短信都在你那边过')]));
+          }
+          (info.steps || []).forEach(function (step, i) {
+            box.appendChild(el('p', 'env-note', (i + 1) + '. ' + step));
+          });
+          if (info.required && info.required.length) {
+            box.appendChild(el('p', 'hint-text',
+              '这个平台必须有：' + info.required.join('、')
+              + (info.token_cookie ? '（也可以只粘 ' + info.token_cookie + ' 的值）' : '')));
+          }
+          infoHost.appendChild(box);
+        })
+        .catch(function (e) { infoHost.appendChild(el('p', 'env-note', describe(e))); });
+    }
+
+    var submit = btn('验证并保存', 'btn-primary', function () {
+      var text = cookieBox.value || '';
+      if (!text.trim()) { msg.textContent = '先把 Cookie 粘进来。'; return; }
+      submit.disabled = true;
+      msg.textContent = '正在用这个会话真打一次接口验证…';
+      var url = prefill.account_id
+        ? '/api/accounts/' + encodeURIComponent(prefill.account_id) + '/session'
+        : '/api/platforms/' + encodeURIComponent(platSel.value) + '/session';
+      post(url, { platform: platSel.value, cookie: text }).then(function (out) {
+        msg.textContent = '';
+        toast('会话验证通过并已保存：' + (out.cookies || []).join(', '));
+        closeInspector();
+        refreshAfterAccountChange();
+      }).catch(function (e) {
+        msg.textContent = describe(e);
+      }).then(function () { submit.disabled = false; });
+    });
+
+    platSel.addEventListener('change', loadInfo);
+
+    var body = el('div', '');
+    body.appendChild(fieldWrap('平台', platSel, ''));
+    body.appendChild(infoHost);
+    body.appendChild(fieldWrap('Cookie / 令牌', cookieBox, '只存在本机会话文件里，不进日志、不入库'));
+    body.appendChild(actionRow([submit, msg]));
+    body.appendChild(hintBlock([
+      '为什么要有这条路：有些平台的验证码（极验滑块）在无人值守环境里过不去，',
+      '与其硬闯，不如你在自己浏览器里登一次，把会话粘回来 —— 我们不接触密码，也不碰验证码。',
+      '保存前会用这个会话**真打一次只读接口**；通了才算成功，没通会告诉你缺什么。'
+    ]));
+    loadInfo();
+    openInspector({ title: '粘贴会话登录', sub: '用户自己登 → 粘回会话 → 验证通过才保存', body: body });
+  }
+
   function openCaptchaLogin(prefill) {
     prefill = prefill || {};
     var platSel = el('select');

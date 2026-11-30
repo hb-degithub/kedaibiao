@@ -160,3 +160,102 @@ def describe_cookies(cookies: list[Cookie]) -> list[dict[str, Any]]:
         }
         for c in cookies
     ]
+
+
+# --------------------------------------------------------------------------
+# 「用户自己登录 + 粘贴会话」这条路（2026-11-25 加）
+# --------------------------------------------------------------------------
+#
+# 为什么需要它：有些平台的登录验证码（极验滑块）在无头环境里过不去，或者
+# 平台会按设备风控。最稳的做法是让用户**在自己浏览器里登录**，然后把会话
+# 粘回来 —— 我们不接触密码，也不碰验证码。
+#
+# 用户粘过来的可能是三种东西，全部要能吃下：
+#   1. 整行 Cookie 头：``a=1; b=2; jwt=...``
+#   2. 只有令牌值（从 DevTools 里复制的那一长串）：要按平台补成 ``jwt=<值>``
+#   3. 带 ``Cookie:`` 前缀的整行（从请求头里直接复制的）
+
+#: 各平台的「登录入口」—— 给用户点开去登录用的。不是抓包地址。
+LOGIN_URLS: dict[str, str] = {
+    "chaoxing": "https://i.chaoxing.com/base",
+    "itest": "https://itestcloud.unipus.cn/",
+    "neusoft": "https://neusoft.yunxuetang.cn/",
+    "pigai": "https://www.pigai.org/",
+    "pinco": "https://pinco.seewo.com/student/workbench",
+    "unipus": "https://uai.unipus.cn/portal",
+}
+
+#: 只粘一个令牌值时，它对应的 cookie 名（平台要是不认识就要求整行）。
+TOKEN_COOKIE_NAMES: dict[str, str] = {
+    "unipus": "jwt",
+    "pinco": "csrfToken",
+    "chaoxing": "uf",
+    "itest": "SESSION",
+    "neusoft": "token",
+    "pigai": "PHPSESSID",
+}
+
+#: 需要用户特别留意/必须出现的 cookie 名（缺了等于没登录上）。
+REQUIRED_COOKIES: dict[str, tuple[str, ...]] = {
+    "unipus": ("jwt",),
+    "pinco": ("csrfToken",),
+}
+
+
+def normalize_session_input(platform: str, text: str) -> str:
+    """把用户粘进来的东西收敛成一行合法的 Cookie 头。
+
+    能吃下：``Cookie: a=1; b=2``、``a=1; b=2``、以及**只有令牌值**的情况
+    （按 :data:`TOKEN_COOKIE_NAMES` 补成 ``name=value``）。
+
+    Raises:
+        CaptureError: 空输入；只给了令牌值但该平台没有登记对应 cookie 名。
+    """
+    raw = (text or "").strip()
+    if not raw:
+        raise CaptureError("粘的内容是空的")
+    # 去掉「Cookie:」前缀与换行（从 DevTools 整段复制时常带上）
+    raw = raw.replace("\r", " ").replace("\n", " ")
+    if raw.lower().startswith("cookie:"):
+        raw = raw[len("cookie:"):].strip()
+
+    if "=" not in raw:
+        # 只给了令牌值
+        name = TOKEN_COOKIE_NAMES.get(platform)
+        if not name:
+            raise CaptureError(
+                f"{platform} 不接受单个令牌，请粘贴整行 Cookie（形如 'a=1; b=2'）"
+            )
+        token = raw.strip().strip('"').strip("'")
+        if len(token) < 8:
+            raise CaptureError("令牌看起来太短了，请确认复制完整")
+        return f"{name}={token}"
+
+    cookies = parse_cookie_header(raw)
+    if not cookies:
+        raise CaptureError("没有解析出任何 cookie（形如 'a=1; b=2'）")
+    return "; ".join(f"{name}={value}" for name, value in cookies.items())
+
+
+def missing_required(platform: str, header: str) -> list[str]:
+    """返回该平台缺少的关键 cookie 名（空列表 = 齐了）。"""
+    required = REQUIRED_COOKIES.get(platform, ())
+    if not required:
+        return []
+    present = set(parse_cookie_header(header))
+    return [name for name in required if name not in present]
+
+
+__all__ = [
+    "CaptureError",
+    "CaptureResult",
+    "LOGIN_URLS",
+    "REQUIRED_COOKIES",
+    "TOKEN_COOKIE_NAMES",
+    "capture_cookies",
+    "describe_cookies",
+    "missing_required",
+    "normalize_session_input",
+    "parse_cookie_header",
+    "save_session_cookie",
+]
