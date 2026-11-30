@@ -2187,7 +2187,108 @@ async def _unipus_submit(adapter: Any, params: dict[str, Any]) -> dict[str, Any]
     )
 
 
+async def _unipus_exams(adapter: Any, params: dict[str, Any]) -> dict[str, Any]:
+    """AI 版「我的考试」—— 门户聚合出来的考试列表（只读）。
+
+    与教材任务组是两套东西：``examUrl`` 指向 itestcloud 的考试页，
+    本动作只负责**列出来**（考试本体在 iTEST）。
+    """
+    name = _pinco_platform(adapter)
+    exams = await adapter.list_portal_exams()
+    rows = [
+        {
+            "exam_id": item.get("exam_id", ""),
+            "name": str(item.get("name") or "").strip()[:60],
+            "status": "" if item.get("status") is None else str(item.get("status")),
+            "start_at": item.get("start_at", ""),
+            "end_at": item.get("end_at", ""),
+            "tags": "、".join(item.get("tags") or []),
+            "url": item.get("url", ""),
+        }
+        for item in exams
+    ]
+    return table(
+        platform=name, action="exams", label="我的考试（AI 版门户）",
+        columns=[
+            column("exam_id", "考试号", mono=True), column("name", "名称"),
+            column("status", "状态"), column("start_at", "开始"),
+            column("end_at", "结束"), column("tags", "标签"),
+            column("url", "入口", mono=True),
+        ],
+        rows=rows,
+        note="数据来自门户 /api/portal/v1/exam/student-exams；"
+             "考试本体在 itestcloud，点「入口」进对应考试页。",
+        empty_hint="门户没有返回考试（这个账号当前没有待考/已考的考试）",
+    )
+
+
+async def _unipus_homework(adapter: Any, params: dict[str, Any]) -> dict[str, Any]:
+    """AI 版「我的作业」聚合：总数、子系统入口、预登录地址、训练统计（只读）。"""
+    name = _pinco_platform(adapter)
+    data = await adapter.homework_summary()
+    entries = data.get("entry_urls") or {}
+    prelogin = data.get("prelogin_urls") or {}
+    status = data.get("platform_status") or {}
+    training = data.get("training") or {}
+    rows = [
+        {
+            "system": key,
+            "entry": str(entries.get(key) or ""),
+            "prelogin": str(prelogin.get(key) or ""),
+            "available": "是" if status.get(key) else ("否" if key in status else "未知"),
+        }
+        for key in sorted(set(entries) | set(prelogin) | set(status))
+    ]
+    sections = [
+        {
+            "label": "训练统计",
+            "kind": "fields",
+            "fields": [
+                _field(str(v.get("label") or k), v.get("value"))
+                for k, v in (training.items() if isinstance(training, dict) else [])
+                if isinstance(v, dict)
+            ],
+        }
+    ]
+    return detail(
+        platform=name, action="homework", label="我的作业（AI 版门户）",
+        fields=[
+            _field("作业总数", data.get("total")),
+            _field("直接条数", len(data.get("items") or [])),
+            _field("说明", "作业本体在 UAI / iWrite / iTranslate 三个子系统，"
+                           "门户只给入口与预登录地址"),
+        ],
+        sections=sections,
+        title="我的作业聚合",
+        note="进入子系统后仍按各子系统的接口走；这里只做导航。",
+    )
+
+
 def _register_unipus() -> None:
+    register(
+        ActionSpec(
+            platform="unipus",
+            name="exams",
+            label="我的考试（AI 版门户）",
+            description=(
+                "门户聚合的考试列表：名称 / 状态 / 起止时间 / 入口链接（只读）。"
+                "考试本体在 itestcloud，本动作只负责列出来。"
+            ),
+        ),
+        _unipus_exams,
+    )
+    register(
+        ActionSpec(
+            platform="unipus",
+            name="homework",
+            label="我的作业（AI 版门户）",
+            description=(
+                "门户的作业聚合：总数 / 子系统入口（UAI·iWrite·iTranslate）/ "
+                "预登录地址 / 训练统计（只读）"
+            ),
+        ),
+        _unipus_homework,
+    )
     register(
         ActionSpec(
             platform="unipus",

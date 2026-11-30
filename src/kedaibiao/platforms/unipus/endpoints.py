@@ -83,6 +83,19 @@ PORTAL_COURSE_RESOURCE_INFO: Final[str] = (
 # 以下两条属于考核/任务树家族，必须带宿主四头；本阶段只登记端点，未接线
 PORTAL_PLAN_DETAIL: Final[str] = "/api/aca/plan/detail"
 PORTAL_USER_SCORE: Final[str] = "/api/aca/achievement/queryUserScore"
+#: 2026-11-30 抓包实测（AI 版首页）：「我的作业」聚合。返回
+#: ``data.homework.{total,items,listSsoUrls,preLoginUrls,platformStatus}`` +
+#: ``data.training.stats``（诊后/班级/模考训练计数）。作业本体在 UAI / iWrite /
+#: iTranslate 三个子系统里，这里只给**入口链接**与会话预登录地址。
+PORTAL_HOMEWORK_AGGREGATION: Final[str] = "/api/portal/v1/homework/student-aggregation"
+#: 2026-11-30 抓包实测（AI 版首页）：「我的考试」列表。返回
+#: ``data.items[]``：``examId`` / ``examName`` / ``examStatus`` /
+#: ``examStartTime`` ``examEndTime``（epoch 毫秒）/ ``examUrl``（指到
+#: itestcloud 的考试页）/ ``tagNames`` / ``realEnrollStuCount``。
+PORTAL_STUDENT_EXAMS: Final[str] = "/api/portal/v1/exam/student-exams"
+#: 首页模块清单（只读、给界面用；目前不接线，记在这里免得下次重抓）
+PORTAL_MODULES_STUDENT: Final[str] = "/api/portal_api/modules/student"
+PORTAL_MODULES_PLATFORM: Final[str] = "/api/portal_api/modules/platform"
 PORTAL_STUDY_STRATEGY: Final[str] = "/api/tla/courseStudyStrategy/detail"
 PORTAL_UNIT_TASK_SITUATION: Final[str] = "/api/tla/learningDetail/chapters/unitTaskSituation"
 

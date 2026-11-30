@@ -32,6 +32,7 @@ from __future__ import annotations
 import http.cookiejar
 from collections.abc import Sequence
 from dataclasses import replace
+from datetime import datetime
 from typing import Any
 
 from kedaibiao.core.models import (
@@ -682,6 +683,65 @@ class UnipusAdapter(PlatformAdapter):
             ),
         }
 
+    # -- AI 版首页的两块：我的考试 / 我的作业（2026-11-30 抓包实测） -------
+
+    async def list_portal_exams(self) -> list[dict[str, Any]]:
+        """AI 版「我的考试」列表（只读）。
+
+        与教材任务组是**两套东西**：这里是门户聚合出来的考试（单元作业、
+        模考等），``examUrl`` 直接指到 itestcloud 的考试页 —— 也就是说
+        考试本体在 iTEST，本适配器只负责把它**列出来**并给出入口。
+
+        实测字段（2026-11-30）：``examId`` / ``examName`` / ``examStatus`` /
+        ``examStartTime`` ``examEndTime``（epoch **毫秒**）/ ``examUrl`` /
+        ``tagNames`` / ``examLimit`` / ``realEnrollStuCount``。
+        """
+        body = await self.client().request(
+            endpoints.UnipusApp.PORTAL, "GET", endpoints.PORTAL_STUDENT_EXAMS,
+            family=endpoints.UnipusApp.PORTAL.value, host_headers=True,
+        )
+        items = parsing.dig(body, "data", "items") or []
+        out: list[dict[str, Any]] = []
+        for item in items if isinstance(items, list) else []:
+            if not isinstance(item, dict):
+                continue
+            out.append({
+                "exam_id": str(item.get("examId") or ""),
+                "name": str(item.get("examName") or ""),
+                "status": item.get("examStatus"),
+                "start_at": _ms_to_text(item.get("examStartTime")),
+                "end_at": _ms_to_text(item.get("examEndTime")),
+                "tags": [str(x) for x in (item.get("tagNames") or [])],
+                "url": str(item.get("examUrl") or ""),
+                "limit_minutes": item.get("examLimit"),
+                "students": item.get("realEnrollStuCount"),
+            })
+        return out
+
+    async def homework_summary(self) -> dict[str, Any]:
+        """AI 版「我的作业」聚合（只读）。
+
+        它本身不带作业条目 —— 作业散在 UAI / iWrite / iTranslate 三个子系统，
+        这里给的是**入口链接 + 预登录地址 + 各子系统可用性**，外加训练统计。
+        """
+        body = await self.client().request(
+            endpoints.UnipusApp.PORTAL, "GET", endpoints.PORTAL_HOMEWORK_AGGREGATION,
+            family=endpoints.UnipusApp.PORTAL.value, host_headers=True,
+        )
+        data = parsing.dig(body, "data") or {}
+        homework = data.get("homework") if isinstance(data, dict) else {}
+        homework = homework if isinstance(homework, dict) else {}
+        training = data.get("training") if isinstance(data, dict) else {}
+        training = training if isinstance(training, dict) else {}
+        return {
+            "total": homework.get("total"),
+            "items": homework.get("items") or [],
+            "entry_urls": homework.get("listSsoUrls") or {},
+            "prelogin_urls": homework.get("preLoginUrls") or {},
+            "platform_status": homework.get("platformStatus") or {},
+            "training": training.get("stats") or {},
+        }
+
     async def native_grade_ledger(self, course: Course) -> dict[str, Any]:
         """门户的「学习成绩」账本（只读）。
 
@@ -1150,6 +1210,24 @@ def _course_instance_id(course: Course) -> str:
         )
     return str(instance_id)
 
+
+
+def _ms_to_text(value: Any) -> str:
+    """epoch 毫秒 → ``YYYY-MM-DD HH:MM``（本地时区）；无效值返回空串。"""
+    if value is None or isinstance(value, bool):
+        return ""
+    try:
+        stamp = float(value)
+    except (TypeError, ValueError):
+        return ""
+    if stamp <= 0:
+        return ""
+    if stamp > 1e11:      # 毫秒
+        stamp /= 1000.0
+    try:
+        return datetime.fromtimestamp(stamp).strftime("%Y-%m-%d %H:%M")
+    except (OverflowError, OSError, ValueError):
+        return ""
 
 def _to_course(binding: CourseBinding) -> Course:
     parts = [part for part in (binding.class_name, binding.book_name) if part]

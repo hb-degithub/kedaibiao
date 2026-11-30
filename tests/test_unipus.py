@@ -2083,3 +2083,81 @@ class TestGroupStateRetry(unittest.IsolatedAsyncioTestCase):
         with self.assertRaises(UnipusProtocolError):
             await client.fetch_group_state("course-v2:x", "g1")
         self.assertEqual(len(fake.calls), 2, "最多两次（原请求 + 一次重试）")
+
+
+class TestPortalExamsAndHomework(unittest.IsolatedAsyncioTestCase):
+    """AI 版门户的两块：我的考试 / 我的作业（2026-11-30 抓包实测形状）。"""
+
+    EXAMS = {
+        "code": 1, "message": "success",
+        "data": {"items": [{
+            "examId": 1000108407,
+            "examName": "26-27-1大学英语I（三）单元作业-新标准B3U1",
+            "examStatus": 2,
+            "examStartTime": 1794787200000,
+            "examEndTime": 1796658900000,
+            "examLimit": "999",
+            "tagNames": ["学校考试", "日常"],
+            "realEnrollStuCount": 1962,
+            "examUrl": "https://itestcloud.unipus.cn/utest/itest/s/exam?keyword=1000108407",
+        }], "totalCount": 1},
+    }
+
+    HOMEWORK = {
+        "code": 1, "message": "success",
+        "data": {
+            "homework": {
+                "total": 0, "items": [],
+                "listSsoUrls": {"UAI": "/app/homework/my-homework",
+                                "iWrite": "https://iwrite.unipus.cn/student"},
+                "preLoginUrls": {"iWrite": "https://sso.unipus.cn/sso/login?service=x"},
+                "platformStatus": {"UAI": True, "iWrite": True},
+            },
+            "training": {"stats": {"mockExam": {"label": "模考训练", "value": "8"}}},
+        },
+    }
+
+    async def test_list_portal_exams_normalizes(self) -> None:
+        adapter, _ = make_adapter(json_response(self.EXAMS))
+        exams = await adapter.list_portal_exams()
+        self.assertEqual(len(exams), 1)
+        item = exams[0]
+        self.assertEqual(item["exam_id"], "1000108407")
+        self.assertEqual(item["status"], 2)
+        self.assertEqual(item["tags"], ["学校考试", "日常"])
+        self.assertTrue(item["url"].startswith("https://itestcloud.unipus.cn/"))
+        # epoch 毫秒 → 本地时间文本
+        self.assertRegex(item["start_at"], r"^\d{4}-\d{2}-\d{2} \d{2}:\d{2}$")
+        self.assertRegex(item["end_at"], r"^\d{4}-\d{2}-\d{2} \d{2}:\d{2}$")
+
+    async def test_homework_summary_keeps_entry_urls(self) -> None:
+        adapter, _ = make_adapter(json_response(self.HOMEWORK))
+        data = await adapter.homework_summary()
+        self.assertEqual(data["total"], 0)
+        self.assertIn("UAI", data["entry_urls"])
+        self.assertIn("iWrite", data["prelogin_urls"])
+        self.assertEqual(data["platform_status"]["UAI"], True)
+        self.assertEqual(data["training"]["mockExam"]["value"], "8")
+
+    async def test_missing_fields_do_not_crash(self) -> None:
+        empty = {"code": 1, "message": "success", "data": {}}
+        adapter, _ = make_adapter(json_response(empty), json_response(empty))
+        self.assertEqual(await adapter.list_portal_exams(), [])
+        data = await adapter.homework_summary()
+        self.assertIsNone(data["total"])
+        self.assertEqual(data["entry_urls"], {})
+
+
+class TestMsToText(unittest.TestCase):
+    def test_millis_and_seconds_both_accepted(self) -> None:
+        from kedaibiao.platforms.unipus.adapter import _ms_to_text
+
+        self.assertRegex(_ms_to_text(1794787200000), r"^\d{4}-")
+        self.assertRegex(_ms_to_text(1794787200), r"^\d{4}-")
+
+    def test_invalid_values_become_empty(self) -> None:
+        from kedaibiao.platforms.unipus.adapter import _ms_to_text
+
+        for value in (None, "", 0, -5, "abc", True):
+            with self.subTest(value=value):
+                self.assertEqual(_ms_to_text(value), "")

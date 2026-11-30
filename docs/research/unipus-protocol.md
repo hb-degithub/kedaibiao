@@ -628,3 +628,30 @@
 3. 只读层：用户信息 → 书架 → 班级进度 → 目录 → 内容/答案。
 4. 必修层：`leafs`（显式传 groupId）+ 门户按班端点，并显式记录所选口径。
 5. （延后）提交层：`isCompleted`/`thirdPartyJudges` 等长校验、限流退避、提交后回读。
+
+## 12. AI 版首页抓包（2026-11-30）：新增 4 个端点
+
+登录态下打开 `https://uai.unipus.cn/portal`，依次点「我的教程 / 我的作业 /
+我的考试 / 成绩中心 / 数字教材 / 智慧课程」，捕获到 7 个 `/api/` 请求，其中
+**4 个是新端点**：
+
+| 方法 | 路径 | 用途 | 形态（实测） |
+| --- | --- | --- | --- |
+| GET | `/api/portal/v1/exam/student-exams` | 我的考试 | `data.items[]`：`examId`/`examName`/`examStatus`/`examStartTime`/`examEndTime`（**epoch 毫秒**）/`examUrl`（指向 itestcloud 考试页）/`tagNames`/`examLimit`/`realEnrollStuCount` |
+| GET | `/api/portal/v1/homework/student-aggregation` | 我的作业（聚合） | `data.homework.{total,items,listSsoUrls,preLoginUrls,platformStatus}` + `data.training.stats`（诊后/班级/模考训练计数）；作业本体在 UAI / iWrite / iTranslate 三个子系统，这里只给入口 |
+| GET | `/api/portal_api/modules/student` | 首页模块清单 | `data[]`：`module_type`（MY_COURSES / MY_HOMEWORK / MY_EXAM / LEVEL_TEST …）+ 图标 |
+| GET | `/api/portal_api/modules/platform` | 平台模块清单 | 同上（平台侧） |
+
+另有 3 个是已接线的：`/api/account/user/info`、`/api/cmgt/course/my/bookshelf`、
+`/api/portal_api/publish/latest`（公告，未接线）。
+
+### 已接入的动作
+
+- `kedaibiao action unipus exams` —— 列「我的考试」（名称/状态/起止/标签/入口）。
+  实测返回 1 条：`26-27-1大学英语I（三）单元作业-新标准B3U1`，
+  状态 2，`2026-11-16 08:00 → 2026-12-07 23:55`，入口指向 itestcloud。
+- `kedaibiao action unipus homework` —— 作业聚合：总数、子系统入口、
+  预登录地址、训练统计。
+
+⚠️ 注意：**考试的作答与交卷在 iTEST**（`itestcloud.unipus.cn`），不在本适配器里。
+门户只负责把考试列出来并给入口；真要自动作答，走 `itest` 适配器。
