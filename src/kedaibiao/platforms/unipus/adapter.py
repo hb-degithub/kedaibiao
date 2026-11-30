@@ -1,4 +1,4 @@
-"""U校园（Unipus）适配器：把平台数据翻译成 ``core.models``。
+"""U校园 AI 版（Unipus，`uai.unipus.cn`）适配器：把平台数据翻译成 ``core.models``。
 
 链路：登录 → 拉课程 → 拉任务 → 拉题目 → **提交（默认干跑）**。
 
@@ -84,7 +84,7 @@ class UnipusAdapter(PlatformAdapter):
     """U校园适配器。"""
 
     name = "unipus"
-    display_name = "U校园（Unipus）"
+    display_name = "U校园 AI 版（Unipus）"
     capabilities = Capabilities(
         login=True,
         list_courses=True,

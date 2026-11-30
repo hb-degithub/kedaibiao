@@ -1707,7 +1707,7 @@ class TestAdapterContract(unittest.IsolatedAsyncioTestCase):
     def test_name_and_capabilities(self) -> None:
         adapter = UnipusAdapter()
         self.assertEqual(adapter.name, "unipus")
-        self.assertEqual(adapter.display_name, "U校园（Unipus）")
+        self.assertEqual(adapter.display_name, "U校园 AI 版（Unipus）")
         self.assertTrue(adapter.capabilities.login)
         self.assertTrue(adapter.capabilities.list_courses)
         self.assertTrue(adapter.capabilities.list_assignments)

@@ -232,7 +232,7 @@ FastAPI / uvicorn。于是控制台用标准库 `http.server` 实现。
   "platforms": [
     {
       "name": "unipus",
-      "display_name": "U校园（Unipus）",
+      "display_name": "U校园 AI 版（Unipus）",
       "capabilities": {
         "login": true, "list_courses": true, "list_assignments": true,
         "fetch_questions": true, "submit": false, "course_playback": false
@@ -463,7 +463,7 @@ run 是「一个作业的处理结果」，job 是「一次跑批的整体结果
   "env_keys_seen": ["KEDAIBIAO_UNIPUS_USER", "KEDAIBIAO_UNIPUS_PASS"],
   "optional_deps": { "playwright": false, "fastapi": false, "uvicorn": false },
   "platforms": [
-    { "name": "unipus", "display_name": "U校园（Unipus）",
+    { "name": "unipus", "display_name": "U校园 AI 版（Unipus）",
       "has_credentials": true,
       "credentials_hint": "KEDAIBIAO_UNIPUS_USER / _PASS",
       "capabilities": { "login": true, "submit": false, "...": true } }

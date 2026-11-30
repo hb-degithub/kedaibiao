@@ -329,10 +329,10 @@ def save_session(session: CaptchaSolution, cookies: list[dict[str, Any]],
 #: 而不是登录页（2026-11-24 实测：填表脚本返回 ``no-form``，随后「URL 不在
 #: sso/login」被误判成登录成功）。``service`` 用门户地址，登录后才会下发门户 JWT。
 PLATFORM_ENTRIES = {
-    "unipus": (
-        "https://sso.unipus.cn/sso/login?service="
-        "https%3A%2F%2Fuai.unipus.cn%2Fportal"
-    ),
+    # AI 版（uai.unipus.cn）有**自己的**登录页，标题「U校园AI版5.0」，
+    # 密码登录走 sso/0.1/sso/agreement + cip/login，service 是 https://uai.unipus.cn。
+    # 之前指向 sso 登录页：那是经典版入口，页面上没有 AI 版的门户上下文。
+    "unipus": "https://uai.unipus.cn/portal/sso/login",
     "pinco": "https://pinco.seewo.com/",
     "itest": "https://itestcloud.unipus.cn/utest/itest/login",
 }

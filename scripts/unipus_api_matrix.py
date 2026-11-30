@@ -95,11 +95,18 @@ def _pick_course(courses: list[Any], wanted: str) -> Any:
 
 
 def _split(aid: str, instance: str) -> tuple[str, str]:
-    if ":" in aid:
-        head, tail = aid.split(":", 1)
-        if tail:
-            return head, tail
-    return instance, aid
+    """拆 ``<实例ID>/<分组ID>`` —— 分隔符是 **斜杠**，不是冒号。
+
+    实例 ID 自己带冒号（``course-v2:7622d13d…+nsce_3_vls_2+20240227``），
+    按冒号切会把实例截断、拼出 ``…/course-v2/7622…/20240227/分组/default``
+    这种畸形 URL → 平台回 HTML 登录页（实测踩过）。直接复用适配器的解析器。
+    """
+    from kedaibiao.platforms.unipus.parsing import split_assignment_id
+
+    try:
+        return split_assignment_id(aid)
+    except Exception:  # noqa: BLE001 - 只有 ID 没有实例时退回调用方给的实例
+        return instance, aid
 
 
 async def run(course_id: str) -> tuple[Matrix, dict[str, Any]]:
@@ -198,7 +205,7 @@ async def run(course_id: str) -> tuple[Matrix, dict[str, Any]]:
 
         # 控制台动作层（走 ConsoleService，和页面/CLI 同一条路径）
         print("· 控制台动作", flush=True)
-        await run_actions(matrix, settings, aid)
+        await run_actions(matrix, settings, aid, course_id=str(course.remote_id))
         return matrix, meta
     finally:
         if adapter is not None:
@@ -209,7 +216,9 @@ async def run(course_id: str) -> tuple[Matrix, dict[str, Any]]:
         store.close()
 
 
-async def run_actions(matrix: Matrix, settings: Any, assignment_id: str) -> None:
+async def run_actions(
+    matrix: Matrix, settings: Any, assignment_id: str, *, course_id: str = ""
+) -> None:
     """控制台动作层：与页面 / CLI 完全同一条路径（``ConsoleService.run_action``）。
 
     ``submit`` 与 ``duration`` 都只跑**干跑**（``confirm`` 缺省），所以这一段
@@ -217,12 +226,14 @@ async def run_actions(matrix: Matrix, settings: Any, assignment_id: str) -> None
     """
     from kedaibiao.api.service import ConsoleService
 
-    service = ConsoleService(root=settings.root)
+    service = ConsoleService(root=".")
     loop = asyncio.get_running_loop()
     cases = [
         ("courses", {}),
         ("assignments", {"courses_only": 1}),
-        ("assignments", {"course": "", "with_state": 1}),
+        # 指定课程：with_state 会逐组打 progress/v2，全量跑 261×N 次请求，
+        # 实测会撞上 ucontent 的超时（一门课的超时会把整次调用拖失败）
+        ("assignments", {"course": course_id, "with_state": 1}),
         ("detail", {"assignment_id": assignment_id}),
         ("answers", {"assignment_id": assignment_id}),
         ("submit", {"assignment_id": assignment_id}),      # 干跑
@@ -259,23 +270,31 @@ async def _ledger(adapter: Any, course: Any) -> str:
 
 
 async def _active_flag(adapter: Any, course: Any) -> str:
+    """教材激活标记：**POST** + ``resourceId``（数字就发数字）。"""
     from kedaibiao.platforms.unipus import endpoints as ep
 
-    rid = str((course.raw or {}).get("course_resource_id") or "")
+    rid = str((course.raw or {}).get("resource_id") or "")
+    value: Any = int(rid) if rid.isdigit() else rid
     body = await adapter.client().request(
-        ep.UnipusApp.PORTAL, "GET", ep.PORTAL_ACTIVE_FLAG,
-        family=ep.UnipusApp.PORTAL.value, query={"courseResourceId": rid},
+        ep.UnipusApp.PORTAL, "POST", ep.PORTAL_ACTIVE_FLAG,
+        family=ep.UnipusApp.PORTAL.value, payload={"resourceId": value},
     )
     return str(body)[:60]
 
 
 async def _unit_situation(adapter: Any, course: Any) -> str:
+    """按班任务树：GET ``?id=<courseResourceId>&nodeId=<单元>``（nodeId 必填）。"""
     from kedaibiao.platforms.unipus import endpoints as ep
 
     rid = str((course.raw or {}).get("course_resource_id") or "")
+    instance = str((course.raw or {}).get("course_instance_id") or "")
+    catalog = await adapter.client().fetch_catalog(instance)
+    node_id = str(catalog.units[0].unit_id) if catalog.units else ""
+    if not node_id:
+        raise RuntimeError("目录里没有单元，无法确定 nodeId")
     body = await adapter.client().request(
         ep.UnipusApp.PORTAL, "GET", ep.PORTAL_UNIT_TASK_SITUATION,
-        family=ep.UnipusApp.PORTAL.value, query={"id": rid},
+        family=ep.UnipusApp.PORTAL.value, query={"id": rid, "nodeId": node_id},
     )
     return str(body)[:60]
 
@@ -316,7 +335,7 @@ async def _plan(adapter: Any, aid: str) -> str:
 async def _questions(adapter: Any, instance: str, group_id: str) -> str:
     from kedaibiao.core.models import Assignment
 
-    assignment = Assignment(remote_id=f"{instance}:{group_id}", title="matrix")
+    assignment = Assignment(remote_id=f"{instance}/{group_id}", title="matrix")
     questions = await adapter.fetch_questions(assignment)
     answers = await adapter.fetch_standard_answers(assignment)
     return f"{len(questions)} 题 / {len(answers)} 答案"

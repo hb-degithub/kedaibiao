@@ -182,7 +182,8 @@ LOGIN_URLS: dict[str, str] = {
     "neusoft": "https://neusoft.yunxuetang.cn/",
     "pigai": "https://www.pigai.org/",
     "pinco": "https://pinco.seewo.com/student/workbench",
-    "unipus": "https://uai.unipus.cn/portal",
+    # AI 版有**自己的**登录页（不跳 sso.unipus.cn），实测标题「U校园AI版5.0」
+    "unipus": "https://uai.unipus.cn/portal/sso/login",
 }
 
 #: 只粘一个令牌值时，它对应的 cookie 名（平台要是不认识就要求整行）。
