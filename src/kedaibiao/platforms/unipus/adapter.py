@@ -718,6 +718,42 @@ class UnipusAdapter(PlatformAdapter):
             })
         return out
 
+    async def native_score_v2(self, course: Course) -> dict[str, Any]:
+        """新版成绩（``/api/lsa-sc/student/score/user-score``，只读）。
+
+        和旧的 ``aca/achievement/queryUserScore`` 是**两套接口**，页面现在用这套。
+        参数是 ``courseInstanceId`` + ``classId``；其中 ``courseInstanceId``
+        要的是**数字**（``course.raw["class_numeric_id"]``，例如 342051），
+        不是 ``course-v2:...`` 那个字符串实例 ID —— 传错会报「参数校验不通过」。
+        """
+        raw = course.raw if isinstance(course.raw, dict) else {}
+        numeric = raw.get("class_numeric_id") or raw.get("course_instance_id") or 0
+        try:
+            course_instance_id = int(numeric)
+        except (TypeError, ValueError):
+            course_instance_id = 0
+        payload = {
+            "courseInstanceId": course_instance_id,
+            "classId": str(raw.get("class_id") or ""),
+        }
+        return await self.client().request(
+            endpoints.UnipusApp.PORTAL, "POST", endpoints.PORTAL_USER_SCORE_V2,
+            family=endpoints.UnipusApp.PORTAL.value, host_headers=True, payload=payload,
+        )
+
+    async def native_plan_v2(self, course: Course) -> dict[str, Any]:
+        """新版考核方案（``/api/lsa-sc/student/plan/detail``，只读）。"""
+        raw = course.raw if isinstance(course.raw, dict) else {}
+        try:
+            course_instance_id = int(raw.get("class_numeric_id") or 0)
+        except (TypeError, ValueError):
+            course_instance_id = 0
+        return await self.client().request(
+            endpoints.UnipusApp.PORTAL, "POST", endpoints.PORTAL_PLAN_DETAIL_V2,
+            family=endpoints.UnipusApp.PORTAL.value, host_headers=True,
+            payload={"courseInstanceId": course_instance_id},
+        )
+
     async def list_student_works(
         self, status: int = 2, *, page: int = 1, size: int = 20
     ) -> list[dict[str, Any]]:

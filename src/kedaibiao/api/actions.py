@@ -2235,10 +2235,32 @@ async def _unipus_progress(adapter: Any, params: dict[str, Any]) -> dict[str, An
         books = [{"name": f"（成绩账本读取失败：{type(exc).__name__}）",
                   "process": "", "duration": "", "score": "", "percent": ""}]
 
+    # 新版成绩接口（页面现在用这套）：总评 + 方案名
+    score_v2_text = ""
+    plan_v2_name = ""
+    try:
+        sv2 = await adapter.native_score_v2(course)
+        nodes = (sv2.get("value") or {}).get("templateScoreList") or []
+        if nodes:
+            head = nodes[0]
+            plan_v2_name = str(head.get("name") or "")
+            score_v2_text = f"{head.get('score')}（方案 {plan_v2_name}，{head.get('percent')}%）"
+    except Exception as exc:  # noqa: BLE001 - 新版接口读不到不影响主口径
+        score_v2_text = f"读取失败：{type(exc).__name__}"
+    try:
+        pv2 = await adapter.native_plan_v2(course)
+        pname = (pv2.get("value") or {}).get("planName")
+        if pname and not plan_v2_name:
+            plan_v2_name = str(pname)
+    except Exception:  # noqa: BLE001
+        pass
+
     return detail(
         platform=name, action="progress", label="完成进度",
         title=f"{course.name} · 完成进度",
         fields=[
+            _field("新版总评（user-score）", score_v2_text or "（无数据）"),
+            _field("考核方案", plan_v2_name or "（无）"),
             _field("课程号", course_id),
             _field("门户进度（任务点口径）",
                    f"{finish_point if finish_point is not None else '?'}"

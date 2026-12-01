@@ -678,8 +678,8 @@ ucontent 的 `course/api/course/{id}/default`、`v3/content`、`v3/answer`、
 | 方法 | 路径 | 必填参数 | 用途 |
 | --- | --- | --- | --- |
 | POST | `/api/hwucs/student/work/list` | `status`（**0=待作答 / 1=批阅中 / 2=已批阅**） | 学生作业分页列表（**已接线**，见 `list_student_works`） |
-| POST | `/api/lsa-sc/student/score/user-score` | `courseInstanceId` | 成绩（`aca/achievement/queryUserScore` 的新版） |
-| POST | `/api/lsa-sc/student/plan/detail` | — | 计划详情（`aca/plan/detail` 的新版） |
+| POST | `/api/lsa-sc/student/score/user-score` | `courseInstanceId`（**数字** `class_numeric_id`）+ `classId` | 成绩（**已接线** `native_score_v2`） |
+| POST | `/api/lsa-sc/student/plan/detail` | `courseInstanceId`（数字） | 计划详情（**已接线** `native_plan_v2`） |
 | POST | `/api/tla/courseStudy/courseDetail` | `params` | 课程学习详情 |
 | POST | `/api/tla/courseStudy/courseList` | — | 课程学习列表 |
 | GET | `/api/cmgt/live/course-live-info` | `courseId` | 直播课信息 |

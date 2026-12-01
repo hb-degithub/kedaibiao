@@ -2264,3 +2264,28 @@ class TestStudentWorks(unittest.IsolatedAsyncioTestCase):
         adapter, _ = make_adapter(json_response(
             {"code": 1, "msg": "SUCCESS", "value": {"total": 0, "dataList": None}}))
         self.assertEqual(await adapter.list_student_works(0), [])
+
+
+class TestScoreV2(unittest.IsolatedAsyncioTestCase):
+    """新版成绩接口：courseInstanceId 是**数字**（class_numeric_id），不是字符串实例 ID。"""
+
+    async def test_uses_numeric_class_id(self) -> None:
+        adapter, fake = make_adapter(json_response(
+            {"code": 1, "msg": "SUCCESS",
+             "value": {"templateScoreList": [
+                 {"name": "系统默认方案", "score": 7.3, "percent": 100.0}]}}))
+        course = Course(remote_id="20001188271", name="视听说2",
+                        raw={"class_numeric_id": 342051, "class_id": "1581876312442962069"})
+        out = await adapter.native_score_v2(course)
+        self.assertEqual(out["value"]["templateScoreList"][0]["score"], 7.3)
+        sent = json.loads(fake.calls[-1]["body"] or "{}")
+        self.assertEqual(sent["courseInstanceId"], 342051)
+        self.assertEqual(sent["classId"], "1581876312442962069")
+
+    async def test_plan_v2(self) -> None:
+        adapter, fake = make_adapter(json_response(
+            {"code": 1, "msg": "SUCCESS", "value": {"planName": "系统默认方案"}}))
+        course = Course(remote_id="1", name="x", raw={"class_numeric_id": 342051})
+        out = await adapter.native_plan_v2(course)
+        self.assertEqual(out["value"]["planName"], "系统默认方案")
+        self.assertEqual(json.loads(fake.calls[-1]["body"] or "{}")["courseInstanceId"], 342051)
