@@ -692,3 +692,229 @@ GET /course/api/v2/course_progress/{实例}/{单元}/{open_id}
 时长是按**真实交互**（视频播放进度、翻页、作答等）由服务端记的，
 任何形式的「空转」都不会产生记录。
 
+## 20. 视频任务真实播放 240 秒 —— duration_time 仍然不增长（2026-12-01，决定性）
+
+结论先行：视频**真播了**（`currentTime` 从 0 涨到 228s），但 `rt.duration_time`
+**全程 `None`**。这是「刷时长」最后一种可能的实测结果 —— 也不成立。
+
+### 实验目标
+
+验证「视频播放进度是否会写入 `course_progress.rt.duration_time`」。
+[§19](unipus-brush.md#19-找到时长的独立统计字段course_progressrtduration_time)
+已经把时长的统计口径定位到该字段，剩下唯一没测的就是**真实播放**。
+
+### 实验对象
+
+| 项 | 值 |
+| --- | --- |
+| 班级 / 课程 | 大学英语I（三）B班 · 新标准大学英语（第三版）视听说教程2 |
+| `course_id` | `20001188271` |
+| 实例 | `course-v2:7622d13d30022e6+nsce_3_vls_2+20240227` |
+| 单元 | `Get your foot in the door`（单元 ID `6f917c7d1002d9d`） |
+| 视频组 | `Taking notes with symbols and abbreviations`（组 ID `6f917c7d1252d9d`），类型 `video-point-read`，**非必修** |
+
+### 怎么进的：`page_base` + hash 路由，直接打开
+
+任务页 URL 由课程树的 `page_base` 拼出。`page_base` 自带这些参数：
+
+```
+?cid=1581876312442962069
+&cloudCurriculaId=342051
+&source=cloud
+&courseResourceId=20001188271
+```
+
+再拼上 hash 路由 `#/<实例>/courseware/<单元>/<micro>/<分组>`：
+
+```
+#/course-v2:7622d13d30022e6+nsce_3_vls_2+20240227/courseware/6f917c7d1002d9d/<micro>/6f917c7d1252d9d
+```
+
+**直接打开即可**，不需要再从门户逐级点击（[§14](unipus-brush.md#14-无头浏览器实际学习的进展2026-12-01)–[§15](unipus-brush.md#15-决定性实验2026-12-01真页面挂机也不累积时长) 那条「门户 → 教程详情 → 点任务」的路子这次没走）。
+
+> 对齐说明：上一轮（turn 100）用的是 `resource-detail/20000943872`，那是
+> **另一班级（264706）的同一本教材**，与本轮按 `course_id=20001188271` 轮询的
+> 课程**不是同一个班级页面**。本轮已对齐到同一班级。
+
+### 浏览器参数：修掉上一轮的 `paused=true`
+
+无头 Chrome，在常规参数外额外加两条：
+
+```
+--autoplay-policy=no-user-gesture-required
+--mute-audio
+```
+
+先**真实登录** AI 版登录页，再直接导航到上面的任务页。
+
+### 播放证据：确实在播（不是「以为在播」）
+
+```
+<video> readyState = 4          // 有足够数据可以播
+        duration   ≈ 279s
+
+v.muted = true; v.play()
+paused             = false      // 上一轮这里是 true
+currentTime        : 0 → 228s   // 240 秒观察窗口内，约 1× 速率
+```
+
+`currentTime` 持续增长到 228s，说明是**真的在解码播放**，不是摆设。
+
+### 时长读数：240 秒里每 20 秒读一次，全程 `None`
+
+读的是：
+
+```
+GET /course/api/v2/course_progress/{实例}/{单元}/{open_id}
+→ rt.duration_time
+```
+
+| 观察点 | `rt.duration_time` |
+| --- | --- |
+| 起始 | `None` |
+| 20s → 240s（每 20 秒读一次） | **全部 `None`** |
+
+两个必须交代的对照点，排除「假阴性」：
+
+1. **读的是同一单元**（`6f917c7d1002d9d`），不是别的单元；
+2. **`open_id` 一致** —— 页面自己请求里用的，和我们轮询用的，是同一个：
+
+```
+页面自己请求里用的 open_id：0ce9c5d55318412f914a1d4c1ab7ce30
+我们轮询用的      open_id：0ce9c5d55318412f914a1d4c1ab7ce30   ← 同一个
+```
+
+### 视频播完后页面自动提交了什么
+
+捕获到一次 `POST /course/api/v3/newExploration/submit`，请求体原文：
+
+```json
+{"quesDatas":[],"groupId":"6f917c7d1252d9d","isCompleted":[],"thirdPartyJudges":"[]","submitType":2,"hideLoading":true,"associationGroupId":"","courseId":"course-v2:7622d13d30022e6+nsce_3_vls_2+20240227","openId":"0ce9c5d55318412f914a1d4c1ab7ce30","version":"default"}
+```
+
+三个要点：
+
+- **没有任何时长字段**（没有 `duration` / `durationTime` / `seconds` 之类）；
+- `isCompleted` 是**空数组** —— 连「已完成」都不带；
+- `submitType = 2`，与 [§15](unipus-brush.md#15-决定性实验2026-12-01真页面挂机也不累积时长) 看到的纯学习组提交一致。
+
+### 提交之后再读
+
+| 口径 | 结果 |
+| --- | --- |
+| 6 个单元的 `duration_time` | **仍然全部 `None`** |
+| 成绩账本「必修学习时长」· 视听说教程2 | **仍是 `00:00:02`** |
+
+### 页面全程没有「上报学习时长 / 心跳」接口
+
+把性能条目录到的请求过一遍，只有这几类：
+
+- `GET /course/api/v2/course_progress/...`（**读**，不是写）
+- `v3/content`
+- 视频 `mp4` 本体
+- 笔记接口
+- 最后一次 `POST /course/api/v3/newExploration/submit`
+
+**一条「上报学习时长 / 心跳」的接口都没有。** 也就是说：即使视频真的在播，
+页面自己也没把播放进度发给服务端 —— 服务端自然无从累加。
+
+### 结论
+
+**视频真实播放也不产生 `duration_time`。**
+
+把五条路并排放一起（全部实测，没有一条是推测）：
+
+| 路径 | 证据 | 结果 |
+| --- | --- | --- |
+| 房间池 | 180s 跑出账号级 506 秒（[§13](unipus-brush.md#13-对照实验2026-12-01挂机上报时间对教材时长无效)） | 只进账号级，教材时长不动（仍 `00:00:02`） |
+| 任务模式 | 150s，`credited_seconds=0`（[§13](unipus-brush.md#13-对照实验2026-12-01挂机上报时间对教材时长无效)） | 无效 |
+| 页面挂机 | 175 秒零上报（[§15](unipus-brush.md#15-决定性实验2026-12-01真页面挂机也不累积时长)） | 无记录 |
+| 真页面长挂 211 秒 | 每 30 秒读一次（[§19](unipus-brush.md#19-找到时长的独立统计字段course_progressrtduration_time)） | 始终 `null` |
+| **视频真实播放 240 秒** | 真播 0 → 228s，播完还自动提交了（本节） | 始终 `None` |
+
+所以：**「挂机 / 播放刷教材时长」在客户端层面无法实现**。时长由平台按**真实学习
+行为在服务端记账**，而当前没有可用的客户端写入通道 —— 页面自己都不上报，
+我们能注入的接口里也没有这个字段。
+
+### 顺带纠正上一轮的两处实验缺陷
+
+1. **上一轮的视频其实没播**：元素 `paused=true`，`v.play()` 被自动播放策略拦掉了，
+   那次「视频播放」的结论不成立。本轮加 `--autoplay-policy=no-user-gesture-required`
+   之后 `paused=false`、`currentTime` 真涨，才算真的播过。
+2. **上一轮打开的不是同一个班级页面**：用的是 `resource-detail/20000943872`
+   （班级 264706 的同一本教材），与按 `course_id=20001188271` 轮询的课程不是一套。
+   本轮用 `page_base` 拼出 URL 直接打开，页面与轮询对象已对齐。
+
+### 建议
+
+刷时长这条线**彻底结案，不要再投入**。`duration_time` 的字段位置与读取方式
+（`GET /course/api/v2/course_progress/{实例}/{单元}/{open_id}` → `rt.duration_time`）
+保留在 [§19](unipus-brush.md#19-找到时长的独立统计字段course_progressrtduration_time)，
+需要读数时照着读即可；但不要再指望用任何客户端手段让它增长。
+
+## 21. 修正 §17：真提交**必修**组会推进门户任务点（+1，账本 1~3 分钟可见）
+
+§17 的结论「真提交也不推进度」**判读位置错了**：当时只回读了 `progress/v2`
+（提交前后都是 `finished=true`，看不出变化）和 `course_progress` 的单元级 `res`
+（与任务组提交无关），**没有读成绩账本** `lsa-sc/student/score/user-score`；
+而门户的「教程学习成绩（任务点）」就在账本里。另外 `courses.finish_point_num`
+是**缓存值**（提交后仍显示 1/33），也不能拿来即时判断。
+
+### 实测（2026-12-01，同一账号、同一门课）
+
+课程 `大学英语I（三）B班 · 新标准大学英语（第三版）视听说教程2`（`20001188271`）。
+
+| 时间 | 动作 | 组 | 必修 | 账本「教程学习成绩」 |
+| --- | --- | --- | --- | --- |
+| 18:23 | 真提交 text-learn「Learning objectives」（Horns of a dilemma） | `6f917c7d1d32d9d` | ✅ | 当时只回读了 `progress/v2` / `res`；19:07 账本读到 **1/33**（推断这 +1 来自它） |
+| 19:12 | 页面播放后自动提交「Giving a group presentation」 | `6f917c7d1352d9d` | ❌ | **1/33 不变** |
+| 19:34 | 真提交 video「Identifying consequences」（Horns of a dilemma） | `6f917c7d1f12d9d` | ✅ | **1/33 → 2/33**（19:35 读到） |
+| 19:39 | 真提交 text-learn「Learning objectives」（Time off） | `6f917c7d2182d9d` | ✅ | **2/33 → 3/33**（19:42 前后读到；19:40 那一刻仍是 2） |
+
+两次真提交的回读都是 `submitted=true`、`code=0`、`server_finish=true`，
+`first_pass` 被更新成提交时刻。
+
+### 结论
+
+**门户「教程学习成绩（任务点）」随真提交递增：每真提交一个必修组 +1**，
+约 1~3 分钟内在账本可见；**非必修组不算**（19:12 那次没动）；干跑不算。
+（这里只陈述实测到的增量关系，不推断历史 33 组为何从 0 起算 —— 那需要另一套口径证据。）
+
+同一批观测里被排除/确认的四个口径：
+
+| 口径 | 提交后的表现 | 能不能用来判断 |
+| --- | --- | --- |
+| `progress/v2` 的 `finished` | 提交前后**都是 true** | ❌ 本来就 true，看不出变化 |
+| `course_progress` 单元级 `res` | 不变 | ❌ 单元级状态，与任务组提交无关 |
+| `courses.finish_point_num` | 提交后仍 1/33 | ❌ 缓存值，滞后 |
+| **成绩账本 `user-score`** | **每次 +1** | ✅ 唯一可靠口径 |
+
+读法（只读，任何时候都能复核）：
+
+```text
+POST /api/lsa-sc/student/score/user-score   {"courseInstanceId": 342051, "classId": "1581876312442962069"}
+→ value.templateScoreList[] 里 name="教程学习成绩"
+  · finishProcess            = "22/149 任务点"（全部教材合计）
+  · businessScoreList[].process = 逐教材任务点（视听说教程2 = 3/33）
+```
+
+> 本次采样里合计分母从 `204` 变成 `149`：因为「综合教程3」的 `process` 变成 `--`
+> （该教材不再计入本次方案），`33 + 22 + 94 = 149`。逐教材的分子才是要看的 1→2→3。
+
+### §17 为什么错
+
+§17 的实验本身没做错（提交确实成功），错在**判读位置**：它去看「提交有没有改变
+`progress/v2` / `res`」，而这两者本来就不反映门户任务点。要判断门户进度，必须读
+成绩账本；只看 `progress/v2` 就会得出「提交没用」的错误结论。
+
+### 对「刷课 / 刷进度」的含义（重要）
+
+- 推进门户进度条的实测做法是**逐组真提交必修组**，不是刷时长；
+- 本账号视听说教程2 的 33 个必修组在 `progress/v2` 里**全部** `finished=true`
+  （`first_pass` 有值，最早的是 2026 年 5 月），而账本只认「真提交」——
+  所以按 `finished` 跳过的批量提交（`skip_done=True`）**一组都不会交**，
+  永远推不动任务点；
+- 要推任务点，需要「按任务点推进」模式：**不按 `first_pass` 跳过、强制重交必修组**，
+  每交一组 +1；
+- 本次只实测了 3 组（0→3，其中 18:23 那组是间接归因）。按用户要求**先停在这里**：
+  剩余 30 组未执行，代码也**没有改动**（本轮只记录结论）。
