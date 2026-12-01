@@ -533,3 +533,39 @@ https://ucontent.unipus.cn/_explorationpc_default/pc.html
 
 理论上还剩一种可能：**反复打开任务**让每次都记一次（未验证）。但那已经
 不是「挂机」，而是模拟点击循环，收益与风险都要另算，不建议默认开启。
+
+## 16. 第三口径：按单元的 `course_progress`（2026-12-01）
+
+`GET /course/api/v2/course_progress/{实例}/{单元}/{open_id}` 对 **6 个单元全部**
+`code=0 success`，返回结构是两个层次：
+
+```json
+{"rt": {"active": 1, "compile": 0, "css": 1,
+        "flag": "{\"sdk\":0,\"lastSubmit\":0}", "last_...": ...},
+ "<组ID>": {"lcs": true, "nad": true, "ntc": true, "res": false, "rms": true},
+ ...}
+```
+
+关键在两点：
+
+1. 单元级的 `flag.lastSubmit` 是 **0** —— 平台在「单元」这一层没有任何提交记录；
+2. 每个组的五个布尔位里，`lcs / nad / ntc / rms` 都是 `true`，**只有 `res` 是 `false`**。
+
+而同一批组在 `progress/v2`（按任务组）里是 `finished=true`。
+
+### 三个口径并排
+
+| 口径 | 位置 | 结果 |
+| --- | --- | --- |
+| 按任务组 | `progress/v2` | 必修 33/33 `finished=true` |
+| 按单元 | `course_progress` | `lastSubmit=0`，每组 `res=false` |
+| 门户任务点 | 课程绑定 `finish_point_num/total_point_num` | **0/33** |
+| 总评 | `lsa-sc/student/score/user-score` | **7.3 / 100** |
+
+**推论（待确认）**：`res` 很可能就是「结果/提交」判定位 —— 它一路 false，
+与门户 0/33 一致；而 `finished=true` 只表示「本组任务已走完流程」，不等于
+「平台认为你交了」。这解释了为什么刷时长、刷任务都不推门户进度条：
+**推的是 `finished`，门户看的是 `res` / 任务点。**
+
+下一步要验证的是：什么样的动作会让 `res` 变 true（真提交一次试试），
+以及 `res` 变 true 之后门户任务点会不会跟着 +1。
