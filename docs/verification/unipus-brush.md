@@ -597,3 +597,38 @@ course_progress：该组 res=None，单元 flag.lastSubmit 仍是 "0"
 - 还是「教师端布置、学生端只读」的另一套？
 
 对上了，才知道门户进度条该由什么动作推动；对不上就说明它压根不是学生能推动的指标。
+
+## 18. 题目链路实测（2026-12-01）
+
+取题 / 取标准答案在**真实客观题组**上验证通过：
+
+```
+Exercise 1  type=single-choice → 2 题 / 2 答案
+Exercise 2  type=single-choice → 1 题 / 1 答案
+```
+
+用法要点（踩过的坑）：
+
+- `fetch_questions` / `fetch_standard_answers` 要传 **`Assignment(remote_id=...)`**，
+  传字符串会报 `'str' object has no attribute 'remote_id'`；
+- `Assignment.remote_id` 必须是 `实例ID/分组ID`（分隔符是**斜杠**）；
+- `Question` 对象的字段名不是 `index`（模型里另有其名），取值前先看
+  `kedaibiao/core/models.py`，别照猜。
+
+也就是说「取题 → 取标准答案 → 构造提交 → 真提交」这条链路，前面三段
+（取题、取答案、构造）都已在真实数据上跑通；最后一段「真提交」也在
+§17 用一组 `Learning objectives` 验证过（`submitted=true, server_finish=true`）。
+
+至此 U校园 AI 版这一轮能测的都测完了，结论汇总：
+
+| 能力 | 状态 |
+| --- | --- |
+| 取题 / 取标准答案 | ✅ 实测 2 题/2 答案、1 题/1 答案 |
+| 构造提交计划（干跑） | ✅ `can_submit=true` |
+| 真提交任务组 | ✅ `submitted=true`、回读 `server_finish=true` |
+| 作业清单（含待作答/批阅中/已批阅） | ✅ 12 条已批阅全列出 |
+| 考试列表 | ✅ 1 条 iTEST 单元作业（12-07 截止） |
+| 新版成绩 / 考核方案 | ✅ 总评 7.3 / 系统默认方案 |
+| 完成进度（三口径） | ✅ 已并排展示 |
+| 刷时长（房间池/任务模式/页面挂机） | ❌ 三条路都不累积 |
+| 门户任务点 0/33 | ⚠️ 与 `progress/v2` 的 33/33 不是一套账，来源待定 |
