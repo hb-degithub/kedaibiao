@@ -493,3 +493,43 @@ UnipusApiError: [ucontent] 业务失败（code=100002）…/newExploration/submi
 
 > 注意：`resource-detail/20000943872` 是「大学英语I（二）B班」下的视听说教程2，
 > 与前面按课程号 `20001188271`（B3 班）统计的**不是同一门课**，两者别混。
+
+## 15. 决定性实验（2026-12-01）：真页面挂机也**不累积时长**
+
+§14 的下一步做完了：从门户点任务项，**真的**进了带完整参数的教材页。
+
+### 怎么进的（这就是缺的那一环）
+
+`uai.unipus.cn/app/cmgt/resource-detail/<resourceId>` → 点 `Unit 1` →
+点任务项（如 `Learning objectives`）→ **页面自己跳到**：
+
+```
+https://ucontent.unipus.cn/_explorationpc_default/pc.html
+    ?cid=1581876312442962069
+    &theme=3264FA
+    &aitutorialId=25556
+    &cloudCurriculaId=264706      ← 注意：和裸开时的 342051 不同
+    &source=cloud&courseResourceId=...
+```
+
+关键参数是 **`aitutorialId` / `cloudCurriculaId` / `theme`** —— 裸开 `pc.html`
+时没有这些，所以停在「初始化 / undefined」。
+
+### 进去之后发生了什么（挂机 180 秒）
+
+| 时间 | 请求 |
+| --- | --- |
+| 5s | `POST /course/api/v3/newExploration/submit`，`submitType: 2`，`quesDatas: []`（学习类任务无题） |
+| 7s | `GET /course/api/v2/course_progress/<实例>/<单元>/<open_id>` ×3（新发现的进度接口） |
+| 7s → 180s | **零上报**（175 秒里一条都没有） |
+
+### 结论
+
+**挂机不累积时长**，这次是在「真登录 + 真页面 + 带参进入」的条件下验证的：
+
+- 平台只在**打开/提交任务的那一刻**记一次事件；
+- 之后没有心跳、没有周期上报，页面停着不会让时长增长；
+- 所以房间池（§13）、任务模式（§13）、页面挂机（本节）三条路**都不累积时长**。
+
+理论上还剩一种可能：**反复打开任务**让每次都记一次（未验证）。但那已经
+不是「挂机」，而是模拟点击循环，收益与风险都要另算，不建议默认开启。
