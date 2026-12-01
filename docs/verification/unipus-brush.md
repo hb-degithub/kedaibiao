@@ -569,3 +569,31 @@ https://ucontent.unipus.cn/_explorationpc_default/pc.html
 
 下一步要验证的是：什么样的动作会让 `res` 变 true（真提交一次试试），
 以及 `res` 变 true 之后门户任务点会不会跟着 +1。
+
+## 17. 真提交一次，验证 `res` 是不是「提交判定位」（结论：**不是**）
+
+顺手做了 §16 的待验证项：挑一个未满分的必修组
+（`Learning objectives`，组 `6f917c7d1d32d9d`）**真提交**了一次。
+
+```
+提交结果：dry_run=false, submitted=true, ok=true, server_finish=true,
+          first_pass=1796120600
+progress/v2：前 {finished: True, full_marks: False}
+             后 {finished: True, full_marks: False}   ← 没变
+course_progress：该组 res=None，单元 flag.lastSubmit 仍是 "0"
+```
+
+**所以 §16 的推论被否掉了**：`res` / `lastSubmit` 与「任务组提交」无关 ——
+真提交成功后它们纹丝不动。`res` 不是提交判定位。
+
+目前知道的只是：`res` 对那些组**没有条目**（None），不是 false；
+真正派生出 `0/33` 的应该是**考核方案里的任务点定义**
+（`lsa-sc/student/plan/detail` 的 `categories`，含 `TEXTBOOK` 等类别）。
+
+### 下一步
+
+拿 `plan/detail` 的 `categories[].items` 明细，去对「33」这个数字：
+- 是「方案里定义的必修任务点总数」？
+- 还是「教师端布置、学生端只读」的另一套？
+
+对上了，才知道门户进度条该由什么动作推动；对不上就说明它压根不是学生能推动的指标。
