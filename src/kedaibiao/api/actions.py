@@ -2187,6 +2187,82 @@ async def _unipus_submit(adapter: Any, params: dict[str, Any]) -> dict[str, Any]
     )
 
 
+async def _unipus_progress(adapter: Any, params: dict[str, Any]) -> dict[str, Any]:
+    """某门教材的**完成进度**：门户口径 + 教材必修组 + 学习时长（只读）。
+
+    为什么单列一个动作：门户进度条（``0/33``）与教材任务组是两套账
+    （见 ``docs/verification/unipus-brush.md`` §10）。这里把两边并排给出，
+    免得只看一个数字就以为「没做」。
+
+    数据来源：
+    - 门户 ``homework/exam`` 之外的两块：``finish_point_num/total_point_num``（课程绑定）
+    - 教材目录 + 必修集 + ``progress/v2``：必修组数 / 已完成 / 满分 / 未满分
+    - 成绩账本 ``aca/plan/detail`` + ``achievement/queryUserScore``：
+      逐教材的 ``process``（任务点）与 ``duration``（学习时长）
+    """
+    name = _pinco_platform(adapter)
+    course_id = _pinco_require(params, "course", "课程号")
+    courses = await adapter.list_courses()
+    course = next((c for c in courses if str(c.remote_id) == course_id), None)
+    if course is None:
+        raise ActionInputError(
+            f"找不到课程 {course_id!r}；先用 unipus courses 看有哪些课程号"
+        )
+
+    tree = await adapter.native_course_tree(course, with_state=True, state_scope="required")
+    groups = [g for unit in tree.get("units") or [] for g in (unit.get("groups") or [])]
+    required = [g for g in groups if g.get("required")]
+    finished = [g for g in required if g.get("finished")]
+    full = [g for g in required if g.get("full_marks")]
+
+    raw = course.raw if isinstance(course.raw, dict) else {}
+    finish_point = raw.get("finish_point_num")
+    total_point = raw.get("total_point_num")
+
+    books: list[dict[str, Any]] = []
+    try:
+        ledger = await adapter.native_grade_ledger(course)
+        for node in ledger.get("items") or []:
+            for book in node.get("books") or []:
+                books.append({
+                    "name": str(book.get("name") or "")[:34],
+                    "process": str(book.get("process") or ""),
+                    "duration": str(book.get("duration") or ""),
+                    "score": str(book.get("score") if book.get("score") is not None else ""),
+                    "percent": str(book.get("percent") or ""),
+                })
+    except Exception as exc:  # noqa: BLE001 - 账本读不到不影响主口径
+        books = [{"name": f"（成绩账本读取失败：{type(exc).__name__}）",
+                  "process": "", "duration": "", "score": "", "percent": ""}]
+
+    return detail(
+        platform=name, action="progress", label="完成进度",
+        title=f"{course.name} · 完成进度",
+        fields=[
+            _field("课程号", course_id),
+            _field("门户进度（任务点口径）",
+                   f"{finish_point if finish_point is not None else '?'}"
+                   f"/{total_point if total_point is not None else '?'}"),
+            _field("教材必修组", f"{len(required)} 组"),
+            _field("已完成（有首交记录）", f"{len(finished)} 组"),
+            _field("满分或内容组", f"{len(full)} 组"),
+            _field("未满分", f"{max(0, len(finished) - len(full))} 组"),
+        ],
+        sections=[{
+            "label": "逐教材任务点 / 学习时长（成绩账本）",
+            "kind": "table",
+            "columns": [
+                column("name", "教材 / 考核项"), column("process", "任务点"),
+                column("duration", "学习时长"), column("score", "得分"),
+                column("percent", "百分比"),
+            ],
+            "rows": books,
+        }],
+        note="门户进度与教材必修组是两套口径；刷时长记的是账号级时长，"
+             "不保证推动门户进度条（实测见 docs/verification/unipus-brush.md §10）。",
+    )
+
+
 async def _unipus_exams(adapter: Any, params: dict[str, Any]) -> dict[str, Any]:
     """AI 版「我的考试」—— 门户聚合出来的考试列表（只读）。
 
@@ -2265,6 +2341,19 @@ async def _unipus_homework(adapter: Any, params: dict[str, Any]) -> dict[str, An
 
 
 def _register_unipus() -> None:
+    register(
+        ActionSpec(
+            platform="unipus",
+            name="progress",
+            label="完成进度（门户 + 教材 + 时长）",
+            description=(
+                "并排给出三套口径：门户任务点数、教材必修组的完成/满分、"
+                "成绩账本里的逐教材任务点与学习时长（只读）"
+            ),
+            params=(ActionParam("course", "课程号", required=True),),
+        ),
+        _unipus_progress,
+    )
     register(
         ActionSpec(
             platform="unipus",

@@ -2161,3 +2161,71 @@ class TestMsToText(unittest.TestCase):
         for value in (None, "", 0, -5, "abc", True):
             with self.subTest(value=value):
                 self.assertEqual(_ms_to_text(value), "")
+
+
+class TestProgressAction(unittest.IsolatedAsyncioTestCase):
+    """完成进度动作：把三套口径并排给出来（门户任务点 / 必修组 / 成绩账本）。"""
+
+    @classmethod
+    def setUpClass(cls) -> None:
+        from kedaibiao.api import actions
+
+        actions.load_builtin_actions()
+
+    async def test_reports_three_views(self) -> None:
+        from kedaibiao.api import actions
+
+        tree = {
+            "units": [{"groups": [
+                {"id": "g1", "required": True, "finished": True, "full_marks": True},
+                {"id": "g2", "required": True, "finished": True, "full_marks": False},
+                {"id": "g3", "required": False, "finished": True, "full_marks": True},
+            ]}],
+        }
+        ledger = {"items": [{"books": [
+            {"name": "视听说2", "process": "0/33", "duration": "00:00:02",
+             "score": "0.0", "percent": "30.0"},
+        ]}]}
+        course = Course(
+            remote_id="20001188271", name="视听说教程2",
+            raw={"finish_point_num": 0, "total_point_num": 33},
+        )
+
+        class _Adapter:
+            name = "unipus"
+            display_name = "U校园 AI 版（Unipus）"
+
+            async def list_courses(self):
+                return [course]
+
+            async def native_course_tree(self, c, *, with_state=True, state_scope="required"):
+                return tree
+
+            async def native_grade_ledger(self, c):
+                return ledger
+
+        out = await actions.get_handler("unipus", "progress")(
+            _Adapter(), {"course": "20001188271"}
+        )
+        fields = {f["label"]: f["value"] for f in out["fields"]}
+        self.assertEqual(fields["门户进度（任务点口径）"], "0/33")
+        self.assertEqual(fields["教材必修组"], "2 组")
+        self.assertEqual(fields["已完成（有首交记录）"], "2 组")
+        self.assertEqual(fields["满分或内容组"], "1 组")
+        rows = out["sections"][0]["rows"]
+        self.assertEqual(rows[0]["duration"], "00:00:02")
+
+    async def test_unknown_course_is_input_error(self) -> None:
+        from kedaibiao.api import actions
+        from kedaibiao.api.actions import ActionInputError
+
+        class _Adapter:
+            name = "unipus"
+
+            async def list_courses(self):
+                return []
+
+        with self.assertRaises(ActionInputError):
+            await actions.get_handler("unipus", "progress")(
+                _Adapter(), {"course": "nope"}
+            )
