@@ -655,3 +655,56 @@
 
 ⚠️ 注意：**考试的作答与交卷在 iTEST**（`itestcloud.unipus.cn`），不在本适配器里。
 门户只负责把考试列出来并给入口；真要自动作答，走 `itest` 适配器。
+
+## 13. 全站接口巡检（2026-12-01，登录态 + 真页面）
+
+方法：无头浏览器真登录，依次走 首页 → 课程管理 → 教程详情（作业/考核方案/
+综合成绩/补充资源）→ 数字教材 → 我的作业 → 我的考试 → U听说 → 成绩中心
+→ 教材页（Unit 1 → 任务项，真进 pc.html），全程抓 XHR。
+
+**共 29 个接口**，按是否已接线分三类：
+
+### 已接线（适配器在用）
+
+`account/user/info`、`cmgt/course/my/bookshelf`、
+`cmgt/course/getCourseListByStudent`、`cmgt/course/getCourseResourceInfoById/{id}`、
+`tla/courseStudyStrategy/detail`、`portal/v1/exam/student-exams`、
+`portal/v1/homework/student-aggregation`、`portal_api/modules/student`，
+ucontent 的 `course/api/course/{id}/default`、`v3/content`、`v3/answer`、
+`v3/newExploration/submit`、`progress/v2`。
+
+### 巡检新发现、**已登记未接线**（都实测存在，只差参数）
+
+| 方法 | 路径 | 必填参数 | 用途 |
+| --- | --- | --- | --- |
+| POST | `/api/hwucs/student/work/list` | `status` | 学生作业分页列表 |
+| POST | `/api/lsa-sc/student/score/user-score` | `courseInstanceId` | 成绩（`aca/achievement/queryUserScore` 的新版） |
+| POST | `/api/lsa-sc/student/plan/detail` | — | 计划详情（`aca/plan/detail` 的新版） |
+| POST | `/api/tla/courseStudy/courseDetail` | `params` | 课程学习详情 |
+| POST | `/api/tla/courseStudy/courseList` | — | 课程学习列表 |
+| GET | `/api/cmgt/live/course-live-info` | `courseId` | 直播课信息 |
+| GET | `/api/cmgt/course/getResourceKnowledgeId/{resource}` | — | 知识图谱 ID |
+| POST | `/api/studio/customCourse/nx/option/unit/config` | — | 自定义课程单元配置 |
+| POST | `/api/cmgt/course/external-file/user/resourceFile` | — | 外部文件资源 |
+| POST | `/api/nca/notification/redDot` | — | 红点通知 |
+| GET | `/api/menu`、`/api/user/query-config` | — | 前端菜单与用户配置 |
+| GET | `/course/api/v2/course_progress/{course}/{unit}/{open_id}` | — | **按单元**进度（与 `progress/v2` 的按任务组不同） |
+| GET | `/course/api/v3/course/guideVideo/{course}/{unit}` | — | 导学视频 |
+| GET | `/course/api/v3/storyLine/getList/{course}` | — | 故事线（非「新未来教程」返回空） |
+
+参数是从平台的校验报错里读出来的，例如：
+
+```
+POST /api/hwucs/student/work/list          → code=100  status不能为空
+POST /api/lsa-sc/student/score/user-score  → code=2110 courseInstanceId 不能为空
+POST /api/tla/courseStudy/courseDetail     → code=100  params is empty!
+GET  /api/cmgt/live/course-live-info       → code=100  Required request parameter 'courseId'
+```
+
+### 两个「进度」口径要分清
+
+- `progress/v2`：**按任务组**（我们一直在用，`native_course_tree` 的 with_state 靠它）；
+- `course_progress`：**按单元**（页面在打开任务时连打 3 次，返回 200 或 **204**
+  —— 204 表示该单元还没记录）。
+
+这也是「0/33」悬案可以再对一次的第三个数据源。

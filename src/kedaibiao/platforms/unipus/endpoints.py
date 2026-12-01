@@ -93,6 +93,40 @@ PORTAL_HOMEWORK_AGGREGATION: Final[str] = "/api/portal/v1/homework/student-aggre
 #: ``examStartTime`` ``examEndTime``（epoch 毫秒）/ ``examUrl``（指到
 #: itestcloud 的考试页）/ ``tagNames`` / ``realEnrollStuCount``。
 PORTAL_STUDENT_EXAMS: Final[str] = "/api/portal/v1/exam/student-exams"
+#: 2026-12-01 全站巡检发现但**未接线**的端点（都实测存在、只差参数）。
+#: 记在这里的价值：下次要查作业/成绩/学习详情时不用再抓一遍包。
+#: - ``POST /api/hwucs/student/work/list``：学生作业分页列表，必填 ``status``
+#: - ``POST /api/lsa-sc/student/score/user-score``：成绩，必填 ``courseInstanceId``
+#: - ``POST /api/lsa-sc/student/plan/detail``：计划详情（aca/plan/detail 的新版）
+#: - ``POST /api/tla/courseStudy/courseDetail``：课程学习详情，必填 ``params``
+#: - ``POST /api/tla/courseStudy/courseList``：课程学习列表
+#: - ``GET  /api/cmgt/live/course-live-info``：直播课信息，必填 ``courseId``
+#: - ``GET  /api/cmgt/course/getResourceKnowledgeId/{resource}``：知识图谱 ID
+#: - ``POST /api/studio/customCourse/nx/option/unit/config``：自定义课程单元配置
+#: - ``POST /api/cmgt/course/external-file/user/resourceFile``：外部文件资源
+#: - ``POST /api/nca/notification/redDot``：红点通知
+#: - ``GET  /api/menu`` / ``GET /api/user/query-config``：前端菜单与用户配置
+#: ucontent 侧：
+#: - ``GET  /course/api/v2/course_progress/{course}/{unit}/{open_id}``：按单元进度
+#: - ``GET  /course/api/v3/course/guideVideo/{course}/{unit}``：导学视频
+#: - ``GET  /course/api/v3/storyLine/getList/{course}``：故事线（非新未来教程返回空）
+PORTAL_HOMEWORK_LIST: Final[str] = "/api/hwucs/student/work/list"
+PORTAL_USER_SCORE_V2: Final[str] = "/api/lsa-sc/student/score/user-score"
+PORTAL_PLAN_DETAIL_V2: Final[str] = "/api/lsa-sc/student/plan/detail"
+PORTAL_STUDY_DETAIL: Final[str] = "/api/tla/courseStudy/courseDetail"
+PORTAL_STUDY_LIST: Final[str] = "/api/tla/courseStudy/courseList"
+PORTAL_LIVE_INFO: Final[str] = "/api/cmgt/live/course-live-info"
+PORTAL_KNOWLEDGE_ID: Final[str] = (
+    "/api/cmgt/course/getResourceKnowledgeId/{course_resource_id}"
+)
+UCONTENT_COURSE_PROGRESS: Final[str] = (
+    "/course/api/v2/course_progress/{course_id}/{unit_id}/{open_id}"
+)
+UCONTENT_GUIDE_VIDEO: Final[str] = (
+    "/course/api/v3/course/guideVideo/{course_id}/{unit_id}"
+)
+UCONTENT_STORY_LINE: Final[str] = "/course/api/v3/storyLine/getList/{course_id}"
+
 #: 首页模块清单（只读、给界面用；目前不接线，记在这里免得下次重抓）
 PORTAL_MODULES_STUDENT: Final[str] = "/api/portal_api/modules/student"
 PORTAL_MODULES_PLATFORM: Final[str] = "/api/portal_api/modules/platform"
