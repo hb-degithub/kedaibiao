@@ -452,3 +452,44 @@ UnipusApiError: [ucontent] 业务失败（code=100002）…/newExploration/submi
 要真让时长涨，只有两条：
 - 人真的在页面里学（或让页面自己上报 —— 但页面需要一套我们注入不进去的会话，见 §12）；
 - 接受它只记账号级、不影响教材与成绩。
+
+## 14. 无头浏览器「实际学习」的进展（2026-12-01）
+
+结论先行：**登录与页面级会话已经打通，但学习播放器还没拿到**。
+
+### 已经打通的（关键技术点）
+
+1. **无头浏览器能真登录** `https://uai.unipus.cn/portal/sso/login`：
+   - 表单要等渲染（约 5–7s），选择器用 `input[type=text]` 而不是
+     `input[name=username]`（后者匹配不到，会误判成 no-form）；
+   - 输入必须用 **React setter**
+     （`Object.getOwnPropertyDescriptor(HTMLInputElement.prototype,'value').set`）
+     再 dispatch `input`，否则受控组件收不到值，提交后仍停在登录页；
+   - 提交按钮是 `.usso-login-btn`，点完直接跳 `https://uai.unipus.cn/portal`。
+2. **登录后 ucontent 的会话是自动种上的**：再开 ucontent 页面时，
+   cookie 里多了 `ucontent` / `sessionid` / `csrftoken` —— 之前用
+   `capture` 拿到的 cookie 里没有这三项，所以那时必然被踢回登录页。
+   （这条修正了 §12 的结论：不是「注入不进去」，而是**注入的那份缺会话**。）
+
+### 还差的
+
+3. **裸开 `pc.html` 不行**：即使已登录，页面停在
+   「程序正在初始化，请耐心等待 / undefined」；控制台是干净的
+   （无异常、无 4xx），但打印 `appName: ========>`、`user: ========>`
+   都是空 —— 说明 `pc.html` 要靠门户**传参**（token/appName 等），不能裸开。
+4. **真实学习入口在门户**：
+   `https://uai.unipus.cn/app/cmgt/course-management` → 点教程卡 →
+   `https://uai.unipus.cn/app/cmgt/resource-detail/<resourceId>`
+   （页内有「教程学习 / 教程目录 / 开始学习 / 学习记录」）。
+   点「开始学习」**当前页不跳转**，大概率是开新标签页或新窗口 ——
+   下一步要在 CDP 里开 `Target.setDiscoverTargets` 抓新 target 的 URL。
+
+### 下一步（照这个顺序做）
+
+1. 登录后进 `resource-detail/<id>`，监听 `Target.targetCreated` 拿播放器 URL；
+2. 在播放器页挂机，抓含 `progress/study/duration` 的请求，确认平台自己在上报；
+3. 只有在「页面自己上报 + 成绩账本 duration 真的涨」同时成立时，才算
+   页面级挂机可用；否则仍应回到「时长不可刷」的结论。
+
+> 注意：`resource-detail/20000943872` 是「大学英语I（二）B班」下的视听说教程2，
+> 与前面按课程号 `20001188271`（B3 班）统计的**不是同一门课**，两者别混。
