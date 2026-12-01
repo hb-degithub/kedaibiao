@@ -718,6 +718,42 @@ class UnipusAdapter(PlatformAdapter):
             })
         return out
 
+    async def list_student_works(
+        self, status: int = 2, *, page: int = 1, size: int = 20
+    ) -> list[dict[str, Any]]:
+        """学生作业列表（AI 版 ``/api/hwucs/student/work/list``，只读）。
+
+        ``status`` 的语义来自平台自己的校验报错原文：
+        **0 = 待作答，1 = 批阅中，2 = 已批阅**。
+
+        与 :meth:`homework_summary` 互补：那个只给子系统入口链接，
+        这个才是作业本体（作业号 / 名称 / 截止 / 得分 / 能否重交）。
+        """
+        body = await self.client().request(
+            endpoints.UnipusApp.PORTAL, "POST", endpoints.PORTAL_HOMEWORK_LIST,
+            family=endpoints.UnipusApp.PORTAL.value, host_headers=True,
+            payload={"status": status, "pageNum": page, "pageSize": size},
+        )
+        value = body.get("value") if isinstance(body, dict) else {}
+        value = value if isinstance(value, dict) else {}
+        out: list[dict[str, Any]] = []
+        for item in value.get("dataList") or []:
+            if not isinstance(item, dict):
+                continue
+            out.append({
+                "work_id": str(item.get("id") or ""),
+                "name": str(item.get("name") or ""),
+                "status": status,
+                "course": str(item.get("courseName") or ""),
+                "score": item.get("score"),
+                "total_points": item.get("totalPoints"),
+                "end_at": _ms_to_text(item.get("endTime")),
+                "submit_at": _ms_to_text(item.get("submitTime")),
+                "can_answer": bool(item.get("canAnswer")),
+                "redo": bool(item.get("redoFlag")),
+            })
+        return out
+
     async def homework_summary(self) -> dict[str, Any]:
         """AI 版「我的作业」聚合（只读）。
 

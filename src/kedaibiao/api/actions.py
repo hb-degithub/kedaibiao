@@ -2315,7 +2315,32 @@ async def _unipus_homework(adapter: Any, params: dict[str, Any]) -> dict[str, An
         }
         for key in sorted(set(entries) | set(prelogin) | set(status))
     ]
+    # 作业本体：门户聚合只给入口，真实清单在 hwucs/student/work/list
+    works_rows: list[dict[str, Any]] = []
+    works_note = ""
+    try:
+        works = []
+        for status, label in ((0, "待作答"), (1, "批阅中"), (2, "已批阅")):
+            for row in await adapter.list_student_works(status, size=20):
+                row["status_label"] = label
+                works.append(row)
+        works_rows = works
+        works_note = f"共 {len(works)} 条（0-待作答 / 1-批阅中 / 2-已批阅）"
+    except Exception as exc:  # noqa: BLE001 - 清单读不到不影响入口信息
+        works_note = f"读取失败：{type(exc).__name__}"
+
     sections = [
+        {
+            "label": "作业清单（作业本体）" + (f" · {works_note}" if works_note else ""),
+            "kind": "table",
+            "columns": [
+                column("name", "作业"), column("course", "课程"),
+                column("status_label", "状态"), column("end_at", "截止"),
+                column("score", "得分"), column("total_points", "满分"),
+                column("redo", "可重交"), column("work_id", "作业号", mono=True),
+            ],
+            "rows": works_rows,
+        },
         {
             "label": "训练统计",
             "kind": "fields",

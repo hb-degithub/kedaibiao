@@ -2229,3 +2229,38 @@ class TestProgressAction(unittest.IsolatedAsyncioTestCase):
             await actions.get_handler("unipus", "progress")(
                 _Adapter(), {"course": "nope"}
             )
+
+
+class TestStudentWorks(unittest.IsolatedAsyncioTestCase):
+    """作业本体清单：hwucs/student/work/list（status 0/1/2 = 待作答/批阅中/已批阅）。"""
+
+    PAYLOAD = {
+        "code": 1, "msg": "SUCCESS", "success": True,
+        "value": {"total": 2, "dataList": [
+            {"id": 826375991504553556, "name": "25-26-1新标准B1U4课前测试3",
+             "courseName": "大学英语I（一）B班", "score": 0.0, "totalPoints": 13,
+             "endTime": 1766967659000, "submitTime": 1766960000000,
+             "canAnswer": False, "redoFlag": False},
+            {"id": 813255210011853237, "name": "25-26-1新标准B1U2课前测试3",
+             "courseName": "大学英语I（一）B班", "score": 12.0, "totalPoints": 13,
+             "endTime": None, "submitTime": None, "canAnswer": True, "redoFlag": True},
+        ]},
+    }
+
+    async def test_normalizes_works(self) -> None:
+        adapter, fake = make_adapter(json_response(self.PAYLOAD))
+        rows = await adapter.list_student_works(2, size=5)
+        self.assertEqual(len(rows), 2)
+        first = rows[0]
+        self.assertEqual(first["work_id"], "826375991504553556")
+        self.assertEqual(first["status"], 2)
+        self.assertEqual(first["total_points"], 13)
+        self.assertRegex(first["end_at"], r"^\d{4}-\d{2}-\d{2} \d{2}:\d{2}$")
+        self.assertFalse(first["redo"])
+        self.assertTrue(rows[1]["redo"])
+        self.assertEqual(rows[1]["end_at"], "")
+
+    async def test_empty_list(self) -> None:
+        adapter, _ = make_adapter(json_response(
+            {"code": 1, "msg": "SUCCESS", "value": {"total": 0, "dataList": None}}))
+        self.assertEqual(await adapter.list_student_works(0), [])
