@@ -29,11 +29,11 @@ from kedaibiao.platforms.unipus.duration import (
     ENGINE_PONG,
     KICK_CLIENT,
     KICK_PAGE_URL,
-    RSetUpdate,
     DurationConfigError,
     DurationGateError,
     DurationProtocolError,
     DurationTransportError,
+    RSetUpdate,
     SessionDurationReporter,
     SocketDurationTransport,
     apply_mask,
@@ -403,7 +403,9 @@ class TestHandshake(unittest.TestCase):
 
 
 class TestSocketTransportFrames(unittest.TestCase):
-    def _connected_transport(self, incoming: bytes = b"") -> tuple[SocketDurationTransport, ClientSocket]:
+    def _connected_transport(
+        self, incoming: bytes = b""
+    ) -> tuple[SocketDurationTransport, ClientSocket]:
         sock = HandshakeSocket()
         sock.incoming = incoming
         transport = SocketDurationTransport(
@@ -906,21 +908,122 @@ class TestCreditedObservation(unittest.TestCase):
         self.assertEqual(report.credited_seconds, 0.0)
 
 
-
-if __name__ == "__main__":
-    unittest.main()
-
-
 # --------------------------------------------------------------------------
-# 真实任务模式（刷课）：unipusio + start/stop
+# 真实任务模式（学习计时）：unipusio + start/stop（2026-12-02 实测协议）
 # --------------------------------------------------------------------------
+#
+# 这些测试锁的是**实测事实**，不是参考实现的猜测：
+#
+# - ``client == "pc"``（不是 "U校园pc"）；
+# - ``start`` 与 ``stop`` 都带 ``timer``（毫秒）；
+# - ``tag2`` 是真实 micro（不是单元 id）；
+# - 每个目标只发一次 ``start`` / 一次 ``stop``，中间靠 ping 维持；
+# - ack 帧 ``43/userActivities,<id>[{"code":0,...}]`` 要能被认出来。
+
+
+#: 入房回执（实测形状）
+JOIN_ACK = "40/userActivities,"
+#: stop 之后服务端还会补一条 ``40`` 命名空间消息；顺手验证它不会被当成 ack
+BARE_40 = "40"
+
+
+def _ack(index: int, *, code: int = 0, msg: str = "ok", **extra: object) -> str:
+    """拼一条实测形状的 ack：``43/userActivities,<id>[{"code":0,...}]``。"""
+    body = {"code": code, "msg": msg, **extra}
+    return f"43/userActivities,{index}{json.dumps([body], ensure_ascii=False)}"
+
+
+def _task_event(frame: str) -> object:
+    """从 ``42/userActivities,<id>["start",{...}]`` 里取出事件名。"""
+    return json.loads(frame[frame.index("["):])[0]
+
+
+class TaskClock:
+    """虚拟时钟 + 毫秒时间源（两者同步，便于断言 timer 差）。"""
+
+    def __init__(self, epoch_ms: int = 1_700_000_000_000) -> None:
+        self.now = 0.0
+        self.epoch_ms = epoch_ms
+
+    def __call__(self) -> float:
+        return self.now
+
+    def sleep(self, seconds: float) -> None:
+        self.now += seconds
+
+    def wall_ms(self) -> int:
+        return int(self.epoch_ms + self.now * 1000)
+
+
+class TestTaskAck(unittest.TestCase):
+    """ack 是「这条 start/stop 被接受没有」的唯一信号，必须解析得住。"""
+
+    def test_start_ack_with_concurrent(self) -> None:
+        ack = duration.parse_task_ack(
+            '43/userActivities,0[{"code":0,"msg":"ok","concurrent":1}]'
+        )
+        assert ack is not None
+        self.assertEqual(ack.index, 0)
+        self.assertTrue(ack.ok)
+        self.assertEqual(ack.concurrent, 1)
+        self.assertEqual(ack.msg, "ok")
+
+    def test_stop_ack(self) -> None:
+        ack = duration.parse_task_ack('43/userActivities,1[{"code":0,"msg":"ok"}]')
+        assert ack is not None
+        self.assertEqual(ack.index, 1)
+        self.assertTrue(ack.ok)
+
+    def test_string_code_zero_is_ok(self) -> None:
+        ack = duration.parse_task_ack('43/userActivities,2[{"code":"0"}]')
+        assert ack is not None
+        self.assertTrue(ack.ok, "平台 code 类型不稳定，字符串 0 也算接受")
+
+    def test_nonzero_code_is_not_ok(self) -> None:
+        ack = duration.parse_task_ack(
+            '43/userActivities,3[{"code":100002,"msg":"没有权限"}]'
+        )
+        assert ack is not None
+        self.assertFalse(ack.ok)
+        self.assertEqual(ack.msg, "没有权限")
+
+    def test_bool_code_is_not_ok(self) -> None:
+        ack = duration.parse_task_ack('43/userActivities,0[{"code":false}]')
+        assert ack is not None
+        self.assertFalse(ack.ok, "False == 0 不能当成 code 0")
+
+    def test_non_ack_frames(self) -> None:
+        for frame in (
+            "",
+            BARE_40,
+            "2",
+            "3",
+            JOIN_ACK,
+            '42/userActivities,0["start",{"module":"g"}]',
+            "43/userActivities,0[not json]",
+            '43/userActivities,0"text"',
+        ):
+            with self.subTest(frame=frame):
+                self.assertIsNone(duration.parse_task_ack(frame))
+
+    def test_custom_namespace(self) -> None:
+        self.assertIsNone(duration.parse_task_ack('43/other,0[{"code":0}]'))
+        self.assertIsNotNone(
+            duration.parse_task_ack('43/other,0[{"code":0}]', namespace="/other")
+        )
 
 
 class TestTaskModeFrames(unittest.TestCase):
-    def _target(self) -> Any:
-        return duration.TaskTarget(
-            instance="course-v2:abc+book+2024", unit="u1", group="u1g2", name="Exercise 1"
-        )
+    def _target(self, **overrides: object) -> duration.TaskTarget:
+        payload: dict[str, object] = {
+            "instance": "course-v2:abc+book+2024",
+            "unit": "u1",
+            "group": "u1g2",
+            "micro": "m7",
+            "name": "Exercise 1",
+        }
+        payload.update(overrides)
+        return duration.TaskTarget(**payload)  # type: ignore[arg-type]
 
     def test_task_url_uses_unipusio_path(self) -> None:
         url = duration.build_task_duration_url("open-1", "tok")
@@ -941,19 +1044,31 @@ class TestTaskModeFrames(unittest.TestCase):
         self.assertIn("cid=123", base)
         self.assertIn("cloudCurriculaId=456", base)
         self.assertIn("courseResourceId=789", base)
+        self.assertIn("source=cloud", base)
 
     def test_page_base_without_resource_id(self) -> None:
         base = duration.build_task_page_base(class_id="1", curricula_id="2")
         self.assertNotIn("courseResourceId", base)
 
-    def test_task_page_url_and_tag3(self) -> None:
+    def test_task_page_url_and_tag3_use_micro(self) -> None:
         target = self._target()
         url = target.page_url("https://ucontent.unipus.cn/pc.html?x=1")
-        self.assertTrue(url.endswith("#/course-v2:abc+book+2024/courseware/u1/u1/u1g2"))
+        self.assertTrue(
+            url.endswith("#/course-v2:abc+book+2024/courseware/u1/m7/u1g2")
+        )
         self.assertEqual(
             json.loads(target.tag3()),
-            {"microBlock": "u1/u1", "version": "1", "source": "ucontent"},
+            {"microBlock": "u1/m7", "version": "1", "source": "ucontent"},
         )
+
+    def test_micro_does_not_default_to_unit(self) -> None:
+        target = duration.TaskTarget(instance="inst", unit="u1", group="g1")
+        self.assertEqual(target.micro, "", "micro 不能悄悄回落到单元 id")
+        self.assertFalse(target.ready)
+
+    def test_micro_must_be_string(self) -> None:
+        with self.assertRaises(duration.DurationConfigError):
+            duration.TaskTarget(instance="i", unit="u1", group="g1", micro=7)  # type: ignore[arg-type]
 
     def test_join_frame_has_query_and_trailing_comma(self) -> None:
         frame = duration.build_task_join_frame("open-1", "tok")
@@ -961,31 +1076,150 @@ class TestTaskModeFrames(unittest.TestCase):
         self.assertIn("token=tok", frame)
         self.assertTrue(frame.endswith(","))
 
-    def test_start_frame_shape(self) -> None:
-        frame = duration.build_task_start_frame(self._target(), page_base="PB")
-        self.assertTrue(frame.startswith('42/userActivities,0["start",'))
-        payload = json.loads(frame.split('42/userActivities,0', 1)[1])
-        event, body = payload
-        self.assertEqual(event, "start")
-        self.assertEqual(body["module"], "u1g2")
-        self.assertEqual(body["moduleGroup"], "course-v2:abc+book+2024")
-        self.assertEqual(body["client"], "U校园pc")
-        self.assertEqual(body["tag1"], "u1")
-        self.assertTrue(body["url"].startswith("PB#/"))
-        self.assertNotIn("timer", body)
+    def test_join_frame_redaction_keeps_shape(self) -> None:
+        frame = duration.build_task_join_frame("open-1", "secret-token")
+        redacted = duration.redact_task_join_frame(frame)
+        self.assertIn("token=REDACTED", redacted)
+        self.assertNotIn("secret-token", redacted)
+        self.assertTrue(redacted.endswith(","), "末尾逗号是协议的一部分，不能丢")
+        self.assertIn("uuid=open-1", redacted)
 
-    def test_stop_frame_carries_timer(self) -> None:
-        frame = duration.build_task_stop_frame(
-            self._target(), page_base="PB", timer_ms=1700000000000
+    def test_start_payload_carries_timer_pc_and_micro(self) -> None:
+        payload = duration.build_task_start_payload(
+            self._target(), page_base="PB", timer_ms=1_700_000_000_123
         )
-        self.assertTrue(frame.startswith("42/userActivities,2"))
-        body = json.loads(frame.split('42/userActivities,2', 1)[1])[1]
-        self.assertEqual(body["timer"], 1700000000000)
+        self.assertEqual(payload["module"], "u1g2")
+        self.assertEqual(payload["moduleGroup"], "course-v2:abc+book+2024")
+        self.assertEqual(payload["client"], "pc")
+        self.assertEqual(payload["tag1"], "u1")
+        self.assertEqual(payload["tag2"], "m7", "tag2 必须是真实 micro")
+        self.assertEqual(payload["timer"], 1_700_000_000_123)
+        self.assertEqual(json.loads(payload["tag3"])["microBlock"], "u1/m7")
+        self.assertTrue(str(payload["url"]).startswith("PB#/"))
+
+    def test_start_payload_default_client_is_literal_pc(self) -> None:
+        payload = duration.build_task_start_payload(
+            self._target(), page_base="PB", timer_ms=1
+        )
+        self.assertEqual(payload["client"], "pc")
+        self.assertEqual(duration.TASK_CLIENT, "pc")
+
+    def test_start_payload_requires_micro(self) -> None:
+        target = duration.TaskTarget(instance="i", unit="u1", group="g1")
+        with self.assertRaises(duration.DurationConfigError):
+            duration.build_task_start_payload(target, page_base="PB", timer_ms=1)
+
+    def test_start_payload_requires_positive_timer(self) -> None:
+        for bad in (0, -5, True, 1.5, None):
+            with self.subTest(timer=bad), self.assertRaises(duration.DurationConfigError):
+                duration.build_task_start_payload(
+                    self._target(), page_base="PB", timer_ms=bad  # type: ignore[arg-type]
+                )
+
+    def test_start_frame_exact_shape(self) -> None:
+        frame = duration.build_task_start_frame(
+            self._target(), page_base="PB", timer_ms=1_700_000_000_123
+        )
+        self.assertTrue(
+            frame.startswith('42/userActivities,0["start",'),
+            "实测：入房之后第一条 start 的 ack id 是 0",
+        )
+        event, body = json.loads(frame[frame.index("["):])
+        self.assertEqual(event, "start")
+        self.assertEqual(body["client"], "pc")
+        self.assertEqual(body["timer"], 1_700_000_000_123)
+
+    def test_stop_frame_exact_shape(self) -> None:
+        frame = duration.build_task_stop_frame(
+            self._target(), page_base="PB", timer_ms=1_700_000_000_999
+        )
+        self.assertTrue(
+            frame.startswith('42/userActivities,1["stop",'),
+            "实测：紧跟 start 的 stop ack id 是 1",
+        )
+        event, body = json.loads(frame[frame.index("["):])
+        self.assertEqual(event, "stop")
+        self.assertEqual(body["timer"], 1_700_000_000_999)
+        self.assertEqual(body["tag2"], "m7")
+
+    def test_message_id_is_configurable(self) -> None:
+        frame = duration.build_task_start_frame(
+            self._target(), page_base="PB", timer_ms=1, message_id=7
+        )
+        self.assertTrue(frame.startswith("42/userActivities,7["))
+        with self.assertRaises(duration.DurationConfigError):
+            duration.build_task_start_frame(
+                self._target(), page_base="PB", timer_ms=1, message_id=-1
+            )
+
+
+class TestTaskModePlan(unittest.TestCase):
+    def _target(self) -> duration.TaskTarget:
+        return duration.TaskTarget(instance="inst", unit="u1", group="u1g1", micro="m1")
+
+    def test_plan_summary_and_pings(self) -> None:
+        plan = duration.plan_task_duration(
+            "open-1", "tok", [self._target()], seconds=60, page_base="PB"
+        )
+        self.assertEqual(plan.requested_seconds, 60)
+        self.assertEqual(plan.planned_pings(), 2, "60s / 20s 间隔 → 2 次 ping")
+        self.assertEqual(plan.total_seconds, 60)
+        self.assertIn("1 个目标", plan.summary())
+
+    def test_two_targets_double_total(self) -> None:
+        plan = duration.plan_task_duration(
+            "open-1", "tok", [self._target(), self._target()], seconds=30, page_base="PB"
+        )
+        self.assertEqual(plan.total_seconds, 60)
+        self.assertEqual(plan.planned_pings(), 2)
+
+    def test_plan_join_frame_is_redacted(self) -> None:
+        plan = duration.plan_task_duration(
+            "open-1", "tok-secret", [self._target()], seconds=60, page_base="PB"
+        )
+        self.assertIn("REDACTED", plan.join_frame)
+        self.assertNotIn("tok-secret", plan.join_frame)
+
+    def test_empty_targets_rejected(self) -> None:
+        with self.assertRaises(duration.DurationConfigError):
+            duration.plan_task_duration("open-1", "tok", [], seconds=60, page_base="PB")
+
+    def test_missing_page_base_rejected(self) -> None:
+        with self.assertRaises(duration.DurationConfigError):
+            duration.plan_task_duration(
+                "open-1", "tok", [self._target()], seconds=60, page_base=""
+            )
+
+    def test_missing_micro_rejected(self) -> None:
+        target = duration.TaskTarget(instance="inst", unit="u1", group="u1g1")
+        with self.assertRaises(duration.DurationConfigError):
+            duration.plan_task_duration(
+                "open-1", "tok", [target], seconds=60, page_base="PB"
+            )
+
+    def test_warns_realtime_accounting(self) -> None:
+        plan = duration.plan_task_duration(
+            "open-1", "tok", [self._target()], seconds=30, page_base="PB"
+        )
+        self.assertTrue(any("1×" in warning for warning in plan.warnings))
+
+    def test_warns_serial_total_time(self) -> None:
+        plan = duration.plan_task_duration(
+            "open-1", "tok", [self._target(), self._target()], seconds=60, page_base="PB"
+        )
+        self.assertTrue(any("逐组串行" in warning for warning in plan.warnings))
 
 
 class TestTaskModeRun(unittest.TestCase):
-    def _target(self) -> Any:
-        return duration.TaskTarget(instance="inst", unit="u1", group="u1g1")
+    def _target(self, **overrides: object) -> duration.TaskTarget:
+        payload: dict[str, object] = {
+            "instance": "inst",
+            "unit": "u1",
+            "group": "u1g1",
+            "micro": "m1",
+        }
+        payload.update(overrides)
+        return duration.TaskTarget(**payload)  # type: ignore[arg-type]
 
     def test_dry_run_never_connects(self) -> None:
         report = duration.run_task_duration(
@@ -995,57 +1229,191 @@ class TestTaskModeRun(unittest.TestCase):
         self.assertTrue(report.dry_run)
         self.assertFalse(report.connected)
         self.assertEqual(report.starts_sent, 0)
-        self.assertTrue(report.plan.start_frames)
-        self.assertTrue(report.plan.join_frame)
+        self.assertEqual(report.records, [])
+        self.assertIn("REDACTED", report.plan.join_frame)
+        self.assertIn("干跑", report.summary())
+        self.assertIn("预计 ping", report.summary())
 
-    def test_empty_targets_rejected(self) -> None:
-        with self.assertRaises(duration.DurationConfigError):
-            duration.run_task_duration("open-1", "tok", [], seconds=60, page_base="PB")
-
-    def test_short_session_warns_about_ramp(self) -> None:
-        plan = duration.plan_task_duration(
-            "open-1", "tok", [self._target()], seconds=30, page_base="PB"
-        )
-        self.assertTrue(any("60" in w for w in plan.warnings))
-
-    def test_run_sends_join_start_and_stop(self) -> None:
-        r_set = '42/userActivities,["r_set",{"delta":20,"msUpdate":1000}]'
-        transport = ScriptedTransport(["0{\"sid\":\"x\"}", "40/userActivities,", r_set])
-        ticks = {"n": 0}
-
-        def clock() -> float:
-            ticks["n"] += 1
-            return float(ticks["n"])   # 每次调用推进 1 秒，留够处理帧的轮次
-
+    def test_single_target_start_hold_stop(self) -> None:
+        clock = TaskClock()
+        transport = ScriptedTransport([OPEN_FRAME, JOIN_ACK, _ack(0), _ack(1)])
         report = duration.run_task_duration(
             "open-1", "tok", [self._target()], seconds=20, page_base="PB",
             confirm=True, transport_factory=lambda: transport,
-            clock=clock, sleeper=lambda _s: None,
+            clock=clock, sleeper=clock.sleep, wall_clock_ms=clock.wall_ms,
         )
         self.assertTrue(report.connected)
         self.assertTrue(report.joined)
-        self.assertGreaterEqual(report.starts_sent, 1)
-        self.assertEqual(report.credited_seconds, 20)
-        self.assertTrue(any("40/userActivities?" in f for f in transport.sent))
-        self.assertTrue(any(f.startswith('42/userActivities,0["start"') for f in transport.sent))
-        self.assertTrue(any(f.startswith('42/userActivities,2["stop"') for f in transport.sent))
+        self.assertEqual(report.starts_sent, 1)
+        self.assertEqual(report.stops_sent, 1)
+        self.assertEqual(report.acks_seen, 2)
+        self.assertEqual(report.acks_ok, 2)
+        self.assertFalse(report.error)
         self.assertTrue(transport.closed)
 
-    def test_duplicate_r_set_not_double_counted(self) -> None:
+        frames = [frame for frame in transport.sent if frame.startswith("42/userActivities,")]
+        self.assertEqual([_task_event(frame) for frame in frames], ["start", "stop"])
+        # 20s < 20s 心跳间隔：期间不发 ping
+        self.assertEqual(report.pings_sent, 0)
+        self.assertEqual(report.timed_seconds, 20.0)
+
+        record = report.records[0]
+        self.assertEqual(record.held_seconds, 20)
+        self.assertEqual(record.elapsed_seconds, 20.0)
+        self.assertEqual(record.stop_timer_ms - record.start_timer_ms, 20_000)
+        self.assertTrue(record.ack_ok)
+
+    def test_start_is_sent_only_once_per_target(self) -> None:
+        clock = TaskClock()
+        transport = ScriptedTransport([OPEN_FRAME, JOIN_ACK, _ack(0), _ack(1)])
+        duration.run_task_duration(
+            "open-1", "tok", [self._target()], seconds=60, page_base="PB",
+            confirm=True, transport_factory=lambda: transport,
+            clock=clock, sleeper=clock.sleep, wall_clock_ms=clock.wall_ms,
+        )
+        starts = [f for f in transport.sent if f.startswith('42/userActivities,0["start"')]
+        self.assertEqual(len(starts), 1, "SDK 只发一次 start；重发会被服务端停表")
+
+    def test_two_targets_are_sequential(self) -> None:
+        clock = TaskClock()
+        transport = ScriptedTransport(
+            [OPEN_FRAME, JOIN_ACK, _ack(0), _ack(1), _ack(2), _ack(3)]
+        )
+        targets = [
+            self._target(group="u1g1", micro="m1"),
+            self._target(unit="u2", group="u2g1", micro="m2", name="Unit 2"),
+        ]
+        report = duration.run_task_duration(
+            "open-1", "tok", targets, seconds=20, page_base="PB",
+            confirm=True, transport_factory=lambda: transport,
+            clock=clock, sleeper=clock.sleep, wall_clock_ms=clock.wall_ms,
+        )
+        frames = [frame for frame in transport.sent if frame.startswith("42/userActivities,")]
+        self.assertEqual(
+            [_task_event(frame) for frame in frames], ["start", "stop", "start", "stop"]
+        )
+        self.assertTrue(frames[0].startswith("42/userActivities,0["))
+        self.assertTrue(frames[1].startswith("42/userActivities,1["))
+        self.assertTrue(frames[2].startswith("42/userActivities,2["))
+        self.assertTrue(frames[3].startswith("42/userActivities,3["))
+        self.assertEqual(
+            [record.target.group for record in report.records], ["u1g1", "u2g1"]
+        )
+        self.assertEqual(
+            [record.elapsed_seconds for record in report.records], [20.0, 20.0]
+        )
+        self.assertEqual(report.timed_seconds, 40.0)
+        self.assertEqual(report.acks_ok, 4)
+
+        # tag2 跟着目标走（第二个目标是 u2/m2）
+        second_start = json.loads(frames[2][frames[2].index("["):])[1]
+        self.assertEqual(second_start["tag2"], "m2")
+        self.assertEqual(second_start["tag1"], "u2")
+
+    def test_ping_cadence_during_hold(self) -> None:
+        clock = TaskClock()
+        transport = ScriptedTransport([OPEN_FRAME, JOIN_ACK, _ack(0), _ack(1)])
+        report = duration.run_task_duration(
+            "open-1", "tok", [self._target()], seconds=45, page_base="PB",
+            confirm=True, transport_factory=lambda: transport,
+            clock=clock, sleeper=clock.sleep, wall_clock_ms=clock.wall_ms,
+        )
+        self.assertEqual(report.pings_sent, 2, "45s 内含 20s、40s 两次 ping")
+        self.assertEqual(transport.sent.count("2"), 2)
+        self.assertEqual(report.records[0].held_seconds, 45)
+
+    def test_server_ping_is_answered_with_pong(self) -> None:
+        clock = TaskClock()
+        transport = ScriptedTransport(
+            [OPEN_FRAME, JOIN_ACK, _ack(0), "2", _ack(1)]
+        )
+        report = duration.run_task_duration(
+            "open-1", "tok", [self._target()], seconds=20, page_base="PB",
+            confirm=True, transport_factory=lambda: transport,
+            clock=clock, sleeper=clock.sleep, wall_clock_ms=clock.wall_ms,
+        )
+        self.assertIn("3", transport.sent, "收到服务端 ping 必须回 pong")
+        self.assertEqual(report.pongs_received, 0, "发 ping 收到的才是 pong")
+
+    def test_r_set_is_observed_once(self) -> None:
+        clock = TaskClock()
         r_set = '42/userActivities,["r_set",{"delta":20,"msUpdate":1000}]'
-        transport = ScriptedTransport(["0{}", "40/userActivities,", r_set, r_set])
-        ticks = {"n": 0}
+        transport = ScriptedTransport(
+            [OPEN_FRAME, JOIN_ACK, _ack(0), r_set, r_set, _ack(1)]
+        )
+        report = duration.run_task_duration(
+            "open-1", "tok", [self._target()], seconds=20, page_base="PB",
+            confirm=True, transport_factory=lambda: transport,
+            clock=clock, sleeper=clock.sleep, wall_clock_ms=clock.wall_ms,
+        )
+        self.assertEqual(report.r_set_updates, 1, "同一 msUpdate 只能记一次")
+        self.assertEqual(report.credited_seconds, 20.0)
 
-        def clock() -> float:
-            ticks["n"] += 1
-            return float(ticks["n"])
+    def test_start_rejected_skips_target(self) -> None:
+        clock = TaskClock()
+        transport = ScriptedTransport(
+            [OPEN_FRAME, JOIN_ACK, _ack(0, code=100002, msg="没有权限")]
+        )
+        report = duration.run_task_duration(
+            "open-1", "tok", [self._target()], seconds=20, page_base="PB",
+            confirm=True, transport_factory=lambda: transport,
+            clock=clock, sleeper=clock.sleep, wall_clock_ms=clock.wall_ms,
+        )
+        self.assertEqual(report.starts_sent, 1)
+        self.assertEqual(report.stops_sent, 0, "start 被拒就不该再发 stop")
+        self.assertEqual(report.records[0].skipped, "start_rejected")
+        self.assertTrue(any("start 被拒" in warning for warning in report.warnings))
+        self.assertIn("跳过", report.records[0].describe())
 
+    def test_missing_acks_land_softly(self) -> None:
+        clock = TaskClock()
+        transport = ScriptedTransport([OPEN_FRAME, JOIN_ACK])
         report = duration.run_task_duration(
             "open-1", "tok", [self._target()], seconds=10, page_base="PB",
             confirm=True, transport_factory=lambda: transport,
-            clock=clock, sleeper=lambda _s: None,
+            clock=clock, sleeper=clock.sleep, wall_clock_ms=clock.wall_ms,
         )
-        self.assertEqual(report.credited_seconds, 20, "同一 msUpdate 只能记一次")
+        self.assertFalse(report.error)
+        self.assertEqual(report.starts_sent, 1)
+        self.assertEqual(report.stops_sent, 1)
+        self.assertIsNone(report.records[0].start_ack)
+        self.assertTrue(any("未收到 start 回执" in w for w in report.warnings))
+        self.assertTrue(any("未收到 stop 回执" in w for w in report.warnings))
+
+    def test_missing_join_ack_still_sends_start(self) -> None:
+        clock = TaskClock()
+        transport = ScriptedTransport([OPEN_FRAME, _ack(0), _ack(1)])
+        report = duration.run_task_duration(
+            "open-1", "tok", [self._target()], seconds=10, page_base="PB",
+            confirm=True, transport_factory=lambda: transport,
+            clock=clock, sleeper=clock.sleep, wall_clock_ms=clock.wall_ms,
+        )
+        self.assertFalse(report.joined)
+        self.assertEqual(report.starts_sent, 1)
+        self.assertTrue(any("入房回执" in w for w in report.warnings))
+
+    def test_should_stop_finishes_current_target(self) -> None:
+        clock = TaskClock()
+        flag = {"stop": False}
+
+        def sleeper(seconds: float) -> None:
+            clock.sleep(seconds)
+            flag["stop"] = True
+
+        transport = ScriptedTransport(
+            [OPEN_FRAME, JOIN_ACK, _ack(0), _ack(1), _ack(2), _ack(3)]
+        )
+        targets = [self._target(), self._target(unit="u2", group="u2g1", micro="m2")]
+        report = duration.run_task_duration(
+            "open-1", "tok", targets, seconds=20, page_base="PB",
+            confirm=True, transport_factory=lambda: transport,
+            clock=clock, sleeper=sleeper, wall_clock_ms=clock.wall_ms,
+            should_stop=lambda: flag["stop"],
+        )
+        self.assertEqual(report.stopped, "cancelled")
+        self.assertEqual(report.starts_sent, 1, "已经开始的计时必须先 stop，不能再开下一个")
+        self.assertEqual(report.stops_sent, 1)
+        self.assertEqual(len(report.records), 1)
 
     def test_connection_error_lands_softly(self) -> None:
         report = duration.run_task_duration(
@@ -1054,6 +1422,239 @@ class TestTaskModeRun(unittest.TestCase):
         )
         self.assertFalse(report.ok)
         self.assertTrue(report.error)
+        self.assertIn("失败", report.summary())
+
+    def test_raise_on_error(self) -> None:
+        with self.assertRaises(AssertionError):
+            duration.run_task_duration(
+                "open-1", "tok", [self._target()], seconds=60, page_base="PB",
+                confirm=True, transport_factory=ExplodingTransport,
+                raise_on_error=True,
+            )
+
+
+# --------------------------------------------------------------------------
+# 单元进度 → 真实 micro
+# --------------------------------------------------------------------------
+
+
+class TestUnitMicros(unittest.TestCase):
+    PAYLOAD = {
+        "code": 0,
+        "rt": {
+            "micros": {
+                "u1/m1": {"duration": 60},
+                "u1/m2": {"duration": None},
+                "u2/m1": {"duration": 5},
+            }
+        },
+    }
+
+    def test_parse_filters_by_unit_prefix(self) -> None:
+        self.assertEqual(duration.parse_unit_micros(self.PAYLOAD, "u1"), ["m1", "m2"])
+        self.assertEqual(duration.parse_unit_micros(self.PAYLOAD, "u2"), ["m1"])
+
+    def test_parse_unknown_unit_is_empty(self) -> None:
+        self.assertEqual(duration.parse_unit_micros(self.PAYLOAD, "u9"), [])
+
+    def test_parse_missing_or_broken(self) -> None:
+        for payload in ({}, {"rt": {}}, {"rt": {"micros": []}}, {"rt": {"micros": None}}):
+            with self.subTest(payload=payload):
+                self.assertEqual(duration.parse_unit_micros(payload, "u1"), [])
+
+    def test_parse_rejects_empty_unit_id(self) -> None:
+        with self.assertRaises(duration.DurationConfigError):
+            duration.parse_unit_micros(self.PAYLOAD, "")
+
+
+class FakeUnipusClient:
+    """只实现 ``request`` 的假编排器：记录调用、按脚本返回响应。"""
+
+    def __init__(self, responses: list[object]) -> None:
+        self.responses = list(responses)
+        self.calls: list[dict[str, object]] = []
+
+    async def request(
+        self,
+        app: object,
+        method: str,
+        path: str,
+        *,
+        family: str,
+        path_params: dict[str, object] | None = None,
+        query: dict[str, object] | None = None,
+        payload: dict[str, object] | None = None,
+        host_headers: bool = False,
+    ) -> object:
+        self.calls.append(
+            {
+                "app": app,
+                "method": method,
+                "path": path,
+                "family": family,
+                "path_params": dict(path_params or {}),
+                "query": dict(query or {}),
+                "host_headers": host_headers,
+            }
+        )
+        return self.responses.pop(0)
+
+
+class TestUnitMicrosFetch(unittest.IsolatedAsyncioTestCase):
+    async def test_fetch_unit_micros_uses_unit_endpoint(self) -> None:
+        client = FakeUnipusClient([TestUnitMicros.PAYLOAD])
+        micros = await duration.fetch_unit_micros(client, "inst-1", "u1", "open-1")
+        self.assertEqual(micros, ["m1", "m2"])
+        call = client.calls[0]
+        self.assertEqual(call["method"], "GET")
+        self.assertEqual(
+            call["path"],
+            "/course/api/v2/course_progress/{course_id}/{unit_id}/{open_id}/default",
+        )
+        self.assertIn("{open_id}", str(call["path"]), "不能落到 3 段式或 2 段式")
+        self.assertEqual(
+            call["path_params"],
+            {"course_id": "inst-1", "unit_id": "u1", "open_id": "open-1"},
+        )
+        self.assertEqual(call["family"], "ucontent")
+        self.assertFalse(call["host_headers"])
+
+    async def test_fetch_unit_micros_requires_ids(self) -> None:
+        client = FakeUnipusClient([])
+        for args in (("", "u1", "open"), ("inst", "", "open"), ("inst", "u1", "")):
+            with self.subTest(args=args), self.assertRaises(duration.DurationConfigError):
+                await duration.fetch_unit_micros(client, *args)
+        self.assertEqual(client.calls, [])
+
+
+# --------------------------------------------------------------------------
+# 门户学习记录（逐组近实时 / 汇总滞后）
+# --------------------------------------------------------------------------
+
+
+STUDY_UNIT_PAYLOAD = {
+    "code": 1,
+    "value": {
+        "list": [
+            {
+                "role": "unit",
+                "nodeId": "u1",
+                "name": "Unit 1",
+                "children": [
+                    {
+                        "role": "micro",
+                        "nodeId": "m1",
+                        "list": [
+                            {
+                                "role": "group",
+                                "nodeId": "g1",
+                                "name": "阅读",
+                                "duration": 61,
+                                "finishProgress": 1,
+                            },
+                            {
+                                "role": "group",
+                                "nodeId": "g2",
+                                "name": "听力",
+                                "duration": None,
+                                "finishProgress": 0,
+                            },
+                        ],
+                    }
+                ],
+            }
+        ]
+    },
+}
+
+STUDY_TOTAL_PAYLOAD = {
+    "code": 1,
+    "value": {
+        "totalDetail": {"duration": 3600, "finishProgress": 0.5},
+        "unitList": [
+            {"nodeId": "u1", "name": "Unit 1", "duration": 1200, "finishProgress": 0.2}
+        ],
+    },
+}
+
+
+class TestStudyRecordParsing(unittest.TestCase):
+    def test_parse_study_unit_is_recursive(self) -> None:
+        rows = duration.parse_study_unit(STUDY_UNIT_PAYLOAD)
+        self.assertEqual([row["id"] for row in rows], ["g1", "g2"])
+        self.assertEqual(rows[0]["name"], "阅读")
+        self.assertEqual(rows[0]["duration"], 61.0)
+        self.assertEqual(rows[0]["finish_progress"], 1)
+        self.assertIsNone(rows[1]["duration"], "null 必须保持 None，不能当 0")
+
+    def test_parse_study_unit_dedupes_and_ignores_other_roles(self) -> None:
+        payload = {
+            "value": {
+                "list": [
+                    {"role": "group", "nodeId": "g1", "duration": 10},
+                    {"role": "group", "nodeId": "g1", "duration": 10},
+                    {"role": "unit", "nodeId": "u1", "duration": 999},
+                ]
+            }
+        }
+        rows = duration.parse_study_unit(payload)
+        self.assertEqual([row["id"] for row in rows], ["g1"])
+
+    def test_parse_study_unit_empty(self) -> None:
+        for payload in ({}, {"value": {}}, {"value": {"list": []}}, None, []):
+            with self.subTest(payload=payload):
+                self.assertEqual(duration.parse_study_unit(payload), [])
+
+    def test_parse_study_total(self) -> None:
+        total = duration.parse_study_total(STUDY_TOTAL_PAYLOAD)
+        self.assertEqual(total["duration"], 3600.0)
+        self.assertEqual(total["finish_progress"], 0.5)
+        self.assertEqual([unit["id"] for unit in total["units"]], ["u1"])
+        self.assertEqual(total["units"][0]["duration"], 1200.0)
+
+    def test_parse_study_total_empty(self) -> None:
+        total = duration.parse_study_total({})
+        self.assertIsNone(total["duration"])
+        self.assertIsNone(total["finish_progress"])
+        self.assertEqual(total["units"], [])
+
+
+class TestStudyRecordFetch(unittest.IsolatedAsyncioTestCase):
+    async def test_read_study_unit_uses_portal_with_host_headers(self) -> None:
+        client = FakeUnipusClient([STUDY_UNIT_PAYLOAD])
+        rows = await duration.read_study_unit(client, "res-1", "u1", "app-1", "open-1")
+        self.assertEqual([row["id"] for row in rows], ["g1", "g2"])
+        call = client.calls[0]
+        self.assertEqual(call["app"], duration.UnipusApp.PORTAL)
+        self.assertEqual(call["method"], "GET")
+        self.assertEqual(call["path"], "/api/tla/learningDetail/studyRecord/unitTaskSituation")
+        self.assertTrue(call["host_headers"], "门户学习记录必须带宿主四头")
+        self.assertEqual(
+            call["query"],
+            {"nodeId": "u1", "id": "res-1", "appUserId": "app-1", "ssoId": "open-1"},
+        )
+        self.assertEqual(call["family"], "portal")
+
+    async def test_read_study_total_uses_trailing_slash_path(self) -> None:
+        client = FakeUnipusClient([STUDY_TOTAL_PAYLOAD])
+        total = await duration.read_study_total(client, "res-1", "app-1")
+        self.assertEqual(total["duration"], 3600.0)
+        call = client.calls[0]
+        self.assertEqual(
+            call["path"], "/api/tla/learningDetail/studyRecord/totalAndUnitSituation/"
+        )
+        self.assertTrue(call["host_headers"])
+        self.assertEqual(call["query"], {"id": "res-1", "appUserId": "app-1"})
+
+    async def test_readers_require_ids(self) -> None:
+        client = FakeUnipusClient([])
+        with self.assertRaises(duration.DurationConfigError):
+            await duration.read_study_unit(client, "", "u1", "app-1", "open-1")
+        with self.assertRaises(duration.DurationConfigError):
+            await duration.read_study_unit(client, "res-1", "u1", "", "open-1")
+        with self.assertRaises(duration.DurationConfigError):
+            await duration.read_study_total(client, "res-1", "")
+        self.assertEqual(client.calls, [])
 
 
 class TestRoomPool(unittest.TestCase):
@@ -1206,3 +1807,7 @@ class TestPoolProgressAndStop(unittest.TestCase):
             dry_run=False,
         )
         self.assertEqual(report.stopped, "", "默认不是被停止的")
+
+
+if __name__ == "__main__":
+    unittest.main()

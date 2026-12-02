@@ -46,6 +46,14 @@
 - kick 只是**冒充 mobile 协议**（参考实现注释称桌面端名字记账为 0）：这是
   参考实现的自述，本模块未独立核对。合规风险（平台 ToS / 校内规范）请自行评估。
 
+## 两条链，别混（细节见文件末尾「真实任务模式」一节）
+
+- **房间池**（:func:`report_duration`）：`/unipusiopoint/` + `kick-v2`，账号级
+  `(module, moduleGroup)` 记账，与教材无关；
+- **任务模式**（:func:`run_task_duration`）：`/unipusio/` + `start`/`stop`，
+  按 **真实分组 + 真实课程页 URL** 记账 —— 这是门户学习记录里逐组
+  `duration` 的来源（2026-12-02 实测 60 秒 → 61 秒，1× 实时）。
+
 ## 安全与纪律
 
 - ``dry_run``（默认）：不建立任何连接，只返回「将要上报什么」的计划；
@@ -76,7 +84,7 @@ import ssl
 import struct
 import time
 import urllib.parse
-from collections.abc import Callable, Sequence
+from collections.abc import Callable, Iterator, Sequence
 from dataclasses import dataclass, field
 from typing import Any, Final, Protocol
 
@@ -518,6 +526,18 @@ class SocketDurationTransport:
         if self._sock is None:
             raise DurationTransportError("WebSocket 尚未连接")
         self._sock.sendall(encode_frame(WS_OPCODE_TEXT, text.encode("utf-8")))
+
+    def settimeout(self, value: float) -> None:
+        """调整读超时：任务模式「读一小会儿再回来处理时钟」要靠它。
+
+        没有它的话 ``recv()`` 就会一直阻塞到服务端下一次发帧（任务模式下可能是
+        25 秒的 ping 间隔），``stop`` 只能被推迟 —— 记账时长也就跟着被拉长。
+        """
+        if value <= 0:
+            raise DurationConfigError(f"超时必须为正数: {value}")
+        if self._sock is None:
+            raise DurationTransportError("WebSocket 尚未连接")
+        self._sock.settimeout(value)
 
     def recv(self) -> str:
         if self._sock is None:
@@ -1357,15 +1377,26 @@ __all__ = [
     "redact_duration_url",
     "report_duration",
     "TASK_DURATION_PATH",
+    "TASK_CLIENT",
+    "TaskAck",
     "TaskDurationPlan",
     "TaskDurationReport",
     "TaskTarget",
+    "TaskTargetRecord",
     "build_task_page_base",
     "build_task_duration_url",
     "build_task_join_frame",
     "build_task_start_frame",
     "build_task_stop_frame",
+    "fetch_unit_micros",
+    "parse_study_total",
+    "parse_study_unit",
+    "parse_task_ack",
+    "parse_unit_micros",
     "plan_task_duration",
+    "read_study_total",
+    "read_study_unit",
+    "redact_task_join_frame",
     "run_task_duration",
     "ROOM_MODULES",
     "ROOM_GROUPS",
@@ -1380,39 +1411,67 @@ __all__ = [
 
 
 # ==========================================================================
-# 真实任务模式（刷课）—— 与上面的「房间池」是两条不同的账
+# 真实任务模式（学习计时）—— 与上面的「房间池」是两条不同的账
 # ==========================================================================
 #
-# 依据：参考实现 `src/api/duration.rs` 的 `start_task_boost`（只读源码事实）。
-# 两条链路不要混：
+# 依据：2026-12-02 抓包 + 记账实测（父级验证）。旧实现有四处错，已逐个纠正：
 #
-# | | 房间池（report_duration） | 真实任务（run_task_duration） |
+# | 项 | 旧实现（错） | 实测（对） |
 # | --- | --- | --- |
-# | 端点 | `/unipusiopoint/` | `/unipusio/` |
-# | 事件 | `kick-v2`（每条连接一次） | `start` 每 5 秒重发 + 轮换前补 `stop` |
-# | client | `U校园mobile` | `U校园pc` |
-# | 归属 | 假名 (module, group) → 账号级 | **(真实分组, 真实课程)** |
+# | 端点 | `/unipusio/` | 同左（这条本来就对） |
+# | `client` | `"U校园pc"` | **`"pc"`**：任务页 URL 带 `source=cloud`，前端据此判 |
+# | | | `getPlatformSource()==3` → 客户端名取 `"pc"`；名字错也回 code:0 但不计时 |
+# | `timer` | 只有 `stop` 带 | **`start` 与 `stop` 都带**（毫秒时间戳） |
+# | `tag2` | 缺省填单元 ID | **真实 micro ID**（`tag3.microBlock` 同为 `<单元>/<micro>`） |
+# | 节奏 | 每 5 秒重发 `start` | **每目标只发一次 `start` / 一次 `stop`**（SDK 行为） |
 #
-# 归属靠 `start` 里的 `url`：必须是**真实任务页** URL
-# （`…/pc.html?cid=…&cloudCurriculaId=…&source=cloud&courseResourceId=…#/<实例>/courseware/<单元>/<micro>/<分组>`），
-# 编造的 URL 只会落进通用桶（`module:"menu"`）。
+# 逐字帧（实测）：
 #
-# ⚠️ 记账未验证：2026-10-20 用真实账号跑「房间池 180s」与「单目标任务模式 150s」
-# 两次，`credited_seconds` 都是 0（连接、入房、事件都正常，但没收到 `r_set`）。
-# 参考实现声称「当场落账 1×」，差异原因未查明（怀疑 page URL 里的
-# `cloudCurriculaId` 与实际班级不符，或账号当次不满足记账条件）。
-# 因此本模式**默认干跑**，且真跑只在前端二次确认后发生。
+#     40/userActivities?uuid=<open_id>&token=<annotator>,
+#     42/userActivities,0["start",{"module":"<分组>","moduleGroup":"<实例>",
+#        "client":"pc","url":"<真实任务页>","tag1":"<单元>","tag2":"<micro>",
+#        "tag3":"{\"microBlock\":\"<单元>/<micro>\",\"version\":\"1\",\"source\":\"ucontent\"}",
+#        "timer":<ms>}]
+#     42/userActivities,1["stop",{…同上…,"timer":<新的 ms>}]
+#     43/userActivities,0[{"code":0,"msg":"ok","concurrent":1}]     ← start ack
+#     43/userActivities,1[{"code":0,"msg":"ok"}]                    ← stop ack
+#
+# 记账效果（同一账号、门户学习记录里该组的 `duration`）：
+#   `null` → **61 秒**（60.15 秒会话）；`null` → **131 秒**（130 秒会话）。
+#   即 **1× 实时记账、近实时写入**：想记 N 秒就得真保持 N 秒，没有加速。
+#
+# 归属由 `start` 里的 `url`（真实任务页）+ `module`（分组）+ `tag1/tag2/tag3`
+# 共同决定；编造的 URL 只会落进通用桶（`module:"menu"`）。
+#
+# 仍未验证：`concurrent` 的确切语义（实测为 1）；`stop` 之后立刻 start 下一个
+# 目标会不会被服务端判成「任务没有信息变更」。后者按串行 ack 处理 —— 遇到非 0
+# code 只记警告并跳过该目标，不猜服务端规则。
 
 #: 任务模式专用端点（与房间池的 `/unipusiopoint/` 不同）
 TASK_DURATION_PATH: Final[str] = "/unipusio/"
-#: 官方页面 `start` 的重发间隔（秒）
+#: 任务模式的客户端名，**必须是 ``"pc"``**。
+#:
+#: 旧值 ``"U校园pc"`` 是参考实现的错误兜底：真实前端按任务页 URL 里的
+#: ``source=cloud`` 判 ``getPlatformSource()==3``，客户端名取 ``"pc"``。
+#: 名字不对时服务端照样回 ``code:0``，但**不计时** —— 这种「假成功」最难查，
+#: 所以这里连常量名都只留一个取值。
+TASK_CLIENT: Final[str] = "pc"
+#: 历史常量：旧实现「每 5 秒重发一次 start」。
+#: 实测 SDK **只发一次** start；重发会被服务端回「任务没有信息变更」并停表。
+#: 保留常量只为和旧文档/旧日志对照，运行时不再使用。
 TASK_START_INTERVAL: Final[float] = 5.0
-#: 每多久轮换一个任务（秒）。真页面 30 分钟停表一次，这里取 4 分钟避开固定节奏
+#: 历史常量：旧实现「每 4 分钟轮换一个目标」。
+#: 现在的节奏是「一个目标 start→保持→stop」，不再按固定周期轮换；
+#: 保留常量同上（旧日志里出现过这个数）。
 TASK_ROTATE_SECONDS: Final[float] = 240.0
-#: 任务模式固定用 PC 客户端名（参考实现实测：mobile 名字在 start 事件下不认）
-TASK_CLIENT: Final[str] = "U校园pc"
 #: 任务页基础路径（真实页面就是这个）
 TASK_PAGE_PATH: Final[str] = "/_explorationpc_default/pc.html"
+
+
+# --------------------------------------------------------------------------
+# 房间池（/unipusiopoint/ + kick-v2）：账号级记账，与上面的任务模式互不相干。
+# 这一段是历史链路，本节只做回归保护，不再演进。
+# --------------------------------------------------------------------------
 
 
 #: 房间池：服务端按 (module, moduleGroup) 成对独立记账；**单房间不记账**（实测），
@@ -1634,13 +1693,91 @@ def assert_task_duration_url(url: str) -> None:
     if not parts.path.startswith(TASK_DURATION_PATH):
         raise DurationProtocolError(f"任务模式路径不符：{parts.path}")
 
+#: 单次读帧的最长等待（秒）。会话里「读一小会儿 → 回来看时钟」靠它，
+#: 否则 ``recv()`` 会一直阻塞到服务端下一次发帧，``stop`` 被推迟 → 时长被拉长。
+TASK_READ_SLICE_SECONDS: Final[float] = 0.5
+#: 等一条 ack 的总预算（秒）。等不到只记警告（软着陆），不中断整轮。
+TASK_ACK_WAIT_SECONDS: Final[float] = 3.0
+#: 等入房回执的总预算（秒）
+TASK_JOIN_WAIT_SECONDS: Final[float] = 5.0
+#: 一个读切片里最多重试几次（防止「时钟不前进 + sleeper 不睡」的坏注入挂住进程）
+MAX_READ_RETRIES: Final[int] = 8
+#: 保持循环的硬迭代上限：同上，只是最后一道保险
+MAX_HOLD_ITERATIONS: Final[int] = 100_000
+
+
+# --------------------------------------------------------------------------
+# 服务端 ack（判定「这条 start/stop 到底被接受没有」）
+# --------------------------------------------------------------------------
+
+
+@dataclass(frozen=True, slots=True)
+class TaskAck:
+    """一条 ``43/userActivities,<id>[{...}]`` ack。"""
+
+    #: socket.io 的 ack id（服务端原样回显）；解析不出时是 ``None``
+    index: int | None
+    code: Any
+    msg: str = ""
+    #: ``code == 0`` 才算接受
+    ok: bool = False
+    #: start ack 里出现过 ``concurrent``（实测 1），只做观测
+    concurrent: Any = None
+    raw: str = ""
+
+
+def parse_task_ack(text: str, *, namespace: str = NAMESPACE) -> TaskAck | None:
+    """解析任务模式的 ack 帧；不是 ack 返回 ``None``。
+
+    形状（实测）：``43/userActivities,0[{"code":0,"msg":"ok","concurrent":1}]``
+    —— ``43`` 是 socket.io 的 ACK 类型，后面紧跟命名空间、ack id 与 JSON 数组。
+    """
+    prefix = f"43{namespace}"
+    if not isinstance(text, str) or not text.startswith(prefix):
+        return None
+    rest = text[len(prefix):]
+    if rest.startswith(","):
+        rest = rest[1:]
+    index: int | None = None
+    digits = 0
+    while digits < len(rest) and rest[digits].isdigit():
+        digits += 1
+    if digits:
+        index = int(rest[:digits])
+        rest = rest[digits:]
+    rest = rest.strip()
+    if not rest:
+        return None
+    try:
+        decoded = json.loads(rest)
+    except (json.JSONDecodeError, ValueError):
+        return None
+    item = decoded[0] if isinstance(decoded, list) and decoded else decoded
+    if not isinstance(item, dict):
+        return None
+    code = item.get("code")
+    return TaskAck(
+        index=index,
+        code=code,
+        msg=str(item.get("msg") or ""),
+        ok=(not isinstance(code, bool)) and code in (0, "0"),
+        concurrent=item.get("concurrent"),
+        raw=text,
+    )
+
+
+# --------------------------------------------------------------------------
+# 目标：一个真实必修任务组
+# --------------------------------------------------------------------------
+
 
 @dataclass(slots=True, frozen=True)
 class TaskTarget:
-    """一个真实必修任务：``(课程实例, 单元, micro, 分组)``。
+    """一个真实必修任务：``(课程实例, 单元, 分组)`` + **真实 micro**。
 
-    ``micro`` 只是页面 URL 里的过场段；参考实现实测「填单元 ID 照样落进该分组」，
-    所以默认与 ``unit`` 相同。
+    ``micro`` **没有默认值**：``tag2`` 必须是单元进度里 ``rt.micros`` 给出的真实
+    micro id，填单元 id 顶替是旧实现的错（服务端照收，但记到别的块上）。
+    取法：``fetch_unit_micros()``。
     """
 
     instance: str
@@ -1654,8 +1791,13 @@ class TaskTarget:
             value = getattr(self, field_name)
             if not isinstance(value, str) or not value.strip():
                 raise DurationConfigError(f"TaskTarget.{field_name} 不能为空")
-        if not self.micro:
-            object.__setattr__(self, "micro", self.unit)
+        if not isinstance(self.micro, str):
+            raise DurationConfigError(f"TaskTarget.micro 必须是字符串: {self.micro!r}")
+
+    @property
+    def ready(self) -> bool:
+        """``tag2`` 有真实 micro 才算可发（否则调用方应跳过并记警告）。"""
+        return bool(self.micro)
 
     def tag3(self) -> str:
         return json.dumps(
@@ -1671,7 +1813,7 @@ class TaskTarget:
         )
 
     def describe(self) -> str:
-        return f"{self.name or self.group}（{self.unit}）"
+        return f"{self.name or self.group}（{self.unit}/{self.micro or '缺micro'}）"
 
 
 def build_task_page_base(
@@ -1715,9 +1857,49 @@ def build_task_join_frame(
     return f"40{namespace}?{query},"
 
 
+def redact_task_join_frame(frame: str) -> str:
+    """把入房帧里的 ``token`` 打码（展示/日志用；真发用未打码的那条）。"""
+    head, sep, rest = frame.partition("?")
+    if not sep:
+        return frame
+    if rest.endswith(","):
+        query, comma = rest[:-1], ","
+    else:
+        query, comma = rest, ""
+    pairs = urllib.parse.parse_qsl(query, keep_blank_values=True)
+    masked = [(name, "REDACTED" if name.lower() == "token" else value) for name, value in pairs]
+    encoded = urllib.parse.urlencode(masked, quote_via=urllib.parse.quote, safe="-_.~")
+    return f"{head}?{encoded}{comma}"
+
+
+# --------------------------------------------------------------------------
+# start / stop 帧（**两条都带 timer**，这是记账的关键）
+# --------------------------------------------------------------------------
+
+
 def build_task_start_payload(
-    target: TaskTarget, *, page_base: str, client: str = TASK_CLIENT
+    target: TaskTarget,
+    *,
+    page_base: str,
+    timer_ms: int,
+    client: str = TASK_CLIENT,
 ) -> dict[str, Any]:
+    """构造 ``start``/``stop`` 的第二个元素；字段顺序照抄实测帧。
+
+    ``timer`` 是**毫秒时间戳**：``start`` 与 ``stop`` 都带，服务端拿两者的差
+    作为这段学习的时长（实测 60.15 秒会话记 61 秒）。没有 ``timer`` 就记 0。
+    """
+    if not isinstance(page_base, str) or not page_base:
+        raise DurationConfigError("任务模式需要真实任务页前缀（page_base）")
+    if not target.ready:
+        raise DurationConfigError(
+            f"任务目标 {target.group!r} 的 micro 为空：tag2 必须是真实 micro id"
+            "（用 fetch_unit_micros 读 rt.micros），**不能**用单元 id 顶替"
+        )
+    if isinstance(timer_ms, bool) or not isinstance(timer_ms, int) or timer_ms <= 0:
+        raise DurationConfigError(f"timer 必须是正的毫秒时间戳: {timer_ms!r}")
+    if not isinstance(client, str) or not client:
+        raise DurationConfigError(f"client 不能为空: {client!r}")
     return {
         "module": target.group,
         "moduleGroup": target.instance,
@@ -1726,26 +1908,275 @@ def build_task_start_payload(
         "tag1": target.unit,
         "tag2": target.micro,
         "tag3": target.tag3(),
+        "timer": int(timer_ms),
     }
 
 
 def build_task_start_frame(
-    target: TaskTarget, *, page_base: str, namespace: str = NAMESPACE,
-    client: str = TASK_CLIENT, message_id: int = 0,
+    target: TaskTarget,
+    *,
+    page_base: str,
+    timer_ms: int,
+    namespace: str = NAMESPACE,
+    client: str = TASK_CLIENT,
+    message_id: int = 0,
 ) -> str:
-    payload = build_task_start_payload(target, page_base=page_base, client=client)
-    body = json.dumps(["start", payload], ensure_ascii=False, separators=(",", ":"))
-    return f"42{namespace},{message_id}{body}"
+    """拼出逐字的 ``start`` 帧：``42<ns>,0["start",{…,"timer":<ms>}]``。
+
+    ``message_id`` 是 socket.io 的 ack id（服务端原样回显）；实测第一条是 ``0``。
+    """
+    return _build_task_event_frame(
+        "start", target, page_base=page_base, timer_ms=timer_ms,
+        namespace=namespace, client=client, message_id=message_id,
+    )
 
 
 def build_task_stop_frame(
-    target: TaskTarget, *, page_base: str, timer_ms: int, namespace: str = NAMESPACE,
-    client: str = TASK_CLIENT, message_id: int = 2,
+    target: TaskTarget,
+    *,
+    page_base: str,
+    timer_ms: int,
+    namespace: str = NAMESPACE,
+    client: str = TASK_CLIENT,
+    message_id: int = 1,
 ) -> str:
-    payload = build_task_start_payload(target, page_base=page_base, client=client)
-    payload["timer"] = int(timer_ms)
-    body = json.dumps(["stop", payload], ensure_ascii=False, separators=(",", ":"))
+    """拼出逐字的 ``stop`` 帧：``42<ns>,1["stop",{…,"timer":<新的 ms>}]``。
+
+    实测紧跟一次 ``start`` 的 ``stop`` 用 ack id ``1``（服务端回
+    ``43/userActivities,1[{"code":0,"msg":"ok"}]``）。
+    """
+    return _build_task_event_frame(
+        "stop", target, page_base=page_base, timer_ms=timer_ms,
+        namespace=namespace, client=client, message_id=message_id,
+    )
+
+
+def _build_task_event_frame(
+    event: str,
+    target: TaskTarget,
+    *,
+    page_base: str,
+    timer_ms: int,
+    namespace: str,
+    client: str,
+    message_id: int,
+) -> str:
+    if not isinstance(namespace, str) or not namespace.startswith("/"):
+        raise DurationConfigError(f"Socket.IO 命名空间必须以 / 开头: {namespace!r}")
+    if isinstance(message_id, bool) or not isinstance(message_id, int) or message_id < 0:
+        raise DurationConfigError(f"message_id 必须是非负整数: {message_id!r}")
+    payload = build_task_start_payload(
+        target, page_base=page_base, timer_ms=timer_ms, client=client
+    )
+    body = json.dumps([event, payload], ensure_ascii=False, separators=(",", ":"))
     return f"42{namespace},{message_id}{body}"
+
+
+# --------------------------------------------------------------------------
+# 单元进度里的真实 micro（tag2 的唯一来源）
+# --------------------------------------------------------------------------
+
+
+def _dig(value: Any, *keys: str) -> Any:
+    """按路径取嵌套 dict 字段；任一层缺失返回 ``None``。"""
+    current = value
+    for key in keys:
+        if not isinstance(current, dict):
+            return None
+        current = current.get(key)
+    return current
+
+
+def _walk_dicts(value: Any) -> Iterator[dict[str, Any]]:
+    """深度遍历所有 dict（含 list 里的），不假设子节点挂在哪个键上。"""
+    if isinstance(value, dict):
+        yield value
+        for child in value.values():
+            yield from _walk_dicts(child)
+    elif isinstance(value, list):
+        for child in value:
+            yield from _walk_dicts(child)
+
+
+def _seconds_value(value: Any) -> float | None:
+    """把平台给的学习时长（**秒**）归一成 ``float``；``null``/非数字返回 ``None``。"""
+    if value is None or isinstance(value, bool):
+        return None
+    if isinstance(value, (int, float)):
+        return float(value)
+    text = str(value).strip()
+    if not text:
+        return None
+    try:
+        return float(text)
+    except ValueError:
+        return None
+
+
+def parse_unit_micros(payload: Any, unit_id: str) -> list[str]:
+    """从**单元级**进度响应里取该单元的真实 micro id 列表。
+
+    响应形状：``{"rt": {"micros": {"<单元id>/<micro id>": {...}}}}`` —— 键是
+    「单元/micro」复合串。这里只认以 ``"<unit_id>/"`` 开头的键，取斜杠后半段，
+    顺序保持响应里的先后。查不到就是空列表（调用方应跳过该组，别拿单元 id 顶替）。
+    """
+    if not isinstance(unit_id, str) or not unit_id.strip():
+        raise DurationConfigError("parse_unit_micros 需要非空 unit_id")
+    micros = _dig(payload, "rt", "micros")
+    if not isinstance(micros, dict):
+        return []
+    prefix = f"{unit_id}/"
+    out: list[str] = []
+    for key in micros:
+        if not isinstance(key, str) or not key.startswith(prefix):
+            continue
+        micro = key[len(prefix):].strip()
+        if micro and micro not in out:
+            out.append(micro)
+    return out
+
+
+# --------------------------------------------------------------------------
+# 门户「学习记录」读取（逐组近实时 / 汇总滞后）
+# --------------------------------------------------------------------------
+
+
+def parse_study_unit(payload: Any) -> list[dict[str, Any]]:
+    """逐组学习时长（``unitTaskSituation``）→ ``{id,name,duration,finish_progress}``。
+
+    ``value.list[]`` 是**递归**的节点树（单元 / 微课 / 分组混在一起），只有
+    ``role == "group"`` 的节点是任务组，``duration`` 单位是**秒**、没学过时是
+    ``null``。子节点挂在哪把键下（``children`` / ``list``）没有稳定文档，所以按
+    ``role`` 深度遍历收集 —— 少一个假设就少一次静默空结果。
+    """
+    rows: list[dict[str, Any]] = []
+    seen: set[str] = set()
+    for node in _walk_dicts(payload):
+        if str(node.get("role") or "").strip() != "group":
+            continue
+        node_id = str(node.get("nodeId") or node.get("id") or "").strip()
+        if node_id and node_id in seen:
+            continue
+        seen.add(node_id)
+        rows.append(
+            {
+                "id": node_id,
+                "name": str(node.get("name") or "").strip(),
+                "duration": _seconds_value(node.get("duration")),
+                "finish_progress": node.get("finishProgress"),
+            }
+        )
+    return rows
+
+
+def parse_study_total(payload: Any) -> dict[str, Any]:
+    """汇总学习时长（``totalAndUnitSituation``）→ ``{duration, finish_progress, units}``。
+
+    ⚠️ 这份汇总是**滞后**的（实测：逐组记录已经变了，汇总还要过一会儿），
+    只能当参考；判断「这一轮到底记上没有」要用 :func:`read_study_unit` 的逐组值。
+    """
+    detail = _dig(payload, "value", "totalDetail")
+    detail = detail if isinstance(detail, dict) else {}
+    units_value = _dig(payload, "value", "unitList")
+    units: list[dict[str, Any]] = []
+    for node in units_value if isinstance(units_value, list) else []:
+        if not isinstance(node, dict):
+            continue
+        units.append(
+            {
+                "id": str(node.get("nodeId") or node.get("id") or "").strip(),
+                "name": str(node.get("name") or "").strip(),
+                "duration": _seconds_value(node.get("duration")),
+                "finish_progress": node.get("finishProgress"),
+            }
+        )
+    return {
+        "duration": _seconds_value(detail.get("duration")),
+        "finish_progress": detail.get("finishProgress"),
+        "units": units,
+    }
+
+
+def _require_id(name: str, value: str) -> str:
+    if not isinstance(value, str) or not value.strip():
+        raise DurationConfigError(f"{name} 不能为空")
+    return value.strip()
+
+
+async def fetch_unit_micros(
+    client: Any, instance_id: str, unit_id: str, open_id: str
+) -> list[str]:
+    """读**单元级**进度（``UCONTENT_UNIT_PROGRESS``）里的 ``rt.micros``。
+
+    ``client`` 是 ``UnipusClient``；本模块**不导入它**（避免与 adapter 互相依赖），
+    只按鸭子类型用 ``client.request(...)``。返回空列表表示「拿不到 micro」——
+    调用方必须跳过该组并记警告，**不能**退回用单元 ID。
+    """
+    instance_id = _require_id("instance_id", instance_id)
+    unit_id = _require_id("unit_id", unit_id)
+    open_id = _require_id("open_id", open_id)
+    body = await client.request(
+        UnipusApp.UCONTENT,
+        "GET",
+        endpoints.UCONTENT_UNIT_PROGRESS,
+        family=UnipusApp.UCONTENT.value,
+        path_params={"course_id": instance_id, "unit_id": unit_id, "open_id": open_id},
+    )
+    return parse_unit_micros(body, unit_id)
+
+
+async def read_study_unit(
+    client: Any,
+    course_resource_id: str,
+    unit_id: str,
+    app_user_id: str,
+    open_id: str,
+) -> list[dict[str, Any]]:
+    """门户逐组学习记录（``studyRecord/unitTaskSituation``，**近实时**）。
+
+    需要门户 JWT + 宿主四头（``host_headers=True``）；``appUserId`` 与 ``ssoId``
+    都从会话取（``session.app_user_id`` / ``session.open_id``）。
+    """
+    course_resource_id = _require_id("course_resource_id", course_resource_id)
+    unit_id = _require_id("unit_id", unit_id)
+    app_user_id = _require_id("app_user_id", app_user_id)
+    open_id = _require_id("open_id", open_id)
+    body = await client.request(
+        UnipusApp.PORTAL,
+        "GET",
+        endpoints.PORTAL_STUDY_RECORD_UNIT,
+        family=UnipusApp.PORTAL.value,
+        host_headers=True,
+        query={
+            "nodeId": unit_id,
+            "id": course_resource_id,
+            "appUserId": app_user_id,
+            "ssoId": open_id,
+        },
+    )
+    return parse_study_unit(body)
+
+
+async def read_study_total(
+    client: Any, course_resource_id: str, app_user_id: str
+) -> dict[str, Any]:
+    """门户汇总学习记录（``studyRecord/totalAndUnitSituation/``，**滞后**，仅供参考）。"""
+    course_resource_id = _require_id("course_resource_id", course_resource_id)
+    app_user_id = _require_id("app_user_id", app_user_id)
+    body = await client.request(
+        UnipusApp.PORTAL,
+        "GET",
+        endpoints.PORTAL_STUDY_RECORD_TOTAL,
+        family=UnipusApp.PORTAL.value,
+        host_headers=True,
+        query={"id": course_resource_id, "appUserId": app_user_id},
+    )
+    return parse_study_total(body)
+
+
+# --------------------------------------------------------------------------
+# 计划 / 报告
+# --------------------------------------------------------------------------
 
 
 @dataclass(slots=True)
@@ -1756,44 +2187,161 @@ class TaskDurationPlan:
     page_base: str
     targets: tuple[TaskTarget, ...]
     requested_seconds: float
-    start_interval: float = TASK_START_INTERVAL
-    rotate_seconds: float = TASK_ROTATE_SECONDS
+    ping_interval: float = DEFAULT_PING_INTERVAL
     namespace: str = NAMESPACE
+    #: 入房帧（**token 已打码**，只用于展示；真发用 build_task_join_frame 的原帧）
     join_frame: str = ""
-    start_frames: tuple[str, ...] = ()
-    stop_frame: str = ""
     warnings: list[str] = field(default_factory=list)
+
+    @property
+    def total_seconds(self) -> float:
+        """逐组串行时的总耗时（= 组数 × 每组秒数）。"""
+        return self.requested_seconds * len(self.targets)
+
+    def planned_pings(self) -> int:
+        """估算总共发多少次 ``2``（每组 ``ceil(秒/间隔)-1``，与保持循环一致）。"""
+        return _planned_pings(self.requested_seconds, self.ping_interval) * len(self.targets)
 
     def summary(self) -> str:
         names = "、".join(target.describe() for target in self.targets[:3])
         more = f" 等 {len(self.targets)} 个" if len(self.targets) > 3 else ""
         return (
-            f"任务模式：{self.requested_seconds:g} 秒，{self.start_interval:g}s 报一次 start，"
-            f"{self.rotate_seconds:g}s 轮换；目标 {names}{more}"
+            f"任务模式：{len(self.targets)} 个目标 × {self.requested_seconds:g}s"
+            f"（合计约 {self.total_seconds / 60:.1f} 分钟；每目标只发一次 start/stop）；"
+            f"目标 {names}{more}"
+        )
+
+
+@dataclass(slots=True)
+class TaskTargetRecord:
+    """一个目标的 start/stop 结果（报告用，含 ack 与 timer 差值）。"""
+
+    index: int
+    target: TaskTarget
+    start_timer_ms: int = 0
+    stop_timer_ms: int = 0
+    start_ack: TaskAck | None = None
+    stop_ack: TaskAck | None = None
+    #: 保持阶段的墙钟秒数（客户端视角）
+    held_seconds: float = 0.0
+    #: 非空 = 这个目标没发完（例如 start 被拒）
+    skipped: str = ""
+
+    @property
+    def elapsed_seconds(self) -> float:
+        """``(stop.timer - start.timer) / 1000`` —— 服务端看到的那段时长。"""
+        if not self.start_timer_ms or not self.stop_timer_ms:
+            return 0.0
+        return max(0.0, (self.stop_timer_ms - self.start_timer_ms) / 1000.0)
+
+    @property
+    def ack_ok(self) -> bool:
+        return bool(
+            self.start_ack is not None and self.start_ack.ok
+            and self.stop_ack is not None and self.stop_ack.ok
+        )
+
+    def _ack_text(self, ack: TaskAck | None) -> str:
+        if ack is None:
+            return "无回执"
+        return f"code={ack.code!r}" + (f"（{ack.msg}）" if ack.msg else "")
+
+    def describe(self) -> str:
+        if self.skipped:
+            return f"{self.target.describe()}：跳过（{self.skipped}）"
+        return (
+            f"{self.target.describe()}：start {self._ack_text(self.start_ack)} / "
+            f"stop {self._ack_text(self.stop_ack)} / {self.elapsed_seconds:g}s"
         )
 
 
 @dataclass(slots=True)
 class TaskDurationReport:
+    """一次任务模式会话（或干跑）的结果。
+
+    ⚠️ ``ok`` 只说明「没抛错」；**是否真的记账**要看门户学习记录的
+    ``duration``（``unipus/study`` 动作会做前后对比）。ack 全 ``code=0``
+    也只能说明服务端接受了这条事件。
+    """
+
     plan: TaskDurationPlan
     dry_run: bool
     connected: bool = False
+    join_frame_sent: bool = False
     joined: bool = False
     starts_sent: int = 0
     stops_sent: int = 0
-    rotations: int = 0
     pings_sent: int = 0
     pongs_received: int = 0
     credited_seconds: float = 0.0
     r_set_updates: int = 0
+    records: list[TaskTargetRecord] = field(default_factory=list)
     received_frames: list[str] = field(default_factory=list)
     elapsed_seconds: float = 0.0
     error: str = ""
     warnings: list[str] = field(default_factory=list)
+    #: 提前结束的原因（空串 = 按计划跑完）。``cancelled`` = 用户点了「停止」。
+    stopped: str = ""
 
     @property
     def ok(self) -> bool:
         return not self.error
+
+    @property
+    def acks_seen(self) -> int:
+        """收到多少条 ack（start + stop，最多 ``2 × 目标数``）。"""
+        return sum(
+            1
+            for record in self.records
+            for ack in (record.start_ack, record.stop_ack)
+            if ack is not None
+        )
+
+    @property
+    def acks_ok(self) -> int:
+        """其中 ``code == 0`` 的条数。"""
+        return sum(
+            1
+            for record in self.records
+            for ack in (record.start_ack, record.stop_ack)
+            if ack is not None and ack.ok
+        )
+
+    @property
+    def timed_seconds(self) -> float:
+        """各目标 ``(stop.timer - start.timer)`` 之和（服务端看到的总时长）。"""
+        return sum(record.elapsed_seconds for record in self.records)
+
+    def summary(self) -> str:
+        mode = "干跑（未连接）" if self.dry_run else ("已连接" if self.connected else "未连接")
+        if self.error:
+            return f"{mode}：{self.plan.summary()} —— 失败：{self.error}"
+        if self.dry_run:
+            return (
+                f"{mode}：{self.plan.summary()} —— 预计 ping "
+                f"{self.plan.planned_pings()} 次（未建立任何连接）"
+            )
+        parts = [
+            f"start {self.starts_sent} / stop {self.stops_sent}",
+            f"ack {self.acks_ok}/{self.acks_seen}",
+            f"ping {self.pings_sent} / pong {self.pongs_received}",
+            f"实际 {self.elapsed_seconds:g}s",
+            f"timer 差合计 {self.timed_seconds:g}s",
+        ]
+        if self.r_set_updates:
+            parts.append(f"观测记账 {self.credited_seconds:g}s（{self.r_set_updates} 条广播）")
+        if self.stopped:
+            parts.append(f"提前结束：{self.stopped}")
+        return f"{mode}：{self.plan.summary()} —— " + " / ".join(parts)
+
+
+def _positive_seconds(value: float, name: str) -> float:
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        raise DurationConfigError(f"{name} 必须是数字: {value!r}")
+    number = float(value)
+    if not math.isfinite(number) or number <= 0:
+        raise DurationConfigError(f"{name} 必须为正的有限数: {value!r}")
+    return number
 
 
 def plan_task_duration(
@@ -1803,47 +2351,248 @@ def plan_task_duration(
     *,
     seconds: float,
     page_base: str,
-    start_interval: float = TASK_START_INTERVAL,
-    rotate_seconds: float = TASK_ROTATE_SECONDS,
     namespace: str = NAMESPACE,
+    ping_interval: float = DEFAULT_PING_INTERVAL,
 ) -> TaskDurationPlan:
-    """算出「将要发什么」，不建立任何连接。"""
+    """算出「将要发什么」，**不建立任何连接**。"""
     if not targets:
         raise DurationConfigError("任务模式至少要有一个目标（必修分组）")
-    if not page_base:
+    if not isinstance(page_base, str) or not page_base:
         raise DurationConfigError("任务模式需要真实任务页前缀（page_base）")
     requested = _validate_seconds(seconds, MAX_DURATION_SECONDS)
-    if start_interval <= 0:
-        raise DurationConfigError("start_interval 必须为正数")
-    if rotate_seconds <= 0:
-        raise DurationConfigError("rotate_seconds 必须为正数")
+    interval = _positive_seconds(ping_interval, "ping_interval")
+    missing = [target.group for target in targets if not target.ready]
+    if missing:
+        raise DurationConfigError(
+            "这些目标的 micro 为空，不能发 start（tag2 必须是真实 micro id，"
+            f"不能用单元 id 顶替）：{'、'.join(missing)}；"
+            "请先用 fetch_unit_micros() 读单元进度里的 rt.micros"
+        )
     url = build_task_duration_url(open_id, token)
-    first = targets[0]
-    warnings: list[str] = []
-    if requested < 60:
-        warnings.append("r_set 记账约每 60 秒一批：短于 60 秒的会话大概率记 0")
-    if len(targets) == 1:
-        warnings.append("只有 1 个目标：任务模式是 1× 封顶（不像房间池会放大）")
-    warnings.append(
-        "任务模式的记账**尚未验证**（本机两次实测 credited=0）；真跑前请先看这个计划"
-    )
+    warnings: list[str] = [
+        "1× 实时记账（2026-12-02 实测 60 秒 → 61 秒）：时长靠真实保持连接换来，没有加速",
+    ]
+    if requested < 30:
+        warnings.append("单组短于 30 秒：太短可能连一次整数秒都记不满")
+    if len(targets) > 1:
+        warnings.append(
+            f"逐组串行：{len(targets)} 个目标约需 {requested * len(targets) / 60:.1f} 分钟，"
+            "期间别并发做别的写操作"
+        )
     return TaskDurationPlan(
         url=url,
         page_base=page_base,
         targets=tuple(targets),
         requested_seconds=requested,
-        start_interval=start_interval,
-        rotate_seconds=rotate_seconds,
+        ping_interval=interval,
         namespace=namespace,
-        join_frame=build_task_join_frame(open_id, token, namespace=namespace),
-        start_frames=(
-            build_task_start_frame(first, page_base=page_base, namespace=namespace),
-        ),
-        stop_frame=build_task_stop_frame(
-            first, page_base=page_base, timer_ms=0, namespace=namespace
+        join_frame=redact_task_join_frame(
+            build_task_join_frame(open_id, token, namespace=namespace)
         ),
         warnings=warnings,
     )
+
+
+def _bind_read_timeout(transport: DurationTransport) -> None:
+    """给传输设一个短读超时（假 transport 没有 ``settimeout`` 就跳过）。"""
+    setter = getattr(transport, "settimeout", None)
+    if not callable(setter):
+        return
+    try:
+        setter(TASK_READ_SLICE_SECONDS)
+    except (DurationError, OSError):
+        # 连接已断之类：交给后续的读写把真实错误报出来
+        log.debug("设置读超时失败（忽略）", exc_info=True)
+
+
+def _task_session(
+    *,
+    transport: DurationTransport,
+    plan: TaskDurationPlan,
+    report: TaskDurationReport,
+    join_frame: str,
+    page_base: str,
+    namespace: str,
+    client: str,
+    clock: Clock,
+    sleeper: Sleeper,
+    now_ms: Callable[[], int],
+    should_stop: Callable[[], bool] | None,
+) -> None:
+    """一条连接上的完整任务模式会话：入房 → 逐目标 ``start → 保持 → stop``。
+
+    节奏与真实页面一致：**每个目标只发一次 start、一次 stop**，中间靠 ping 维持；
+    ``stop.timer - start.timer`` 就是服务端记下的那段时长。
+    """
+    seen_updates: set[int] = set()
+
+    def record_frame(text: str) -> None:
+        if len(report.received_frames) < MAX_RECORDED_FRAMES:
+            report.received_frames.append(_preview(text))
+
+    def read_once() -> str | None:
+        """在一个读切片内读一帧；超时返回 ``None``。
+
+        循环次数有上限：``clock``/``sleeper`` 被注成「不前进」时也不能挂住进程。
+        """
+        deadline = clock() + TASK_READ_SLICE_SECONDS
+        for _ in range(MAX_READ_RETRIES):
+            try:
+                return transport.recv()
+            except TimeoutError:
+                if clock() >= deadline:
+                    return None
+                sleeper(max(0.0, min(TASK_READ_SLICE_SECONDS, deadline - clock())))
+        return None
+
+    def handle_control(text: str) -> None:
+        """与目标无关的帧：服务端 ping 回 pong、pong 计数、r_set 观测记账。"""
+        if text == ENGINE_PING:
+            transport.send(encode_packet(ENGINE_PONG))
+            return
+        if text == ENGINE_PONG:
+            report.pongs_received += 1
+            return
+        update = parse_r_set(text)
+        if update is not None and int(update.ms_update) not in seen_updates:
+            seen_updates.add(int(update.ms_update))
+            report.r_set_updates += 1
+            report.credited_seconds += float(update.delta)
+
+    def wait_frame(match: Callable[[str], bool], budget: float) -> bool:
+        """在 ``budget`` 秒内等一帧满足 ``match``；其它帧照常处理。"""
+        deadline = clock() + budget
+        for _ in range(MAX_FRAMES_FOR_ACK):
+            if clock() >= deadline:
+                return False
+            text = read_once()
+            if text is None:
+                continue
+            record_frame(text)
+            if match(text):
+                return True
+            handle_control(text)
+        return False
+
+    def await_ack(message_id: int) -> TaskAck | None:
+        """等某条事件的 ack（``43<ns>,<id>[{...}]``）；等不到返回 ``None``。"""
+        deadline = clock() + TASK_ACK_WAIT_SECONDS
+        for _ in range(MAX_FRAMES_FOR_ACK):
+            if clock() >= deadline:
+                return None
+            text = read_once()
+            if text is None:
+                continue
+            record_frame(text)
+            ack = parse_task_ack(text, namespace=namespace)
+            if ack is not None:
+                if ack.index is not None and ack.index != message_id:
+                    log.debug("收到非本次的 ack（index=%s，期望 %s）", ack.index, message_id)
+                    continue
+                return ack
+            handle_control(text)
+        return None
+
+    def hold(seconds: float) -> float:
+        """保持 ``seconds`` 秒：每 ``ping_interval`` 发一次 ``2``，收到 ``2`` 回 ``3``。"""
+        began = clock()
+        deadline = began + seconds
+        next_ping = began + plan.ping_interval
+        for _ in range(MAX_HOLD_ITERATIONS):
+            now = clock()
+            if now >= deadline:
+                break
+            if should_stop is not None and should_stop():
+                report.stopped = "cancelled"
+                break
+            wait = min(next_ping, deadline) - now
+            if wait > 0:
+                sleeper(wait)
+            now = clock()
+            if now >= deadline:
+                break
+            if now >= next_ping:
+                transport.send(encode_packet(ENGINE_PING))
+                report.pings_sent += 1
+                next_ping += plan.ping_interval
+                # 顺手把已经排队的 pong 收掉；收不到也不终止（ack 才是关键信号）
+                for _ in range(MAX_FRAMES_PER_PONG):
+                    text = read_once()
+                    if text is None:
+                        break
+                    record_frame(text)
+                    if text == ENGINE_PONG:
+                        report.pongs_received += 1
+                        break
+                    handle_control(text)
+        return max(0.0, clock() - began)
+
+    # -- 入房 -------------------------------------------------------------
+    transport.send(join_frame)
+    report.join_frame_sent = True
+    if wait_frame(lambda text: text.startswith(f"40{namespace}"), TASK_JOIN_WAIT_SECONDS):
+        report.joined = True
+    else:
+        report.warnings.append(
+            "未等到入房回执（40/userActivities），仍按计划发 start —— "
+            "实测回执与 start ack 都会到，缺回执多半是连接已断"
+        )
+
+    # -- 逐目标：start → 保持 → stop（各一次，不重发）-----------------------
+    for index, target in enumerate(plan.targets):
+        if should_stop is not None and should_stop():
+            report.stopped = "cancelled"
+            break
+        record = TaskTargetRecord(index=index, target=target)
+        report.records.append(record)
+        record.start_timer_ms = int(now_ms())
+        transport.send(
+            build_task_start_frame(
+                target,
+                page_base=page_base,
+                timer_ms=record.start_timer_ms,
+                namespace=namespace,
+                client=client,
+                message_id=index * 2,
+            )
+        )
+        report.starts_sent += 1
+        record.start_ack = await_ack(index * 2)
+        if record.start_ack is not None and not record.start_ack.ok:
+            record.skipped = "start_rejected"
+            report.warnings.append(
+                f"start 被拒，跳过该目标（index={index}，code={record.start_ack.code!r}，"
+                f"msg={record.start_ack.msg or '-'}）"
+            )
+        else:
+            if record.start_ack is None:
+                report.warnings.append(
+                    f"未收到 start 回执（index={index}），继续按计划保持 "
+                    f"{plan.requested_seconds:g}s"
+                )
+            record.held_seconds = hold(plan.requested_seconds)
+            record.stop_timer_ms = int(now_ms())
+            transport.send(
+                build_task_stop_frame(
+                    target,
+                    page_base=page_base,
+                    timer_ms=record.stop_timer_ms,
+                    namespace=namespace,
+                    client=client,
+                    message_id=index * 2 + 1,
+                )
+            )
+            report.stops_sent += 1
+            record.stop_ack = await_ack(index * 2 + 1)
+            if record.stop_ack is None:
+                report.warnings.append(f"未收到 stop 回执（index={index}）")
+            elif not record.stop_ack.ok:
+                report.warnings.append(
+                    f"stop 被拒（index={index}，code={record.stop_ack.code!r}，"
+                    f"msg={record.stop_ack.msg or '-'}）"
+                )
+        if report.stopped:
+            break
 
 
 def run_task_duration(
@@ -1854,117 +2603,84 @@ def run_task_duration(
     seconds: float,
     page_base: str,
     confirm: bool = False,
-    start_interval: float = TASK_START_INTERVAL,
-    rotate_seconds: float = TASK_ROTATE_SECONDS,
     namespace: str = NAMESPACE,
-    transport_factory: Callable[[], Any] | None = None,
-    clock: Callable[[], float] = time.monotonic,
-    sleeper: Callable[[float], None] = time.sleep,
+    client: str = TASK_CLIENT,
+    ping_interval: float = DEFAULT_PING_INTERVAL,
+    transport_factory: TransportFactory | None = None,
+    clock: Clock = time.monotonic,
+    sleeper: Sleeper = time.sleep,
     wall_clock_ms: Callable[[], int] | None = None,
+    should_stop: Callable[[], bool] | None = None,
     raise_on_error: bool = False,
 ) -> TaskDurationReport:
-    """真实任务模式：一条连接、轮换目标、按周期重发 ``start``。默认干跑。"""
+    """真实任务模式：**一条连接**，逐目标 ``start → 保持 seconds 秒 → stop``。
+
+    ``confirm=False``（默认）只出计划，**不建任何连接**。真跑时：
+
+    1. 入房 ``40/userActivities?uuid=…&token=…,``；
+    2. 对每个目标：发一次 ``start``（带 ``timer=now``）→ 等 start ack →
+       保持 ``seconds`` 秒（每 20 秒 ping）→ 发一次 ``stop``（带新的 ``timer``）
+       → 等 stop ack；
+    3. 全部目标跑完才关连接。
+
+    实测记账：60.15 秒会话 → 门户该组 ``duration`` 从 ``null`` 变 61 秒；
+    130 秒 → 131 秒（1× 实时）。``should_stop`` 返回 True 会在当前目标 ``stop``
+    之后收尾 —— **不会**把已经开始的计时晾在那儿。
+    """
     plan = plan_task_duration(
-        open_id, token, targets,
-        seconds=seconds, page_base=page_base,
-        start_interval=start_interval, rotate_seconds=rotate_seconds, namespace=namespace,
+        open_id,
+        token,
+        targets,
+        seconds=seconds,
+        page_base=page_base,
+        namespace=namespace,
+        ping_interval=ping_interval,
     )
     report = TaskDurationReport(plan=plan, dry_run=not confirm, warnings=list(plan.warnings))
     if not confirm:
+        log.info("任务模式干跑（未建立任何连接）：%s", plan.summary())
         return report
 
-    now_ms = wall_clock_ms or (lambda: int(time.time() * 1000))
+    now_ms = wall_clock_ms or _system_clock_ms
     factory = transport_factory or (lambda: SocketDurationTransport())
     transport = factory()
     started = clock()
-    seen_updates: set[int] = set()
-    index = 0
-    next_start = 0.0
-    next_rotate = clock() + rotate_seconds
-    next_ping = clock() + DEFAULT_PING_INTERVAL
     try:
         transport.connect(plan.url)
         report.connected = True
-        while True:
-            elapsed = clock() - started
-            report.elapsed_seconds = elapsed
-            if elapsed >= plan.requested_seconds:
-                break
-            # 到期/轮换前补 stop，再换目标
-            if index < len(plan.targets) - 1 and clock() >= next_rotate:
-                transport.send(
-                    build_task_stop_frame(
-                        plan.targets[index], page_base=page_base,
-                        timer_ms=now_ms(), namespace=namespace,
-                    )
-                )
-                report.stops_sent += 1
-                index += 1
-                report.rotations += 1
-                next_start = 0.0
-                next_rotate = clock() + rotate_seconds
-            if report.joined and clock() >= next_start:
-                transport.send(
-                    build_task_start_frame(
-                        plan.targets[index], page_base=page_base, namespace=namespace
-                    )
-                )
-                report.starts_sent += 1
-                next_start = clock() + start_interval
-            if clock() >= next_ping:
-                transport.send("2")
-                report.pings_sent += 1
-                next_ping = clock() + DEFAULT_PING_INTERVAL
-
-            if hasattr(transport, "settimeout"):
-                transport.settimeout(0.5)
-            try:
-                message = transport.recv()
-            except TimeoutError:
-                # 没有新帧是常态（心跳/start 由时钟驱动），继续下一轮
-                continue
-            if not message:
-                continue
-            if len(report.received_frames) < MAX_RECORDED_FRAMES:
-                report.received_frames.append(_preview(message))
-            if message == "2":
-                transport.send("3")
-                report.pongs_received += 1
-                continue
-            if message == "3":
-                continue
-            if message.startswith("0") and not message.startswith("40"):
-                transport.send(plan.join_frame)
-                continue
-            if message.startswith(f"40{namespace}"):
-                report.joined = True
-                continue
-            update = parse_r_set(message)
-            if update is not None:
-                key = int(update.ms_update)
-                if key not in seen_updates:
-                    seen_updates.add(key)
-                    report.credited_seconds += float(update.delta)
-                    report.r_set_updates += 1
+        _bind_read_timeout(transport)
+        _task_session(
+            transport=transport,
+            plan=plan,
+            report=report,
+            join_frame=build_task_join_frame(open_id, token, namespace=namespace),
+            page_base=page_base,
+            namespace=namespace,
+            client=client,
+            clock=clock,
+            sleeper=sleeper,
+            now_ms=now_ms,
+            should_stop=should_stop,
+        )
     except DurationError as exc:
-        report.error = str(exc)
+        report.error = str(exc) or exc.__class__.__name__
         if raise_on_error:
             raise
+        log.warning("任务模式失败（已软着陆）：%s", report.error)
+    except OSError as exc:
+        report.error = f"{type(exc).__name__}: {exc}"
+        if raise_on_error:
+            raise
+        log.warning("任务模式网络错误（已软着陆）：%s", report.error)
     except Exception as exc:  # noqa: BLE001 - 连接/协议异常一律软着陆
         report.error = f"{type(exc).__name__}: {exc}"
         if raise_on_error:
             raise
+        log.warning("任务模式异常（已软着陆）：%s", report.error)
     finally:
         with contextlib.suppress(Exception):
-            if plan.targets and report.starts_sent:
-                transport.send(
-                    build_task_stop_frame(
-                        plan.targets[min(index, len(plan.targets) - 1)],
-                        page_base=page_base, timer_ms=now_ms(), namespace=namespace,
-                    )
-                )
-                report.stops_sent += 1
-        with contextlib.suppress(Exception):
             transport.close()
-    report.elapsed_seconds = clock() - started
+    report.elapsed_seconds = max(0.0, clock() - started)
+    if not report.error:
+        log.info("任务模式结束：%s", report.summary())
     return report

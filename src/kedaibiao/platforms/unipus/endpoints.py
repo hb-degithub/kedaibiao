@@ -107,7 +107,7 @@ PORTAL_STUDENT_EXAMS: Final[str] = "/api/portal/v1/exam/student-exams"
 #: - ``POST /api/nca/notification/redDot``：红点通知
 #: - ``GET  /api/menu`` / ``GET /api/user/query-config``：前端菜单与用户配置
 #: ucontent 侧：
-#: - ``GET  /course/api/v2/course_progress/{course}/{unit}/{open_id}``：按单元进度
+#: - ``GET  /course/api/v2/course_progress/{course}/{unit}/{open_id}/default``：按**单元**进度
 #: - ``GET  /course/api/v3/course/guideVideo/{course}/{unit}``：导学视频
 #: - ``GET  /course/api/v3/storyLine/getList/{course}``：故事线（非新未来教程返回空）
 PORTAL_HOMEWORK_LIST: Final[str] = "/api/hwucs/student/work/list"
@@ -118,9 +118,6 @@ PORTAL_STUDY_LIST: Final[str] = "/api/tla/courseStudy/courseList"
 PORTAL_LIVE_INFO: Final[str] = "/api/cmgt/live/course-live-info"
 PORTAL_KNOWLEDGE_ID: Final[str] = (
     "/api/cmgt/course/getResourceKnowledgeId/{course_resource_id}"
-)
-UCONTENT_COURSE_PROGRESS: Final[str] = (
-    "/course/api/v2/course_progress/{course_id}/{unit_id}/{open_id}"
 )
 UCONTENT_GUIDE_VIDEO: Final[str] = (
     "/course/api/v3/course/guideVideo/{course_id}/{unit_id}"
@@ -145,11 +142,30 @@ UCONTENT_GROUP_PROGRESS: Final[str] = (
 UCONTENT_GROUP_SNAPSHOT: Final[str] = (
     "/api/mobile/user_module/{course_id}/{group_id}-{last_submit}"
 )
+#: **课程级**进度（2 段 + ``default``）：只区分「这门课学了多少」。
+#: 它**不是**单元进度 —— 两者曾被写成同一个常量名，后定义的那条把前一条覆盖，
+#: 于是「按单元读 micro 列表」在运行时悄悄变成了课程级请求。别再合并。
 UCONTENT_COURSE_PROGRESS: Final[str] = (
     "/course/api/v2/course_progress/{course_id}/{open_id}/default"
 )
+#: **单元级**进度（4 段 + ``default``）：响应 ``rt.micros`` 的键是
+#: ``"<单元id>/<micro id>"``，这是任务模式 ``tag2``（真实 micro）的唯一来源。
+UCONTENT_UNIT_PROGRESS: Final[str] = (
+    "/course/api/v2/course_progress/{course_id}/{unit_id}/{open_id}/default"
+)
 UCONTENT_TASK_PROGRESS: Final[str] = (
     "/course/api/v2/course_progress/{course_id}/tasks/{open_id}/default"
+)
+
+# -- 门户「学习记录」（2026-12-02 抓包实测；需 jwt + 宿主四头） -------------
+#: 逐组学习时长（**近实时**）：``value.list[]`` 递归，``role=="group"`` 的节点带
+#: ``nodeId`` / ``name`` / ``duration``（秒，未学过是 ``null``）/ ``finishProgress``。
+#: 参数：``nodeId``=单元 ID、``id``=班级教材 ID、``appUserId``、``ssoId``=open_id。
+PORTAL_STUDY_RECORD_UNIT: Final[str] = "/api/tla/learningDetail/studyRecord/unitTaskSituation"
+#: 汇总（**滞后**，只作参考）：``value.totalDetail{finishProgress,duration}`` +
+#: ``value.unitList[]``。参数：``id``=班级教材 ID、``appUserId``。
+PORTAL_STUDY_RECORD_TOTAL: Final[str] = (
+    "/api/tla/learningDetail/studyRecord/totalAndUnitSituation/"
 )
 
 #: 内容/答案/进度接口固定使用的模式路径段

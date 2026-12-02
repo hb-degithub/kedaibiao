@@ -1952,6 +1952,28 @@ def _unipus_short(text: str, limit: int = 120) -> str:
     return text if len(text) <= limit else text[: limit - 1] + "…"
 
 
+def _unipus_int(
+    params: dict[str, Any], key: str, *, default: int, low: int, high: int, label: str
+) -> int:
+    """取整数参数并夹在 ``[low, high]``；缺省用 ``default``，越界/非整数 → 400。
+
+    服务层按 ``ActionParam(type="int")`` 先转一次，这里再校验一次是为了让
+    handler 被单独调用时也给出同样的 400，而不是一个 ``ValueError`` 堆栈。
+    """
+    raw = params.get(key)
+    if raw is None or (isinstance(raw, str) and not raw.strip()):
+        return default
+    if isinstance(raw, bool):
+        raise ActionInputError(f"{label}（{key}）必须是整数")
+    try:
+        value = int(raw)
+    except (TypeError, ValueError):
+        raise ActionInputError(f"{label}（{key}）必须是整数，收到 {raw!r}") from None
+    if not low <= value <= high:
+        raise ActionInputError(f"{label}（{key}）必须在 {low}~{high} 之间，收到 {value}")
+    return value
+
+
 def _unipus_answers_text(answers: Any) -> str:
     """把标准答案的逐子题答案摊成一行：``1:A 2:B``。"""
     if answers is None or not getattr(answers, "children", ()):
@@ -2097,6 +2119,391 @@ async def _unipus_duration(adapter: Any, params: dict[str, Any]) -> dict[str, An
         label="学习时长上报",
         title="学习时长上报（写操作）",
         message="\n".join(lines),
+    )
+
+
+# -- 任务模式学习计时（2026-12-02 实测打通；默认干跑） ----------------------
+
+
+def _unipus_seconds_text(value: Any) -> str:
+    """学习记录里的 ``duration``（秒）→ 可读文本；``null`` = 还没记过。"""
+    if value is None:
+        return "—（null）"
+    try:
+        return f"{float(value):g} 秒"
+    except (TypeError, ValueError):
+        return str(value)
+
+
+def _unipus_seconds_delta(before: Any, after: Any) -> str:
+    """计时前后差值；读不到就说读不到，**不把 null 当 0** 混过去。"""
+    if before is None and after is None:
+        return "—"
+    try:
+        before_value = 0.0 if before is None else float(before)
+        after_value = 0.0 if after is None else float(after)
+    except (TypeError, ValueError):
+        return "—"
+    delta = after_value - before_value
+    if before is None and after is not None:
+        return f"新增 +{delta:g} 秒"
+    return f"{'+' if delta >= 0 else ''}{delta:g} 秒"
+
+
+def _unipus_study_pick_groups(
+    tree: dict[str, Any], *, unit_id: str = ""
+) -> tuple[list[dict[str, Any]], list[str]]:
+    """从教材树里挑「要计时的组」：**必修 + 学习类**优先。
+
+    只把「纯观看/阅读/听力」这类靠时长记账的必修组当主选；一个都没有时才退化到
+    其它必修组（并记警告），免得一上来就给测验/写作挂表。
+    """
+    from kedaibiao.platforms.unipus import parsing as unipus_parsing
+
+    warnings: list[str] = []
+    groups = [
+        group
+        for unit in (tree.get("units") or [])
+        for group in (unit.get("groups") or [])
+        if isinstance(group, dict)
+    ]
+    if unit_id:
+        groups = [group for group in groups if str(group.get("unit_id") or "") == unit_id]
+        if not groups:
+            raise ActionInputError(
+                f"课程树里没有单元 {unit_id!r}（先 unipus progress 看单元 ID）"
+            )
+    required = [group for group in groups if group.get("required")]
+    pool = required
+    if not pool:
+        pool = groups
+        warnings.append("读不到按班必修集（策略接口失败？）：退化为整棵树的全部组")
+    study = [
+        group
+        for group in pool
+        if group.get("is_study")
+        or str(group.get("type") or "") in unipus_parsing.STUDY_TYPES
+    ]
+    if study:
+        others = len(pool) - len(study)
+        if others:
+            warnings.append(
+                f"另有 {others} 个非学习类必修组**不计时**（只挑观看/阅读/听力）"
+            )
+        return study, warnings
+    warnings.append("这门课没有学习类必修组：退化为全部必修组（含测验/写作），只挂时长")
+    return pool, warnings
+
+
+async def _unipus_unit_micros(
+    client: Any,
+    instance_id: str,
+    unit_id: str,
+    open_id: str,
+    cache: dict[str, list[str]],
+    warnings: list[str],
+) -> list[str]:
+    """读某单元的真实 micro 列表（同单元只请求一次）；失败只记警告。"""
+    from kedaibiao.platforms.unipus import duration as duration_mod
+    from kedaibiao.platforms.unipus.errors import UnipusError
+
+    if unit_id in cache:
+        return cache[unit_id]
+    try:
+        micros = await duration_mod.fetch_unit_micros(client, instance_id, unit_id, open_id)
+    except UnipusError as exc:
+        micros = []
+        warnings.append(f"单元 {unit_id} 读 micro 失败（{type(exc).__name__}: {exc}）")
+    cache[unit_id] = micros
+    return micros
+
+
+async def _unipus_study_unit_records(
+    client: Any,
+    *,
+    resource_id: str,
+    unit_ids: list[str],
+    app_user_id: str,
+    open_id: str,
+    warnings: list[str],
+) -> dict[str, dict[str, Any]]:
+    """逐单元读门户学习记录，拍平成 ``{组 ID: 记录}``。"""
+    from kedaibiao.platforms.unipus import duration as duration_mod
+    from kedaibiao.platforms.unipus.errors import UnipusError
+
+    out: dict[str, dict[str, Any]] = {}
+    for unit_id in unit_ids:
+        try:
+            records = await duration_mod.read_study_unit(
+                client, resource_id, unit_id, app_user_id, open_id
+            )
+        except UnipusError as exc:
+            warnings.append(
+                f"读学习记录失败（单元 {unit_id}）：{type(exc).__name__}: {exc}"
+            )
+            continue
+        for item in records:
+            out[str(item.get("id") or "")] = item
+    return out
+
+
+async def _unipus_study(adapter: Any, params: dict[str, Any]) -> dict[str, Any]:
+    """任务模式学习计时（**写操作**，默认干跑）：逐组 ``start → 保持 → stop``。
+
+    协议以 :mod:`kedaibiao.platforms.unipus.duration` 的「真实任务模式」为准
+    （2026-12-02 实测）：``client="pc"``、``start``/``stop`` 都带 ``timer``、
+    ``tag2`` 是真实 micro；记账 **1× 实时**（60 秒会话 ≈ 61 秒时长）。
+
+    真跑后立刻读门户逐组学习记录（``unitTaskSituation``，近实时），把**计时前后**
+    的 ``duration`` 并排列出来 —— 那才是「这一轮到底记上没有」的证据。
+    """
+    from kedaibiao.platforms.unipus import duration as duration_mod
+    from kedaibiao.platforms.unipus import endpoints as unipus_endpoints
+
+    name = _unipus_platform(adapter)
+    course_id = _unipus_require(params, "course", "课程号")
+    seconds = _unipus_int(params, "seconds", default=60, low=10, high=1800, label="每组秒数")
+    limit = _unipus_int(params, "limit", default=0, low=0, high=50, label="组数上限")
+    unit_id = str(params.get("unit") or "").strip()
+    confirm = _unipus_flag(params, "confirm")
+
+    client = adapter.client()
+    session = client.session
+    if not getattr(session, "open_id", ""):
+        raise ActionInputError("会话里没有 open_id（先到「账号」页登录一次）")
+    if not getattr(session, "app_user_id", ""):
+        raise ActionInputError(
+            "会话里没有 app_user_id（学习记录接口要它）：重新登录一次即可补齐"
+        )
+    token = client.auth_headers(unipus_endpoints.UnipusApp.UCONTENT).get(
+        unipus_endpoints.UCONTENT_AUTH_HEADER, ""
+    )
+    if not token:
+        raise ActionInputError("取不到 annotator token（会话不完整）")
+
+    courses = await adapter.list_courses()
+    course = next((item for item in courses if str(item.remote_id) == course_id), None)
+    if course is None:
+        raise ActionInputError(
+            f"找不到课程 {course_id!r}；先用 unipus courses 看有哪些课程号"
+        )
+    raw = course.raw if isinstance(course.raw, dict) else {}
+    resource_id = str(raw.get("course_resource_id") or "")
+    if not resource_id:
+        raise ActionInputError("这门课缺 courseResourceId（班级教材 ID），读不了学习记录")
+
+    tree = await adapter.native_course_tree(course, with_state=False)
+    instance_id = str(tree.get("instance_id") or "")
+    page_base = str(tree.get("page_base") or "")
+    if not instance_id or not page_base:
+        raise ActionInputError(
+            "拼不出真实任务页前缀（缺 cid / cloudCurriculaId / courseResourceId）："
+            "服务端靠这个 URL 认任务归属，编一个只会落进通用桶"
+        )
+
+    groups, warnings = _unipus_study_pick_groups(tree, unit_id=unit_id)
+    if not groups:
+        raise ActionInputError("这门课没有可计时的必修组（先确认课程树能读到必修集）")
+    candidates = len(groups)
+    if limit:
+        groups = groups[:limit]
+
+    micro_cache: dict[str, list[str]] = {}
+    targets: list[Any] = []
+    skipped: list[str] = []
+    for group in groups:
+        unit_value = str(group.get("unit_id") or "")
+        micros = await _unipus_unit_micros(
+            client, instance_id, unit_value, session.open_id, micro_cache, warnings
+        )
+        if not micros:
+            skipped.append(str(group.get("name") or group.get("id") or unit_value))
+            continue
+        targets.append(
+            duration_mod.TaskTarget(
+                instance=instance_id,
+                unit=unit_value,
+                group=str(group.get("id") or ""),
+                # 单元进度只告诉「这个单元有哪些 micro」，没有组→micro 的映射；
+                # 取第一个：真实且稳定（实测 tag2 只要是真实 micro 就记在该组上）。
+                micro=micros[0],
+                name=str(group.get("name") or ""),
+            )
+        )
+    for label in skipped:
+        warnings.append(
+            f"跳过 {label}：该单元读不到 micro（tag2 必须是真实 micro，"
+            "不能用单元 id 顶替）"
+        )
+    if not targets:
+        raise ActionInputError("一个组都拿不到 micro，无法计时：" + "；".join(warnings[-3:]))
+
+    fields = [
+        _field("课程", course.name),
+        _field("课程号", course_id),
+        _field("课程实例", instance_id),
+        _field("班级教材 ID", resource_id),
+        _field("任务页前缀", page_base),
+        _field("计时组", f"{len(targets)} 个（候选 {candidates} 个里挑的）"),
+        _field("每组秒数", f"{seconds}s"),
+        _field("预计总耗时", f"{len(targets) * seconds / 60:.1f} 分钟"),
+    ]
+    columns = [
+        column("index", "#"),
+        column("unit", "单元"),
+        column("group", "分组", mono=True),
+        column("name", "名称"),
+        column("micro", "micro（tag2）", mono=True),
+        column("seconds", "秒数"),
+    ]
+    planned_rows = [
+        {
+            "index": index,
+            "unit": target.unit,
+            "group": target.group,
+            "name": target.name or target.group,
+            "micro": target.micro,
+            "seconds": seconds,
+        }
+        for index, target in enumerate(targets, start=1)
+    ]
+
+    if not confirm:
+        return detail(
+            platform=name,
+            action="study",
+            label="任务模式学习计时（干跑）",
+            title=f"{course.name} · 学习计时计划",
+            note=(
+                "干跑：**没有建立任何连接**。加 confirm=true 才会真的逐组计时"
+                f"（每组 {seconds} 秒，1× 实时记账，不能加速）。"
+                "同一单元的组用的是该单元的第一个 micro —— 单元进度只给 micro 列表，"
+                "没有组→micro 映射；micro 为空（读不到）的组会被跳过。"
+            ),
+            fields=fields + [_field("干跑", "是（未建立任何连接）")],
+            sections=[
+                _table_section("将计时的组", columns, planned_rows),
+                _text_section("提示", "\n".join(warnings) or "无"),
+            ],
+        )
+
+    unit_ids = sorted({target.unit for target in targets})
+    before = await _unipus_study_unit_records(
+        client,
+        resource_id=resource_id,
+        unit_ids=unit_ids,
+        app_user_id=session.app_user_id,
+        open_id=session.open_id,
+        warnings=warnings,
+    )
+
+    report = await asyncio.to_thread(
+        duration_mod.run_task_duration,
+        session.open_id,
+        token,
+        targets,
+        seconds=seconds,
+        page_base=page_base,
+        confirm=True,
+    )
+
+    # 服务端写学习记录有传播延迟（实测 30s 会话：立刻读只 +1s，约 60s 后才 31s）。
+    # 所以真跑后要**轮询等待**，否则报告里会写成「只加了 1 秒」，误导人。
+    submitted = [
+        target for index, target in enumerate(targets)
+        if index < len(report.records) and not report.records[index].skipped
+    ]
+    expected_floor = max(5.0, float(seconds) * 0.5)
+    poll_step, poll_budget, waited = 8.0, 90.0, 0.0
+    after: dict[str, dict[str, Any]] = {}
+    while True:
+        after = await _unipus_study_unit_records(
+            client,
+            resource_id=resource_id,
+            unit_ids=unit_ids,
+            app_user_id=session.app_user_id,
+            open_id=session.open_id,
+            warnings=warnings,
+        )
+        landed = 0
+        for target in submitted:
+            before_num = float((before.get(target.group) or {}).get("duration") or 0.0)
+            after_num = float((after.get(target.group) or {}).get("duration") or 0.0)
+            if after_num - before_num >= expected_floor:
+                landed += 1
+        if not submitted or landed >= len(submitted) or waited >= poll_budget:
+            break
+        await asyncio.sleep(poll_step)
+        waited += poll_step
+
+    compare_rows: list[dict[str, Any]] = []
+    for index, target in enumerate(targets, start=1):
+        record = report.records[index - 1] if index - 1 < len(report.records) else None
+        before_value = (before.get(target.group) or {}).get("duration")
+        after_value = (after.get(target.group) or {}).get("duration")
+        ack_text = "—"
+        if record is not None:
+            ack_text = "ok/ok" if record.ack_ok else ("跳过" if record.skipped else "见警告")
+        compare_rows.append(
+            {
+                "index": index,
+                "name": target.name or target.group,
+                "group": target.group,
+                "micro": target.micro,
+                "before": _unipus_seconds_text(before_value),
+                "after": _unipus_seconds_text(after_value),
+                "delta": _unipus_seconds_delta(before_value, after_value),
+                "timer": f"{record.elapsed_seconds:g}" if record is not None else "—",
+                "ack": ack_text,
+                "waited": f"{waited:.0f}s",
+            }
+        )
+
+    fields.extend(
+        [
+            _field("确认真跑", "是（已真实计时）"),
+            _field("连接", "已建立" if report.connected else "未建立"),
+            _field("ack", f"{report.acks_ok}/{report.acks_seen} 条 code=0"),
+            _field("timer 差合计", f"{report.timed_seconds:g}s"),
+            _field("实际耗时", f"{report.elapsed_seconds:g}s"),
+            _field("学习记录回读", f"等待 {waited:.0f}s 后取样"),
+        ]
+    )
+    if report.error:
+        fields.append(_field("错误", report.error))
+    warnings.extend(report.warnings)
+
+    return detail(
+        platform=name,
+        action="study",
+        label="任务模式学习计时（已执行）",
+        title=f"{course.name} · 学习计时结果",
+        note=(
+            "「计时前 / 计时后」来自门户逐组学习记录（unitTaskSituation，近实时）；"
+            "服务端写学习记录有几秒~一分钟的传播延迟，这里已**轮询等待**到时长落账"
+            "或超时（见「回读等待」列）。「timer 差」是本次 start/stop 的时间戳差"
+            "（客户端视角）。汇总接口 totalAndUnitSituation 有滞后，不拿它下结论。"
+        ),
+        fields=fields,
+        sections=[
+            _table_section(
+                "学习记录前后对比",
+                [
+                    column("index", "#"),
+                    column("name", "名称"),
+                    column("group", "分组", mono=True),
+                    column("micro", "micro（tag2）", mono=True),
+                    column("before", "计时前"),
+                    column("after", "计时后"),
+                    column("delta", "变化"),
+                    column("timer", "timer 差（秒）"),
+                    column("ack", "start/stop 回执"),
+                    column("waited", "回读等待"),
+                ],
+                compare_rows,
+            ),
+            _text_section("提示", "\n".join(warnings) or "无"),
+        ],
     )
 
 
@@ -2486,6 +2893,36 @@ def _register_unipus() -> None:
             mutates=True,
         ),
         _unipus_duration,
+    )
+    register(
+        ActionSpec(
+            platform="unipus",
+            name="study",
+            label="任务模式学习计时（写操作）",
+            description=(
+                "按实测协议逐组 start→保持→stop（client=pc、两条都带 timer、"
+                "tag2=真实 micro），1× 实时记账。默认干跑（只列将计时的组），"
+                "confirm=true 才真跑；跑完对比门户学习记录的计时前后时长。"
+            ),
+            params=(
+                ActionParam("course", "课程号", required=True),
+                ActionParam("seconds", "每组秒数", type="int", hint="默认 60，范围 10~1800"),
+                ActionParam(
+                    "limit",
+                    "组数上限",
+                    type="int",
+                    hint="默认 0 = 全部学习类必修组；最多 50",
+                ),
+                ActionParam("unit", "只在某单元内计时", hint="填单元 ID；留空 = 整门课"),
+                ActionParam(
+                    "confirm",
+                    "确认真跑",
+                    hint="填 true 才会逐组真实计时；留空 = 干跑（默认）",
+                ),
+            ),
+            mutates=True,
+        ),
+        _unipus_study,
     )
 
 
