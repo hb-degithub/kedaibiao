@@ -53,13 +53,22 @@ def load_or_create_key(data_dir: str | Path) -> bytes:
     """读本机主密钥；不存在就生成一个（0600，只在本机）。
 
     放 ``data/`` 下 —— 那个目录已经在 ``.gitignore`` 里，不会被提交。
+
+    ⚠️ **密钥是随机字节，不能当文本 ``strip()``**：32 字节里完全可能出现末尾的
+    ``0x20``/``0x09``/``0x0A``（约 4.5% 的概率），strip 之后长度不够 32 就会被
+    判成「密钥文件损坏」，而下次读到的密钥也已经和写进去的不是同一把 ——
+    现象是「同一个目录随机读不出钥匙」。
     """
     path = _key_file(data_dir)
     if path.is_file():
-        raw = path.read_bytes().strip()
-        if len(raw) < _KEY_BYTES:
-            raise VaultError(f"密钥文件损坏：{path}")
-        return raw[:_KEY_BYTES]
+        raw = path.read_bytes()
+        if len(raw) >= _KEY_BYTES:
+            return raw[:_KEY_BYTES]
+        # 兼容手工/echo 写入（带换行）的密钥文件：只在**长度不够**时才 strip 一次
+        stripped = raw.strip()
+        if len(stripped) >= _KEY_BYTES:
+            return stripped[:_KEY_BYTES]
+        raise VaultError(f"密钥文件损坏：{path}")
     path.parent.mkdir(parents=True, exist_ok=True)
     key = secrets.token_bytes(_KEY_BYTES)
     path.write_bytes(key)

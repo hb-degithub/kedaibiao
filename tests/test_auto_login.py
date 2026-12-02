@@ -49,20 +49,35 @@ class VaultTest(unittest.TestCase):
 
     def test_bad_shapes_are_rejected(self) -> None:
         for bad in ("", "v1", "v2:a:b:c:d", "v1:zz:b:c:d"):
-            with self.subTest(bad=bad):
-                with self.assertRaises(VaultError):
-                    decrypt(self.key, bad)
+            with self.subTest(bad=bad), self.assertRaises(VaultError):
+                decrypt(self.key, bad)
 
     def test_key_file_is_persistent(self) -> None:
         again = load_or_create_key(Path(self.tmp.name))
         self.assertEqual(self.key, again, "同一目录重复读必须拿到同一把钥匙")
 
+    def test_key_ending_in_whitespace_byte_is_not_stripped(self) -> None:
+        """密钥是**随机字节**：末尾可能就是 0x20/0x0A，strip 会让它变短 → 误报「损坏」。
+
+        这是真实发生过的偶发失败（生成 32 字节密钥时约 4.5% 命中），所以用一个
+        确定性的密钥文件把行为钉住：32 字节必须原样读回，哪怕最后一个是换行。
+        """
+        raw = b"A" * 31 + b"\n"
+        (Path(self.tmp.name) / ".vault-key").write_bytes(raw)
+        self.assertEqual(load_or_create_key(Path(self.tmp.name)), raw)
+
+    def test_key_file_with_trailing_newline_still_works(self) -> None:
+        """兼容手工/echo 写入（多一个换行、长度不够）的旧文件。"""
+        raw = b"B" * 32 + b"\n"
+        (Path(self.tmp.name) / ".vault-key").write_bytes(raw)
+        self.assertEqual(load_or_create_key(Path(self.tmp.name)), b"B" * 32)
+
 
 class AutoLoginServiceTest(unittest.TestCase):
     def setUp(self) -> None:
         from kedaibiao.api.service import ConsoleService
-        from kedaibiao.security.accounts import AccountStore
         from kedaibiao.config.settings import load_settings
+        from kedaibiao.security.accounts import AccountStore
 
         self.tmp = tempfile.TemporaryDirectory()
         self.addCleanup(self.tmp.cleanup)
@@ -126,11 +141,10 @@ class AutoLoginServiceTest(unittest.TestCase):
 
         with mock.patch.object(
             type(self.service), "_login_account", return_value=(False, "密码错")
-        ):
-            with self.assertRaises(ConsoleError):
-                self.service.set_auto_login(
-                    self._viewer(), self.account.id, enabled=True, password="bad"
-                )
+        ), self.assertRaises(ConsoleError):
+            self.service.set_auto_login(
+                self._viewer(), self.account.id, enabled=True, password="bad"
+            )
         store = AccountStore(self.settings.db_path)
         try:
             self.assertEqual(store.login_secret(self.account.id), "")
