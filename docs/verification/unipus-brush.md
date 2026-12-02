@@ -1048,3 +1048,22 @@ GET /api/tla/learningDetail/studyRecord/totalAndUnitSituation/?id=<courseResourc
 - 修掉一个既有坑：`endpoints.py` 里 `UCONTENT_COURSE_PROGRESS` 曾被定义两次
   （3 段式被 2 段式覆盖），现在拆成 `UCONTENT_COURSE_PROGRESS`（课程级）与
   `UCONTENT_UNIT_PROGRESS`（单元级，micros 的唯一来源）。
+
+### 七、并发**不**加速（2026-12-02 实测，负结论）
+
+同一条连接只能做一个组，那多开几条连接能不能叠加？**不能。**
+
+实验：3 条独立 WSS 会话，barrier 对齐后同时 `start` 三个不同必修学习组
+（不同单元），各保持 60 秒，再各自 `stop`：
+
+| 会话 | timer 差 | start ack | 学习记录增量 |
+| --- | --- | --- | --- |
+| Exercise 2（Unit 4） | 60.038s | `code:0`，`concurrent:3` | **21 秒** |
+| Learning objectives（Unit 5） | 60.040s | `code:0`，`concurrent:1` | **21 秒** |
+| Learning objectives（Unit 6） | 60.036s | `code:0`，`concurrent:3` | **21 秒** |
+
+`21 × 3 ≈ 60`：**总记账 ≈ 壁钟时间（1×），被摊到各会话上**，不是每个会话都记 60。
+换句话说，并发多开不但不加速，还会把同一段时间**分给多个组**（每组只剩 1/N）。
+
+**结论：放弃并发，只串行 1×。** 想要 N 分钟时长就老老实实跑 N 分钟；
+`unipus/study` 动作也是逐组串行的（`limit` 只是限制本轮处理几组，不会并行）。
