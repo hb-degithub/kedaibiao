@@ -692,6 +692,12 @@ GET /course/api/v2/course_progress/{实例}/{单元}/{open_id}
 时长是按**真实交互**（视频播放进度、翻页、作答等）由服务端记的，
 任何形式的「空转」都不会产生记录。
 
+> ⚠️ **2026-12-02 修正**：本节当时的结论建立在 `course_progress.rt.duration_time`
+> 上；后来发现**这个字段不是学习时长**（详见 §22）。页面「学习记录」的真实时长在
+> `/api/tla/learningDetail/studyRecord/*`，且页面计时 SDK 的 `start`/`stop` 会以
+> 1× 实时记入它。因此「空转完全不产生记录」的结论**对 studyRecord 不成立**；
+> 房间池不计入 studyRecord 这一点仍然成立。
+
 ## 20. 视频任务真实播放 240 秒 —— duration_time 仍然不增长（2026-12-01，决定性）
 
 结论先行：视频**真播了**（`currentTime` 从 0 涨到 228s），但 `rt.duration_time`
@@ -852,6 +858,12 @@ GET /course/api/v2/course_progress/{实例}/{单元}/{open_id}
 保留在 [§19](unipus-brush.md#19-找到时长的独立统计字段course_progressrtduration_time)，
 需要读数时照着读即可；但不要再指望用任何客户端手段让它增长。
 
+> ⚠️ **2026-12-02 修正**：本节结论同样是拿 `duration_time` 当学习时长得出的。
+> 真正的学习记录在 `/api/tla/learningDetail/studyRecord/*`，页面计时 SDK（以及
+> 按同一协议复刻的客户端）**确实能增长它**，实测 130s→131s、60s→61s（见 §22）。
+> 所以「视频真播也不计时 / 刷时长不可行」**不成立**；§20 其余事实（视频确实真播、
+> 页面确实没有向 `duration_time` 写任何东西）保留。
+
 ## 21. 修正 §17：真提交**必修**组会推进门户任务点（+1，账本 1~3 分钟可见）
 
 §17 的结论「真提交也不推进度」**判读位置错了**：当时只回读了 `progress/v2`
@@ -918,3 +930,121 @@ POST /api/lsa-sc/student/score/user-score   {"courseInstanceId": 342051, "classI
   每交一组 +1；
 - 本次只实测了 3 组（0→3，其中 18:23 那组是间接归因）。按用户要求**先停在这里**：
   剩余 30 组未执行，代码也**没有改动**（本轮只记录结论）。
+
+## 22. 真正的学习时长接口：页面「计时 SDK」→ 学习记录 studyRecord（2026-12-02）
+
+**结论先行：找到了，而且实测能记账。** 之前的「duration_time 始终 null / 刷时长不可行」
+是**读错了字段**——页面真实的学习计时走两条 WebSocket：一条计时（`userActivities`），
+一条视频打点（`ucourse_videotag`）；真正把秒数落下来的读接口是门户的
+`/api/tla/learningDetail/studyRecord/*`，不是 `course_progress.duration_time`。
+
+### 一、写：页面「计时」SDK 的协议（2026-12-02 抓包原文）
+
+任务页会加载：
+
+```text
+https://ucontent.unipus.cn/unipusio/sdk/realtime-sdk.js   ← 页面源码里叫「计时文件」
+```
+
+它初始化 `realtime.configTimeline({wsURL:"https://ucontent.unipus.cn", openId, token,
+client, timeout:1800}, {module, moduleGroup, url, tag1, tag2, tag3})`，内部用
+socket.io v2（engine.io v3）连一条 WSS：
+
+```text
+wss://ucontent.unipus.cn/unipusio/?uuid=<open_id>&token=<annotator token>&EIO=3&transport=websocket
+```
+
+入房与上报帧（`<micro>` 是单元下的 micro id，**不是单元 id**）：
+
+```text
+40/userActivities?uuid=<open_id>&token=<token>
+
+42/userActivities,0["start",{"module":"<组id>","moduleGroup":"<课程实例id>","client":"pc",
+  "url":"<当前任务页URL>","tag1":"<单元id>","tag2":"<micro>",
+  "tag3":"{\"microBlock\":\"<单元id>/<micro>\",\"version\":\"1\",\"source\":\"ucontent\"}",
+  "timer":1796200293859}]
+
+42/userActivities,1["stop",{…同上…,"timer":1796200354010}]
+```
+
+服务端 ack：
+
+```text
+43/userActivities,0[{"code":0,"msg":"ok","concurrent":1}]    ← start 被接受
+43/userActivities,1[{"code":0,"msg":"ok"}]                    ← stop 被接受
+```
+
+**记账 = `stop.timer - start.timer`，1× 实时**（不是倍速）。`client` 由页面 URL 的
+`source` 决定：`source=cloud` → `getPlatformSource()==3` → **`client="pc"`**；
+`vetc`→`vetc-pc`、`utalk`→`utalkpc`、其余兜底 `U校园pc`。
+
+### 二、读：学习记录接口（近实时）
+
+门户「学习记录」用的是这一套（`jwt` + 宿主四头；`appUserId`/`ssoId` 从会话取）：
+
+```text
+GET /api/tla/learningDetail/studyRecord/unitTaskSituation
+    ?nodeId=<单元id>&id=<courseResourceId>&appUserId=<app_user_id>&ssoId=<open_id>
+→ value.list[] 递归；role=="group" 的叶子带：
+  {"nodeId":"6f917c7d1492d9d","name":"Learning objectives","duration":131,"finishProgress":null}
+
+GET /api/tla/learningDetail/studyRecord/totalAndUnitSituation/?id=<courseResourceId>&appUserId=<app_user_id>
+→ value.totalDetail {finishProgress, duration} + value.unitList[]{duration,…}
+```
+
+**逐组 `duration` 是近实时的**（会话结束后几秒到一分钟内可见）；而
+`totalAndUnitSituation` 与成绩账本「必修学习时长」是另一套**滞后聚合**（本次实测始终
+`00:00:02`，没有跟着变），所以不要拿它判断刚才的计时有没有生效。
+
+### 三、实测证据链
+
+| 时间 | 动作 | 服务端 | 学习记录读数 |
+| --- | --- | --- | --- |
+| 15:48–15:50 | 真页面打开任务页，SDK 自动 start/stop（115.5s） | `code:0 ok` | Unit 1 组出现非零 duration |
+| 15:54–15:56 | **Python 客户端**复刻协议，130s（Unit 2 / 组 `6f917c7d1492d9d`） | `code:0 ok` | **`duration: 131`** |
+| 16:32–16:33 | Python 客户端 60.15s（Unit 3 / 组 `6f917c7d18e2d9d`） | `code:0 ok` | **`duration: 61`**（立即） |
+| 16:56–16:58 | 动作 `unipus study` 30s（Unit 4 / 组 `6f917c7d1d32d9d`） | `code:0 ok`（ack 2/2） | **31s → 62s（+31）**，等待 8s 后取样 |
+
+两次 Python 会话与一次动作会话的读数都和会话秒数一一对应（130→131、60→61、30→+31），
+说明：**协议复刻正确、记账 1× 实时、归到 `module`（任务组）上**。
+
+> ⚠️ **读数有传播延迟**：动作里「停完立刻读」曾只看到 `+1`，约 60 秒后才看到正确的
+> `31`。所以读学习记录要**轮询等待**（动作里最多等 90 秒、每 8 秒读一次），
+> 不要拿「停完那一瞬间的值」下结论。
+
+### 四、此前结论的修正（重要）
+
+- **§19/§20 的 `course_progress.rt.duration_time` 不是学习时长**：
+  - 3 段式 `/course_progress/{实例}/{单元}/{open_id}` 现在返回 `code=2 No User`；
+  - 4 段式 `/course_progress/{实例}/{单元}/{open_id}/default` 返回 `duration_time: 0`
+    （还有 `leafs[].duration`、`micros`），但**它不随计时会话变化**；
+  - 课程级 2 段式的 `duration_time` 恒为 `null`。
+  两个都不是页面「学习记录」用的那个数。
+- **§20「视频真播也不计时」需要收回**：视频真播时页面确实在计时（`userActivities`），
+  也发视频打点（`ucourse_videotag` 的 `playPoint` 每 10 秒一批，服务端回
+  `send kafka success`）；只是这些数写在 studyRecord，不写 `duration_time`。
+- **房间池（`/unipusiopoint/`）仍然只记账号级**：本次实测成绩账本「必修学习时长」
+  始终 `00:00:02`，与 §13 一致 —— 那是另一套账，不要混。
+- 所以：**「刷时长不可行」撤回。正确说法是：任务模式（页面计时协议）1× 实时可记；
+  房间池/纯挂机不落学习记录；`duration_time` 这个字段本身不可作判据。**
+
+### 五、对「刷课 / 刷时长」的含义
+
+- 想给某组加时长：对**该组**发一次 `start`，等 N 秒，发 `stop`（`timer` 取真实毫秒）；
+  服务端把 `N` 秒记到该组（`module`）上，归属单元按 `tag1`。
+- 换组要**换 `module`/`tag2`**（组 id / micro），`tag3.microBlock` 同步改。
+- 同一时刻一条连接即可（服务端 ack 里有 `concurrent` 计数）；**并发多组是否叠加未验证**，
+  不要默认能叠。
+- 视频「打点」是另一条通道（`wss://umcs.unipus.cn/umcs/`，
+  `msgType:"videotag"`、`eventList[].data.playPoint`），与计时并列，用于视频观看记录。
+
+### 六、代码
+
+- 新动作：`kedaibiao action unipus study course=<课程号> seconds=60 [confirm=true]`
+  （默认干跑）；按组的真实 micro 逐组 `start`→保持→`stop`，停后**轮询回读**
+  studyRecord（最多 90 秒）并打「计时前 / 计时后 / 变化 / timer 差 / ack / 回读等待」。
+- 修复后的 `duration.py` 任务模式：`client="pc"`、start/stop 都带 `timer`、
+  `tag2` 用真实 micro（不再是单元 id 兜底）、每个目标只发一次 start/stop。
+- 修掉一个既有坑：`endpoints.py` 里 `UCONTENT_COURSE_PROGRESS` 曾被定义两次
+  （3 段式被 2 段式覆盖），现在拆成 `UCONTENT_COURSE_PROGRESS`（课程级）与
+  `UCONTENT_UNIT_PROGRESS`（单元级，micros 的唯一来源）。
