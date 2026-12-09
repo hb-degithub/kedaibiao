@@ -12,8 +12,15 @@ auth/*.json
 data/
 logs/
 *.db
+*.db-wal
+*.db-shm
+*.db-journal
 *.sqlite
+*.sqlite-wal
+*.sqlite-shm
 *.sqlite3
+*.sqlite3-wal
+*.sqlite3-shm
 
 # ---- Playwright / 浏览器 ----
 .playwright/
@@ -87,4 +94,8 @@ _reference/
 *.tar.gz
 *.7z
 *.log
+*.tmp
+*.bak
+*.orig
+*.rej
 docs/research/_raw/
