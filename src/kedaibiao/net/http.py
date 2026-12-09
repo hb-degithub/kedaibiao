@@ -195,29 +195,58 @@ class UrllibTransport:
         src = Path(path)
         if not src.is_file():
             return 0
-        data = json.loads(src.read_text(encoding="utf-8"))
-        for item in data:
+        raw = json.loads(src.read_text(encoding="utf-8"))
+        # 兼容 Playwright storage_state（{"cookies": [...]}）与标准列表格式
+        if isinstance(raw, dict):
+            if isinstance(raw.get("cookies"), list):
+                items = raw["cookies"]
+            else:
+                return 0
+        elif isinstance(raw, list):
+            items = raw
+        else:
+            return 0
+
+        loaded = 0
+        for item in items:
+            if not isinstance(item, dict):
+                continue
+            name = str(item.get("name") or "")
+            domain = str(item.get("domain") or "")
+            if not name or not domain:
+                continue
+            raw_exp = item.get("expires")
+            expires: int | None = None
+            if raw_exp not in (None, ""):
+                try:
+                    exp_num = float(raw_exp)
+                    # Playwright 会话 cookie 的 expires=-1；负值/0 若直接塞进 CookieJar 会被判已过期
+                    if exp_num > 0:
+                        expires = int(exp_num)
+                except (TypeError, ValueError):
+                    expires = None
             self.cookies.set_cookie(
                 http.cookiejar.Cookie(
                     version=0,
-                    name=item["name"],
-                    value=item["value"],
+                    name=name,
+                    value=str(item.get("value") or ""),
                     port=None,
                     port_specified=False,
-                    domain=item["domain"],
-                    domain_specified=bool(item["domain"]),
-                    domain_initial_dot=item["domain"].startswith("."),
-                    path=item.get("path", "/"),
+                    domain=domain,
+                    domain_specified=True,
+                    domain_initial_dot=domain.startswith("."),
+                    path=str(item.get("path") or "/"),
                     path_specified=True,
                     secure=bool(item.get("secure")),
-                    expires=item.get("expires"),
+                    expires=expires,
                     discard=False,
                     comment=None,
                     comment_url=None,
                     rest={},
                 )
             )
-        return len(data)
+            loaded += 1
+        return loaded
 
     def cookie_header(self) -> str:
         """手工拼 Cookie 头（某些网关不吃 urllib 自动带的）。"""
