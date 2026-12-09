@@ -270,6 +270,10 @@ class Browser:
 
             self.user_data_dir = Path(tempfile.mkdtemp(prefix="kdb-cdp-"))
             args.append(f"--user-data-dir={self.user_data_dir}")
+            # 临时空白 profile 不需要接系统密钥环；Linux 后台无解锁 GNOME Keyring 时
+            # Chromium 调 Network.setCookie 会卡在 D-Bus Secret Service 上超时。
+            args.append("--password-store=basic")
+            args.append("--use-mock-keychain")
         if os.name != "nt":
             args.append("--no-sandbox")
         args.extend(self.extra_args)
@@ -375,7 +379,9 @@ class Browser:
                     self._drop_socket()
                     path = target["webSocketDebuggerUrl"].split(
                         f"127.0.0.1:{self.port}", 1)[-1]
-                    self._ws = WebSocket("127.0.0.1", self.port, path)
+                    self._ws = WebSocket(
+                        "127.0.0.1", self.port, path, timeout=self.timeout
+                    )
                     return True
             time.sleep(0.3)
         return False
@@ -393,7 +399,7 @@ class Browser:
             return self._ws
         target = self._page_target()
         path = target["webSocketDebuggerUrl"].split(f"127.0.0.1:{self.port}", 1)[-1]
-        self._ws = WebSocket("127.0.0.1", self.port, path)
+        self._ws = WebSocket("127.0.0.1", self.port, path, timeout=self.timeout)
         return self._ws
 
     def call(self, method: str, params: dict[str, Any] | None = None) -> dict[str, Any]:
@@ -464,41 +470,52 @@ class Browser:
         tracked: dict[str, str] = {}
         hard = time.monotonic() + timeout
         idle = time.monotonic() + settle
-        if trigger_script:
-            self._seq += 1
-            # awaitPromise=False：点一下就走，不等页面，避免把事件读窗口挤掉
-            ws.send_text(json.dumps({
-                "id": self._seq, "method": "Runtime.evaluate",
-                "params": {"expression": trigger_script, "awaitPromise": False,
-                           "returnByValue": True},
-            }))
-        while time.monotonic() < min(hard, idle):
-            try:
-                raw = ws.recv_text()
-            except Exception:  # noqa: BLE001 - 读超时继续轮询
-                continue
-            idle = time.monotonic() + settle
-            try:
-                data = json.loads(raw)
-            except json.JSONDecodeError:
-                continue
-            if self._handle_event(ws, data):
-                continue
-            method = data.get("method")
-            params = data.get("params") or {}
-            if method == "Network.requestWillBeSent":
-                request = params.get("request") or {}
-                if url_pattern in str(request.get("url") or ""):
-                    tracked[params.get("requestId")] = request.get("url")
-            elif method == "Network.loadingFinished":
-                request_id = params.get("requestId")
-                if request_id in tracked:
-                    try:
-                        body = self.call("Network.getResponseBody", {"requestId": request_id})
-                    except CDPError:
-                        continue
-                    return {"url": tracked.pop(request_id), "body": body.get("body") or ""}
-        return {}
+        old_sock_timeout = ws._sock.gettimeout()
+        poll_slice = min(1.0, max(0.2, float(settle)))
+        ws._sock.settimeout(poll_slice)
+        try:
+            if trigger_script:
+                self._seq += 1
+                # awaitPromise=False：点一下就走，不等页面，避免把事件读窗口挤掉
+                ws.send_text(json.dumps({
+                    "id": self._seq, "method": "Runtime.evaluate",
+                    "params": {"expression": trigger_script, "awaitPromise": False,
+                               "returnByValue": True},
+                }))
+            while time.monotonic() < min(hard, idle):
+                try:
+                    raw = ws.recv_text()
+                except TimeoutError:
+                    continue
+                except Exception:  # noqa: BLE001 - 读超时继续轮询
+                    continue
+                idle = time.monotonic() + settle
+                try:
+                    data = json.loads(raw)
+                except json.JSONDecodeError:
+                    continue
+                if self._handle_event(ws, data):
+                    continue
+                method = data.get("method")
+                params = data.get("params") or {}
+                if method == "Network.requestWillBeSent":
+                    request = params.get("request") or {}
+                    if url_pattern in str(request.get("url") or ""):
+                        tracked[params.get("requestId")] = request.get("url")
+                elif method == "Network.loadingFinished":
+                    request_id = params.get("requestId")
+                    if request_id in tracked:
+                        ws._sock.settimeout(old_sock_timeout)
+                        try:
+                            body = self.call("Network.getResponseBody", {"requestId": request_id})
+                        except CDPError:
+                            ws._sock.settimeout(poll_slice)
+                            continue
+                        return {"url": tracked.pop(request_id), "body": body.get("body") or ""}
+            return {}
+        finally:
+            with contextlib.suppress(OSError):
+                ws._sock.settimeout(old_sock_timeout)
 
     def _handle_event(self, ws: WebSocket, data: dict[str, Any]) -> bool:
         """处理需要立即响应的事件。返回 True 表示已处理。

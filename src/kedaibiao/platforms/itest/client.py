@@ -135,6 +135,19 @@ def _pick(raw: dict[str, Any], *names: str) -> str:
     return ""
 
 
+def _exam_is_finished(item: dict[str, Any]) -> bool:
+    """判定一场考试是否真正不可再交。
+
+    实测发现（如 1103061215）：学生进入考场尚未交卷时，平台列表可能同时返回
+    ``finish=1`` 与 ``canKaoshiJudgeBean.stuCanEnterKaoshi=True``（状态「进行中」/
+    按钮「继续考试」、``ansSubmitTime=None``）。凡平台明确允许继续进考场，就不算已完成。
+    """
+    judge = item.get("canKaoshiJudgeBean")
+    if isinstance(judge, dict) and judge.get("stuCanEnterKaoshi") is True:
+        return False
+    return str(item.get("finish") or "0") not in ("0", "", "None", "False", "false")
+
+
 def parse_exam_list(payload: Any) -> list[ExamEntry]:
     """解析考试列表响应。
 
@@ -173,7 +186,7 @@ def parse_exam_list(payload: Any) -> list[ExamEntry]:
                 end_at=_format_ms(_pick(item, "restrictEndTime", "endTime",
                                         "stopTime", "endDate")),
                 duration=f"{minutes} 分钟" if minutes.isdigit() else minutes,
-                finished=str(item.get("finish") or "0") not in ("0", "", "None"),
+                finished=_exam_is_finished(item),
                 submitted_at=_format_ms(_pick(item, "ansSubmitTime")),
                 raw=item,
             )

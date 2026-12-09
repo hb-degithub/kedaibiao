@@ -51,8 +51,13 @@ RETURN_URL = "https%3A%2F%2Fitestcloud.unipus.cn%2Futest%2Fitest%2Fs%2Fexam"
 #: 答题页（切目标用）
 ANSWER_TARGET_HINT = "/answer/"
 
-#: 设备检测 / 冲突弹层里会出现的按钮文字
-_NEXT_LABELS = (r"/^(下一步)$/", r"/^(检查正常)$/", r"/^(知道了|我知道了)$/")
+#: 设备检测 / 承诺书 / 冲突弹层里会出现的按钮文字
+_NEXT_LABELS = (
+    r"/^(下一步)$/",
+    r"/^(检查正常)$/",
+    r"/^(知道了|我知道了)$/",
+    r"/^(同意|同意并进入|我已阅读并同意|同意并开始)$/",
+)
 #: 冲突弹层 / 提示弹层
 _CONFLICT_LABELS = (r"/^(确定|继续|继续作答)$/",)
 #: 开始（或继续）作答
@@ -165,7 +170,11 @@ class ExamRunner:
                 "找不到 Chrome/Chromium —— 考试流程必须用浏览器（设备检测在那里面）。",
                 stage="browser",
             )
-        self._browser = Browser(executable=exe, timeout=self.timeout)
+        self._browser = Browser(
+            executable=exe,
+            timeout=self.timeout,
+            extra_args=["--disable-popup-blocking"],
+        )
         self._browser.start()
         self._browser.enable_network()
 
@@ -412,11 +421,13 @@ class ExamRunner:
         只等固定的秒数不可靠：网络慢的时候卡片还没画出来就去点「进入考试」会找不到。
         这里等**卡片文字**出现（带 ID 就等那张卡），最多 ``timeout`` 秒。
         """
-        marker = f"ID：{ks_id}" if ks_id else "进入考试"
+        entry_labels = ("进入考试", "继续考试", "开始考试")
+        marker = f"ID：{ks_id}" if ks_id else ""
         deadline = time.monotonic() + timeout
         while time.monotonic() < deadline:
             text = self._body_text(4000)
-            if marker in text and "进入考试" in text:
+            has_btn = any(lbl in text for lbl in entry_labels)
+            if has_btn and (not marker or marker in text):
                 return True
             time.sleep(0.7)
         return False
@@ -540,21 +551,25 @@ _JUDGE_ENTRY_JS = """(async () => {
   const r = await fetch('/utest/itest/s/exam/judgeEntry', {
     method: 'POST', credentials: 'include',
     headers: {'Content-Type': 'application/x-www-form-urlencoded; charset=UTF-8'},
-    body: 'examId=%s&examCode='
+    body: 'examId=' + encodeURIComponent(%s) + '&examCode='
   });
   return await r.text();
 })()"""
 
-#: 点考试卡片里的「进入考试」：卡片的 ID 印的是 ksId（不是 ksdId）
+#: 点考试卡片里的「进入考试 / 继续考试」：卡片的 ID 印的是 ksId（不是 ksdId）
 _ENTER_CARD_JS = r"""(() => {
   const ks = %s;
+  const labels = ['进入考试', '继续考试', '开始考试'];
+  const hasEntry = (txt) => labels.some((l) => txt.includes(l));
   const cards = [...document.querySelectorAll('*')].filter(
-    (e) => (e.innerText || '').includes('ID：' + ks) && (e.innerText || '').includes('进入考试')
+    (e) => (e.innerText || '').includes('ID：' + ks) && hasEntry(e.innerText || '')
   );
   const card = cards[cards.length - 1];
   if (!card) return 'no-card';
-  const btn = [...card.querySelectorAll('a,button,div,span')].find(
-    (e) => (e.innerText || '').trim() === '进入考试'
+  const btn = [...card.querySelectorAll('button,a')].find(
+    (e) => labels.includes((e.innerText || '').trim())
+  ) || [...card.querySelectorAll('div,span')].find(
+    (e) => labels.includes((e.innerText || '').trim())
   );
   if (!btn) return 'no-btn';
   btn.click();

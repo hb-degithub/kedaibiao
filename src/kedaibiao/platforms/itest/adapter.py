@@ -160,8 +160,9 @@ class ItestAdapter(PlatformAdapter):
         for exam in exams:
             deadline = _parse_time(exam.end_at)
             raw = exam.raw or {}
-            finished = str(raw.get("finish") or "0") in ("1", "True", "true")
+            finished = exam.finished
             score = raw.get("score")
+            judge = raw.get("canKaoshiJudgeBean") if isinstance(raw.get("canKaoshiJudgeBean"), dict) else {}
             out.append(
                 Assignment(
                     remote_id=exam.exam_id,
@@ -174,6 +175,8 @@ class ItestAdapter(PlatformAdapter):
                     url="",
                     raw={
                         "finished": finished,
+                        "can_enter": bool(judge.get("stuCanEnterKaoshi")),
+                        "status_text": str(judge.get("kaoshiStatusInfo") or ""),
                         "score": score,
                         "exam_code": exam.code,
                         "start_at": exam.start_at,

@@ -273,6 +273,13 @@ class TestSubmit(BaseCase):
         result = make_runner(browser).submit(timeout=0.1)
         self.assertFalse(result["ok"])
 
+    def test_judge_entry_js_encodes_exam_id_without_quotes(self) -> None:
+        from kedaibiao.platforms.itest.exam import _JUDGE_ENTRY_JS
+
+        rendered = _JUDGE_ENTRY_JS % json.dumps("1109269110")
+        self.assertIn('encodeURIComponent("1109269110")', rendered)
+        self.assertNotIn('examId="1109269110"', rendered)
+
 
 if __name__ == "__main__":
     unittest.main()

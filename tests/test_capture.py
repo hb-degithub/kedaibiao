@@ -178,5 +178,63 @@ class TestPincoSessionImport(unittest.TestCase):
         self.assertIn("x-token=U", exported["cookie_header"])
 
 
+class TestBrowserLaunchArgs(unittest.TestCase):
+    """临时 profile 启动时应禁用系统密钥环并透传 timeout 给 WebSocket。"""
+
+    def test_ephemeral_profile_disables_os_keyring(self) -> None:
+        from unittest import mock
+        from kedaibiao.browser import cdp
+
+        launched_args: list[str] = []
+
+        def fake_popen(args, **_kwargs):  # noqa: ANN001
+            launched_args.extend(args)
+            return mock.MagicMock(poll=lambda: None)
+
+        b = cdp.Browser(executable="/fake/chrome", timeout=42.0)
+        with (
+            mock.patch.object(cdp.subprocess, "Popen", side_effect=fake_popen),
+            mock.patch.object(cdp.Browser, "_wait_for_port", return_value=9222),
+        ):
+            b.start()
+        self.assertIn("--password-store=basic", launched_args)
+        self.assertIn("--use-mock-keychain", launched_args)
+
+        ws_timeouts: list[float] = []
+
+        def fake_ws(host, port, path, timeout=10.0):  # noqa: ANN001
+            ws_timeouts.append(timeout)
+            return mock.MagicMock()
+
+        with (
+            mock.patch.object(
+                cdp.Browser, "_page_target",
+                return_value={"webSocketDebuggerUrl": "ws://127.0.0.1:9222/devtools/page/1"},
+            ),
+            mock.patch.object(cdp, "WebSocket", side_effect=fake_ws),
+        ):
+            b.connect()
+        self.assertEqual(ws_timeouts, [42.0])
+
+    def test_explicit_profile_keeps_existing_password_store(self) -> None:
+        from unittest import mock
+        from kedaibiao.browser import cdp
+
+        launched_args: list[str] = []
+
+        def fake_popen(args, **_kwargs):  # noqa: ANN001
+            launched_args.extend(args)
+            return mock.MagicMock(poll=lambda: None)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            b = cdp.Browser(executable="/fake/chrome", user_data_dir=tmp)
+            with (
+                mock.patch.object(cdp.subprocess, "Popen", side_effect=fake_popen),
+                mock.patch.object(cdp.Browser, "_wait_for_port", return_value=9222),
+            ):
+                b.start()
+        self.assertNotIn("--password-store=basic", launched_args)
+
+
 if __name__ == "__main__":
     unittest.main()

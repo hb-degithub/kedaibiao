@@ -286,3 +286,24 @@ class TestExamListFormatting(unittest.TestCase):
     def test_unfinished_exam(self) -> None:
         payload = {"rs": {"data": [{"ksdId": "2", "finish": 0}]}}
         self.assertFalse(parse_exam_list(payload)[0].finished)
+
+    def test_in_progress_exam_can_still_enter_is_not_finished(self) -> None:
+        """实测：finish=1 但 stuCanEnterKaoshi=True（进行中/继续考试、未交卷）不能判成已完成。"""
+        payload = {
+            "rs": {
+                "data": [
+                    {
+                        "ksdId": "1103061215",
+                        "ksName": "单元作业",
+                        "finish": 1,
+                        "ansSubmitTime": None,
+                        "canKaoshiJudgeBean": {
+                            "stuCanEnterKaoshi": True,
+                            "kaoshiStatusInfo": "进行中",
+                            "kaoshiBtnInfo": "继续考试",
+                        },
+                    }
+                ]
+            }
+        }
+        self.assertFalse(parse_exam_list(payload)[0].finished)
