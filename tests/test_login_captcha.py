@@ -407,7 +407,7 @@ class SmsLoginFlowTest(unittest.TestCase):
         page = FakeSmsPage(show_verify=True, valid_sms="666888")
         login = InteractiveLogin(
             SPECS["unipus"],
-            username="13900139000",
+            username="13800138000",
             page=page,
             mode="sms",
             settle_timeout=0.05,
@@ -434,7 +434,7 @@ class SmsLoginFlowTest(unittest.TestCase):
         page = FakeSmsPage(show_captcha=True, valid_captcha="xy99", valid_sms="888999")
         login = InteractiveLogin(
             SPECS["chaoxing"],
-            username="13700137000",
+            username="13800138000",
             page=page,
             mode="sms",
             settle_timeout=0.05,
