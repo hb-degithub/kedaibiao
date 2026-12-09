@@ -353,13 +353,18 @@ class TestStatic(ServerTestBase):
         self.assertEqual(status, 404)
 
     def test_console_is_public(self) -> None:
-        """新版控制台就是 /，和登录页一样公开（登录门在页面里，接口才要会话）。"""
-        for path in ("/", "/next"):
+        """新版控制台（v3）就是 /，和登录页一样公开；v2 保留在 /v2 与 /next。"""
+        for path, marker in (
+            ("/", b"/static/v3/app.js"),
+            ("/v3", b"/static/v3/app.js"),
+            ("/v2", b"/static/next/app.js"),
+            ("/next", b"/static/next/app.js"),
+        ):
             with self.subTest(path=path):
                 status, body, headers = self.call(path, auth=False)
                 self.assertEqual(status, 200)
                 self.assertIn("text/html", headers.get("Content-Type", ""))
-                self.assertIn(b"/static/next/app.js", body)
+                self.assertIn(marker, body)
 
     def test_classic_console_served(self) -> None:
         """旧版控制台留在 /classic；/next 只是别名，两版共用同一套接口。"""
@@ -892,6 +897,103 @@ class TestPincoReviewChainOverHttp(ServerTestBase):
         )
         self.assertEqual(status, 400)
         self.assertIn("计划已变化", json.loads(body)["error"])
+
+
+class TestAccountProgressRoute(ServerTestBase):
+    def test_account_progress_route_calls_service(self) -> None:
+        payload = {"ok": True, "account": {"id": 7}, "progress": {"progress_pct": 80}}
+        with mock.patch.object(
+            self.service, "sync_account_progress", return_value=payload
+        ) as handler:
+            status, body, _ = self.call("/api/accounts/7/progress", method="POST", json_body={})
+        self.assertEqual(status, 200)
+        self.assertEqual(json.loads(body)["progress"]["progress_pct"], 80)
+        self.assertEqual(handler.call_args.args[1], 7)
+
+
+class TestSmsLoginRoutes(ServerTestBase):
+    """短信验证码登录 HTTP 路由契约（不启动真实浏览器）。"""
+
+    def test_login_platforms_returns_sms_catalog(self) -> None:
+        status, body, _ = self.call("/api/accounts/login/platforms")
+        self.assertEqual(status, 200)
+        data = json.loads(body)
+        self.assertIn("platforms", data)
+        self.assertIn("sms_platforms", data)
+        by_plat = {item["platform"]: item for item in data["platforms"]}
+        self.assertEqual(by_plat["unipus"]["kind"], "slider")
+        self.assertTrue(by_plat["unipus"]["sms"])
+        self.assertEqual(by_plat["itest"]["kind"], "slider")
+        self.assertTrue(by_plat["itest"]["sms"])
+        self.assertEqual(by_plat["chaoxing"]["kind"], "image")
+        self.assertTrue(by_plat["chaoxing"]["sms"])
+
+    def test_sms_start_frame_pointer_and_finish_routes(self) -> None:
+        with mock.patch.object(
+            self.service,
+            "start_interactive_login",
+            return_value={"session_id": "lg-1", "platform": "unipus", "mode": "sms", "state": "manual_verify"},
+        ) as start_fn:
+            status, body, _ = self.call(
+                "/api/accounts/login/start",
+                method="POST",
+                json_body={"platform": "unipus", "username": "13800138000", "mode": "sms"},
+            )
+        self.assertEqual(status, 200)
+        self.assertEqual(json.loads(body)["mode"], "sms")
+        self.assertEqual(start_fn.call_args.kwargs["mode"], "sms")
+        self.assertEqual(start_fn.call_args.kwargs["password"], "")
+
+        with mock.patch.object(
+            self.service, "login_session_state", return_value={"session_id": "lg-1", "state": "manual_sms"}
+        ) as state_fn:
+            status, body, _ = self.call("/api/accounts/login/lg-1?refresh=1")
+        self.assertEqual(status, 200)
+        self.assertTrue(state_fn.call_args.kwargs["refresh"])
+
+        with mock.patch.object(
+            self.service, "login_session_frame", return_value=b"\xff\xd8\xff\xe0jpeg"
+        ):
+            status, body, headers = self.call("/api/accounts/login/lg-1/frame")
+        self.assertEqual(status, 200)
+        self.assertEqual(headers.get("Content-Type"), "image/jpeg")
+        self.assertEqual(body, b"\xff\xd8\xff\xe0jpeg")
+
+        with mock.patch.object(
+            self.service, "login_session_pointer", return_value={"ok": True}
+        ) as ptr_fn:
+            status, body, _ = self.call(
+                "/api/accounts/login/lg-1/pointer",
+                method="POST",
+                json_body={"type": "move", "nx": 0.4, "ny": 0.6},
+            )
+        self.assertEqual(status, 200)
+        self.assertEqual(ptr_fn.call_args.args, ("lg-1", "move", 0.4, 0.6))
+
+        pts = [{"nx": 0.1, "ny": 0.8, "t": 0}, {"nx": 0.6, "ny": 0.8, "t": 120}]
+        with mock.patch.object(
+            self.service, "login_session_pointer", return_value={"ok": True}
+        ) as drag_fn:
+            status, body, _ = self.call(
+                "/api/accounts/login/lg-1/pointer",
+                method="POST",
+                json_body={"type": "drag", "points": pts},
+            )
+        self.assertEqual(status, 200)
+        self.assertEqual(drag_fn.call_args.args, ("lg-1", "drag"))
+        self.assertEqual(drag_fn.call_args.kwargs["points"], pts)
+
+        with mock.patch.object(
+            self.service, "finish_interactive_login", return_value={"ok": True, "account": {"id": 9}}
+        ) as fin_fn:
+            status, body, _ = self.call(
+                "/api/accounts/login/lg-1/finish",
+                method="POST",
+                json_body={"label": "手机号", "username": "13800138000"},
+            )
+        self.assertEqual(status, 200)
+        self.assertEqual(fin_fn.call_args.kwargs["label"], "手机号")
+        self.assertEqual(fin_fn.call_args.kwargs["username"], "13800138000")
 
 
 if __name__ == "__main__":

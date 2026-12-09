@@ -49,10 +49,10 @@ SESSION_COOKIE = "kdb_session"
 #: **登录页本身必须公开** —— 它就在 index.html 里，被登录门拦住的话
 #: 浏览器只会看到一个 401，用户连输入账号密码的地方都没有。
 PUBLIC_PATHS = {
-    # 新版控制台（v2）就是 / —— 它和旧版一样自带登录门，所以入口必须公开。
-    "/", "/index.html",
-    # 旧版控制台保留在 /classic；/next 作为别名，老书签不失效。
-    "/classic", "/classic/index.html", "/next",
+    # 新版控制台（v3）就是 / —— 自带登录门，所以入口必须公开。
+    "/", "/index.html", "/v3", "/v3/",
+    # 上一版控制台（v2）保留在 /v2 与 /next；v1 保留在 /classic。
+    "/v2", "/v2/", "/next", "/classic", "/classic/index.html",
     "/api/auth/login", "/api/auth/me",
     # 健康检查：排障时先确认服务活着（不返回任何数据）
     "/healthz",
@@ -297,10 +297,13 @@ class ConsoleHandler(BaseHTTPRequestHandler):
         if path == "/healthz":
             return self._json(200, {"ok": True, "service": "kedaibiao-console"})
         svc = self.service
-        # / 与 /next = 新版控制台（同一份外壳，资源在 /static/next/）
-        if path in ("/", "/index.html", "/next"):
+        # / 与 /v3 = 新版控制台（v3，模块化资源在 /static/v3/）
+        if path in ("/", "/index.html", "/v3", "/v3/"):
+            return self._static("v3/index.html")
+        # /v2 与 /next = 上一版控制台（v2，资源在 /static/next/）
+        if path in ("/v2", "/v2/", "/next"):
             return self._static("index.html")
-        # /classic = 旧版控制台（v1.html），功能对齐后可以删
+        # /classic = 早期 v1 控制台（v1.html）
         if path in ("/classic", "/classic/index.html"):
             return self._static("v1.html")
         if path.startswith("/static/"):
@@ -324,15 +327,26 @@ class ConsoleHandler(BaseHTTPRequestHandler):
         if path.startswith("/api/users/"):
             return self._error(404, f"没有这个路由: {path}", "not_found")
         if path == "/api/accounts/login/platforms":
-            return self._json(200, {"platforms": svc.auto_captcha_platforms()})
+            return self._json(200, {
+                "platforms": svc.auto_captcha_platforms(),
+                "sms_platforms": svc.sms_login_platforms(),
+            })
         if path.startswith("/api/accounts/auto-login/"):
             rest = path[len("/api/accounts/auto-login/") :].strip("/")
             if rest and "/" not in rest:
                 return self._json(200, svc.auto_login_state(rest))
         if path.startswith("/api/accounts/login/"):
-            rest = path[len("/api/accounts/login/") :].strip("/")
-            if rest and "/" not in rest:
-                return self._json(200, svc.login_session_state(rest))
+            parts = path[len("/api/accounts/login/") :].strip("/").split("/")
+            if len(parts) == 1 and parts[0]:
+                refresh = (self._query().get("refresh") or ["0"])[0] in ("1", "true", "yes")
+                return self._json(200, svc.login_session_state(parts[0], refresh=refresh))
+            if len(parts) == 2 and parts[0] and parts[1] == "frame":
+                frame = svc.login_session_frame(parts[0])
+                if frame is None:
+                    self._send(404, b"no frame", "text/plain")
+                    return
+                self._send(200, frame, "image/jpeg")
+                return
         if path == "/api/accounts":
             return self._json(200, svc.accounts(
                 viewer,
@@ -480,6 +494,7 @@ class ConsoleHandler(BaseHTTPRequestHandler):
                 str(payload.get("platform") or ""),
                 username=str(payload.get("username") or ""),
                 password=str(payload.get("password") or ""),
+                label=str(payload.get("label") or ""),
             ))
 
         # -- 粘贴会话（用户自己登，我们只存会话） --
@@ -496,7 +511,7 @@ class ConsoleHandler(BaseHTTPRequestHandler):
                     account_id=payload.get("account_id"),
                 ))
 
-        # -- 交互式登录（验证码先自动过，不行再人工） --
+        # -- 交互式登录（密码+验证码 / 免密短信验证码） --
         if path == "/api/accounts/login/start":
             payload = self._body_json()
             if not isinstance(payload, dict):
@@ -506,6 +521,7 @@ class ConsoleHandler(BaseHTTPRequestHandler):
                 str(payload.get("platform") or ""),
                 username=str(payload.get("username") or ""),
                 password=str(payload.get("password") or ""),
+                mode=str(payload.get("mode") or "password"),
             ))
         if path.startswith("/api/accounts/login/"):
             parts = path[len("/api/accounts/login/") :].split("/")
@@ -525,11 +541,33 @@ class ConsoleHandler(BaseHTTPRequestHandler):
                     action=str(payload.get("action") or "send"),
                     code=str(payload.get("code") or ""),
                 ))
+            if action == "pointer":
+                payload = self._body_json()
+                if not isinstance(payload, dict):
+                    raise ConsoleError("请求体必须是 JSON 对象", kind="bad_request", status=400)
+                kind = str(payload.get("type") or "")
+                raw_points = payload.get("points")
+                if kind.strip().lower() == "drag":
+                    if not isinstance(raw_points, list):
+                        raise ConsoleError("drag 请求必须提供 points 数组", kind="bad_request", status=400)
+                    return self._json(200, self.service.login_session_pointer(
+                        session_id, "drag", points=raw_points
+                    ))
+                return self._json(200, self.service.login_session_pointer(
+                    session_id,
+                    kind,
+                    float(payload.get("nx") or 0.0),
+                    float(payload.get("ny") or 0.0),
+                ))
             if action == "finish":
                 payload = self._body_json()
                 payload = payload if isinstance(payload, dict) else {}
                 return self._json(200, self.service.finish_interactive_login(
-                    viewer, session_id, account_id=payload.get("account_id"),
+                    viewer,
+                    session_id,
+                    account_id=payload.get("account_id"),
+                    label=str(payload.get("label") or ""),
+                    username=str(payload.get("username") or ""),
                 ))
             if action == "cancel":
                 return self._json(200, self.service.cancel_interactive_login(session_id))
@@ -598,6 +636,10 @@ class ConsoleHandler(BaseHTTPRequestHandler):
                         viewer, account_id,
                         label=payload.get("label"), username=payload.get("username"),
                     ))
+                if parts[1] == "progress":
+                    return self._json(200, self.service.sync_account_progress(
+                        viewer, account_id
+                    ))
             return self._error(404, f"没有这个路由: {path}", "not_found")
 
         # -- iTEST 一键自动化（后台任务 + 流式日志）--
@@ -606,10 +648,12 @@ class ConsoleHandler(BaseHTTPRequestHandler):
             if not isinstance(payload, dict):
                 raise ConsoleError("请求体必须是 JSON 对象", kind="bad_request", status=400)
             wait = payload.get("autosave_wait")
+            raw_acct = payload.get("account_id")
             job = self.service.start_itest_auto(
                 str(payload.get("exam_id") or ""),
                 viewer=viewer,
                 autosave_wait=None if wait is None else float(wait),
+                account_id=int(raw_acct) if raw_acct not in (None, "") else None,
             )
             return self._json(202, job)
         if path == "/api/platforms/itest/manual":
@@ -705,8 +749,12 @@ class ConsoleHandler(BaseHTTPRequestHandler):
                 raise ConsoleError(
                     f"{name} 没有后台任务入口", kind="not_supported", status=501
                 )
+            raw_acct = payload.get("account_id")
             return self._json(202, self.service.start_chaoxing_job(
-                action, payload, viewer=viewer
+                action,
+                payload,
+                viewer=viewer,
+                account_id=int(raw_acct) if raw_acct not in (None, "") else None,
             ))
 
         if path.startswith("/api/platforms/") and path.endswith("/brush"):
@@ -718,6 +766,8 @@ class ConsoleHandler(BaseHTTPRequestHandler):
                 raise ConsoleError(
                     "请求体必须是 JSON 对象", kind="bad_request", status=400
                 )
+            raw_acct = payload.get("account_id")
+            raw_llm = payload.get("llm_subjective")
             return self._json(202, self.service.start_brush(
                 name,
                 course=str(payload.get("course") or ""),
@@ -728,11 +778,13 @@ class ConsoleHandler(BaseHTTPRequestHandler):
                 interval=payload.get("interval") or 20,
                 max_groups=payload.get("max_groups") or 60,
                 subjective_placeholder=str(payload.get("subjective_placeholder") or ""),
-                llm_subjective=bool(payload.get("llm_subjective", False)),
+                llm_subjective=None if raw_llm is None else bool(raw_llm),
                 resubmit_incomplete=bool(payload.get("resubmit_incomplete", False)),
                 rooms=payload.get("rooms") or 6,
                 mode=str(payload.get("mode") or ""),
+                duration_strategy=str(payload.get("duration_strategy") or "task"),
                 viewer=viewer,
+                account_id=int(raw_acct) if raw_acct not in (None, "") else None,
             ))
 
         if path.startswith("/api/platforms/") and path.endswith("/batch-submit"):
@@ -756,6 +808,8 @@ class ConsoleHandler(BaseHTTPRequestHandler):
                 raise ConsoleError(
                     "interval 必须是数字（秒）", kind="bad_request", status=400
                 ) from exc
+            raw_acct = payload.get("account_id")
+            raw_llm = payload.get("llm_subjective")
             return self._json(202, self.service.start_batch_submit(
                 name,
                 course=str(payload.get("course") or ""),
@@ -763,7 +817,10 @@ class ConsoleHandler(BaseHTTPRequestHandler):
                 limit=limit,
                 interval=interval,
                 skip_done=bool(payload.get("skip_done", True)),
+                llm_subjective=None if raw_llm is None else bool(raw_llm),
+                subjective_placeholder=str(payload.get("subjective_placeholder") or ""),
                 viewer=viewer,
+                account_id=int(raw_acct) if raw_acct not in (None, "") else None,
             ))
 
         if path.startswith("/api/platforms/"):
@@ -871,12 +928,14 @@ class ConsoleHandler(BaseHTTPRequestHandler):
         except (TypeError, ValueError) as exc:
             raise ConsoleError("limit 必须是整数", kind="bad_request", status=400) from exc
 
+        raw_acct = payload.get("account_id")
         job = self.service.start_run(
             platform.strip(),
             live=bool(payload.get("live", False)),
             limit=limit,
             kinds=[str(k) for k in kinds],
             viewer=viewer,
+            account_id=int(raw_acct) if raw_acct not in (None, "") else None,
         )
         self._json(HTTPStatus.ACCEPTED, job)
 

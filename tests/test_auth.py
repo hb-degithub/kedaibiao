@@ -716,5 +716,123 @@ class TestUnipusSessionPersistence(unittest.TestCase):
         self.assertFalse(adapter.import_session({}))
 
 
+class TestMultiAccountIndependentProgress(unittest.TestCase):
+    """同平台绑多个账号时，每个账号可以独立同步、持久化和展示自己的进度，互不干扰。"""
+
+    PLATFORM = "multiprogfake"
+
+    def setUp(self) -> None:
+        from kedaibiao import adapters
+        from kedaibiao.core.models import Assignment, Course
+        from kedaibiao.platforms.base import Capabilities, PlatformAdapter
+
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        self.root = Path(self.tmp.name)
+        (self.root / "config").mkdir()
+        (self.root / "config" / "local.toml").write_text(
+            "[kedaibiao]\n"
+            f'db_url = "sqlite:///{self.root}/x.db"\n'
+            f'session_dir = "{self.root}/s"\n',
+            encoding="utf-8",
+        )
+
+        # 用不同用户名模拟不同账号的独立课程与完成度
+        class FakeMultiAdapter(PlatformAdapter):
+            name = TestMultiAccountIndependentProgress.PLATFORM
+            display_name = "多号进度假平台"
+            capabilities = Capabilities(list_courses=True, list_assignments=True)
+
+            def __init__(self, ctx):  # noqa: ANN001
+                super().__init__(ctx)
+                self._user = ""
+
+            async def login(self, credentials):  # noqa: ANN001
+                self._user = credentials.username
+                return True
+
+            async def refresh_session(self, credentials):  # noqa: ANN001
+                self._user = credentials.username
+                return self._user in ("alice", "bob")
+
+            async def is_logged_in(self) -> bool:
+                return self._user in ("alice", "bob")
+
+            async def list_courses(self):
+                if self._user == "alice":
+                    return [Course(remote_id="c1", name="英语A")]
+                return [Course(remote_id="c2", name="英语B"), Course(remote_id="c3", name="高数B")]
+
+            async def list_assignments(self, course):  # noqa: ANN001
+                if self._user == "alice":
+                    return [
+                        Assignment(remote_id="a1", title="作业1", course_name="英语A", finished=True),
+                        Assignment(remote_id="a2", title="作业2", course_name="英语A", finished=False),
+                    ]
+                if course.remote_id == "c2":
+                    return [
+                        Assignment(remote_id="b1", title="测验1", course_name="英语B", finished=True),
+                        Assignment(remote_id="b2", title="测验2", course_name="英语B", finished=True),
+                    ]
+                return [
+                    Assignment(remote_id="b3", title="练习1", course_name="高数B", finished=True),
+                    Assignment(remote_id="b4", title="练习2", course_name="高数B", finished=False),
+                ]
+
+            async def close(self) -> None:
+                return None
+
+        adapters.register(self.PLATFORM, FakeMultiAdapter, override=True)
+        self.addCleanup(adapters.unregister, self.PLATFORM)
+        self.service = ConsoleService(root=self.root)
+        user, _ = self.service.bootstrap_admin()
+        assert user is not None
+        self.viewer = Viewer(user_id=user["id"], is_superadmin=True, username="admin")
+
+    def test_sync_each_account_independently_without_changing_active(self) -> None:
+        a1 = self.service.add_account(
+            self.viewer, self.PLATFORM, label="张三", username="alice", login_now=False
+        )
+        a2 = self.service.add_account(
+            self.viewer, self.PLATFORM, label="李四", username="bob", login_now=False
+        )
+        self.assertTrue(a1["is_active"])
+        self.assertFalse(a2["is_active"])
+
+        # 同步非当前号 bob —— 不应把当前号改成 bob
+        r2 = self.service.sync_account_progress(self.viewer, a2["id"])
+        self.assertTrue(r2["ok"])
+        self.assertEqual(r2["progress"]["course_count"], 2)
+        self.assertEqual(r2["progress"]["assignment_done"], 3)
+        self.assertEqual(r2["progress"]["assignment_total"], 4)
+        self.assertEqual(r2["progress"]["progress_pct"], 75)
+
+        # 同步当前号 alice
+        r1 = self.service.sync_account_progress(self.viewer, a1["id"])
+        self.assertTrue(r1["ok"])
+        self.assertEqual(r1["progress"]["course_count"], 1)
+        self.assertEqual(r1["progress"]["assignment_done"], 1)
+        self.assertEqual(r1["progress"]["assignment_total"], 2)
+        self.assertEqual(r1["progress"]["progress_pct"], 50)
+
+        # 列表回读：两个号各自持久化独立进度，且当前号仍是 alice
+        listed = {a["username"]: a for a in self.service.accounts(self.viewer)["accounts"]}
+        self.assertTrue(listed["alice"]["is_active"])
+        self.assertFalse(listed["bob"]["is_active"])
+        self.assertEqual(listed["alice"]["progress"]["progress_pct"], 50)
+        self.assertEqual(listed["bob"]["progress"]["progress_pct"], 75)
+        self.assertEqual(listed["alice"]["progress"]["courses"][0]["name"], "英语A")
+        self.assertEqual(len(listed["bob"]["progress"]["courses"]), 2)
+
+    def test_expired_account_records_error_snapshot(self) -> None:
+        a3 = self.service.add_account(
+            self.viewer, self.PLATFORM, label="过期号", username="charlie", login_now=False
+        )
+        res = self.service.sync_account_progress(self.viewer, a3["id"])
+        self.assertFalse(res["ok"])
+        self.assertFalse(res["account"]["last_login_ok"])
+        self.assertFalse(res["account"]["progress"]["ok"])
+
+
 if __name__ == "__main__":
     unittest.main()

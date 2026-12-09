@@ -70,6 +70,7 @@ from kedaibiao.tasks.pipeline import PipelineConfig
 log = logging.getLogger(__name__)
 
 JOB_HISTORY = 50
+MAX_CONCURRENT_JOBS = 16
 EVENT_HISTORY = 500
 #: 每个平台保留多少行「详细日志」
 PLATFORM_LOG_HISTORY = 400
@@ -713,7 +714,9 @@ class ConsoleService:
         #: 按平台分开的执行日志（终端式面板用）。每个平台独立一份，互不串味。
         self._platform_logs: dict[str, list[dict[str, Any]]] = {}
         self._seq = 0
-        self._active_job_id: str | None = None
+        #: 多账号并发任务锁表：slot_key（平台+账号）→ job_id；不同账号/不同平台可并行跑
+        self._active_jobs_by_key: dict[str, str] = {}
+        self._job_slot_key: dict[str, str] = {}
         #: 用户点了「停止」的任务 id（后台线程每个循环点检查一次）
         self._cancel_requested: set[str] = set()
         #: 学习通任务的前台画面：job_id → {page, loop, frame, at}
@@ -1369,7 +1372,13 @@ class ConsoleService:
             items = [j for j in items if j.get("platform") == scope]
         if viewer.authenticated and not viewer.is_superadmin:
             items = [j for j in items if j.get("owner_id") == viewer.user_id]
-        return {"platform": scope, "jobs": items}
+        running_ids = [j["job_id"] for j in items if j.get("status") == "running"]
+        return {
+            "platform": scope,
+            "jobs": items,
+            "active_count": len(running_ids),
+            "running_job_ids": running_ids,
+        }
 
     def job(self, job_id: str) -> dict[str, Any]:
         with self._lock:
@@ -1720,27 +1729,44 @@ class ConsoleService:
     AUTO_SLIDER_PLATFORMS = ("unipus", "itest")
 
     def auto_captcha_platforms(self) -> list[dict[str, Any]]:
-        """告诉前端：哪些平台能「自动过验证码」，各是哪种机制。"""
-        items = [
-            {
+        """告诉前端：哪些平台支持「滑块 / 验证码 / 短信码」登录及各自机制。"""
+        from kedaibiao.browser.login_session import SPECS
+
+        items: list[dict[str, Any]] = []
+        seen: set[str] = set()
+        for p in self.AUTO_SLIDER_PLATFORMS:
+            spec = SPECS.get(p)
+            items.append({
                 "platform": p,
                 "kind": "slider",
                 "label": "极验滑块（自动求解，复用 geetest v3 求解器）",
-            }
-            for p in self.AUTO_SLIDER_PLATFORMS
-        ]
-        from kedaibiao.browser.login_session import SPECS
+                "sms": bool(spec and spec.sms_supported),
+                "sms_note": spec.sms_note if spec else "",
+            })
+            seen.add(p)
 
-        for name in SPECS:
+        for name, spec in SPECS.items():
+            if name in seen:
+                continue
             items.append({
                 "platform": name,
                 "kind": "image",
                 "label": "图片验证码（先自动识别，失败转人工输入）+ 短信码",
+                "sms": bool(spec.sms_supported),
+                "sms_note": spec.sms_note,
             })
+            seen.add(name)
         return items
 
+    def sms_login_platforms(self) -> list[dict[str, Any]]:
+        """返回所有已注册平台的短信验证码登录能力清单（支持与否 + 原因说明）。"""
+        from kedaibiao.browser.login_session import sms_platform_catalog
+
+        names = [p["name"] for p in self.platforms().get("platforms", [])]
+        return sms_platform_catalog(names)
+
     def start_auto_login(
-        self, viewer: Viewer, platform: str, *, username: str, password: str
+        self, viewer: Viewer, platform: str, *, username: str, password: str, label: str = ""
     ) -> dict[str, Any]:
         """滑块类平台：直接走平台既有的「浏览器 + 极验求解」登录，后台跑、可轮询。"""
         self._check_platform(platform)
@@ -1755,12 +1781,19 @@ class ConsoleService:
         if not username.strip() or not password:
             raise ConsoleError("账号和密码都要填", kind="bad_request", status=400)
 
+        clean_label = (label or "").strip()
         account = self._with_accounts(
             lambda st: st.find(viewer.user_id, platform, username.strip())
         )
         if account is None:
             account = self._with_accounts(
-                lambda st: st.add(viewer.user_id, platform, username=username.strip())
+                lambda st: st.add(
+                    viewer.user_id, platform, label=clean_label, username=username.strip()
+                )
+            )
+        elif clean_label and clean_label != account.label:
+            account = self._with_accounts(
+                lambda st: st.update(account.id, label=clean_label)
             )
 
         with self._lock:
@@ -1809,9 +1842,15 @@ class ConsoleService:
         return dict(entry)
 
     def start_interactive_login(
-        self, viewer: Viewer, platform: str, *, username: str, password: str
+        self,
+        viewer: Viewer,
+        platform: str,
+        *,
+        username: str,
+        password: str = "",
+        mode: str = "password",
     ) -> dict[str, Any]:
-        """开一个登录会话：先自动过验证码，过不去就等人工输入。"""
+        """开一个交互登录会话：支持密码+验证码（``password``）与免密短信验证码（``sms``）。"""
         self._check_platform(platform)
         if not viewer.authenticated:
             raise ConsoleError("未登录", kind="unauthorized", status=401)
@@ -1819,7 +1858,7 @@ class ConsoleService:
 
         try:
             return self._login_sessions().start(
-                platform, username=username, password=password
+                platform, username=username, password=password, mode=mode
             )
         except LoginSessionError as exc:
             kind = "not_supported" if exc.kind == "not_supported" else "bad_request"
@@ -1828,13 +1867,40 @@ class ConsoleService:
                 status = 409
             raise ConsoleError(str(exc), kind=kind, status=status) from exc
 
-    def login_session_state(self, session_id: str) -> dict[str, Any]:
+    def login_session_state(self, session_id: str, *, refresh: bool = False) -> dict[str, Any]:
         from kedaibiao.browser.login_session import LoginSessionError
 
         try:
-            return self._login_sessions().snapshot(session_id)
+            return self._login_sessions().snapshot(session_id, refresh=refresh)
         except LoginSessionError as exc:
             raise ConsoleError(str(exc), kind="not_found", status=404) from exc
+
+    def login_session_frame(self, session_id: str) -> bytes | None:
+        from kedaibiao.browser.login_session import LoginSessionError
+
+        try:
+            return self._login_sessions().live_frame(session_id)
+        except LoginSessionError:
+            return None
+
+    def login_session_pointer(
+        self,
+        session_id: str,
+        kind: str,
+        nx: float = 0.0,
+        ny: float = 0.0,
+        *,
+        points: list[dict[str, Any]] | None = None,
+    ) -> dict[str, Any]:
+        from kedaibiao.browser.login_session import LoginSessionError
+
+        try:
+            if (kind or "").strip().lower() == "drag":
+                return self._login_sessions().replay_drag(session_id, points or [])
+            return self._login_sessions().pointer_event(session_id, kind, nx, ny)
+        except LoginSessionError as exc:
+            status = 404 if exc.kind == "not_found" else 400
+            raise ConsoleError(str(exc), kind=exc.kind, status=status) from exc
 
     def login_session_code(self, session_id: str, code: str) -> dict[str, Any]:
         from kedaibiao.browser.login_session import LoginSessionError
@@ -1857,8 +1923,91 @@ class ConsoleService:
         except LoginSessionError as exc:
             raise ConsoleError(str(exc), kind="bad_request", status=400) from exc
 
+    def _persist_interactive_session(
+        self,
+        platform: str,
+        account: PlatformAccount,
+        target: Path,
+        extracted: dict[str, Any],
+    ) -> tuple[bool, bool]:
+        """把交互登录提取的浏览器会话落盘成适配器可直接复用的 cookie + session 文件。
+
+        返回 ``(saved, verified)``。
+        """
+        cookies = list(extracted.get("cookies") or [])
+        local_storage = extracted.get("local_storage") or {}
+        if platform == "unipus" and not any(c.get("name") == "jwt" for c in cookies):
+            # 兜底：若 U校园把门户 JWT 放在 localStorage 而非 cookie，补写一条 .unipus.cn jwt cookie
+            for key, val in local_storage.items():
+                text = str(val or "").strip().strip('"')
+                if text.startswith("eyJ") and text.count(".") == 2 and (
+                    "jwt" in key.lower() or "token" in key.lower()
+                ):
+                    cookies.append({
+                        "domain": ".unipus.cn",
+                        "path": "/",
+                        "name": "jwt",
+                        "value": text,
+                        "secure": True,
+                        "expires": None,
+                    })
+                    break
+        if not cookies:
+            return False, False
+
+        target.parent.mkdir(parents=True, exist_ok=True)
+        target.write_text(
+            json.dumps(cookies, ensure_ascii=False, indent=2), encoding="utf-8"
+        )
+        try:
+            target.chmod(0o600)
+        except OSError:
+            pass
+
+        # 用目标 cookie 文件起一次适配器：补齐 .session.json（如 U校园 open_id/school、超星 cookie_header）
+        verified = False
+        settings = self.settings
+        runtime = build_runtime(
+            root=self.root, environ=self.environ, cookie_file=str(target)
+        )
+        adapter: Any = None
+        try:
+            adapter = runtime.make_adapter(platform)
+            if platform == "chaoxing":
+                pairs = {
+                    str(c.get("name") or ""): str(c.get("value") or "")
+                    for c in cookies
+                    if c.get("name")
+                }
+                header = "; ".join(f"{k}={v}" for k, v in pairs.items())
+                if header:
+                    adapter.adopt_cookies(header, username=account.username)
+                    save_adapter_session(adapter, target)
+            try:
+                verified = bool(asyncio.run(adapter.is_logged_in()))
+            except Exception as exc:  # noqa: BLE001 - 离线/网络抖动时不丢掉刚拿到的 cookie
+                log.debug("校验 %s 交互登录态失败: %s", platform, exc)
+                verified = False
+            if verified or platform in ("unipus", "chaoxing"):
+                save_adapter_session(adapter, target)
+                persist_http_cookies(adapter, settings)
+        finally:
+            if adapter is not None:
+                try:
+                    asyncio.run(adapter.close())
+                except Exception:  # noqa: BLE001
+                    log.debug("关闭适配器失败", exc_info=True)
+            runtime.close()
+        return True, verified
+
     def finish_interactive_login(
-        self, viewer: Viewer, session_id: str, *, account_id: int | None = None
+        self,
+        viewer: Viewer,
+        session_id: str,
+        *,
+        account_id: int | None = None,
+        label: str = "",
+        username: str = "",
     ) -> dict[str, Any]:
         """登录成功后把浏览器登录态落到该账号的会话文件，并记一次成功。"""
         from kedaibiao.browser.login_session import LoginSessionError
@@ -1872,15 +2021,29 @@ class ConsoleService:
             raise ConsoleError(
                 f"登录还没完成（当前 {state.get('state')}）", kind="bad_request", status=400
             )
-        account = (
-            self._require_account(viewer, account_id)
-            if account_id
-            else self._with_accounts(
-                lambda st: st.active_for(
-                    viewer.user_id if viewer.authenticated else 0, state["platform"]
+        platform = str(state.get("platform") or "")
+        clean_user = (username or str(state.get("username") or "")).strip()
+        clean_label = (label or "").strip()
+
+        if account_id:
+            account = self._require_account(viewer, int(account_id))
+            if platform and account.platform != platform:
+                raise ConsoleError(
+                    f"账号平台（{account.platform}）与登录会话平台（{platform}）不一致",
+                    kind="bad_request", status=400,
+                )
+        elif clean_user and viewer.authenticated:
+            account = self._with_accounts(
+                lambda st: st.add(
+                    viewer.user_id, platform, label=clean_label, username=clean_user
                 )
             )
-        )
+        else:
+            account = self._with_accounts(
+                lambda st: st.active_for(
+                    viewer.user_id if viewer.authenticated else 0, platform
+                )
+            )
         if account is None:
             raise ConsoleError(
                 "这个平台还没有绑定账号：先在账号页添加一个（登录态才能落到它名下）",
@@ -1888,15 +2051,40 @@ class ConsoleService:
             )
         settings = self.settings
         target = account.cookie_path(settings.session_dir)
-        ok = manager.save_state(session_id, str(target))
+
+        verified = False
+        extracted = (
+            manager.extract_session(session_id)
+            if hasattr(manager, "extract_session")
+            else None
+        )
+        if extracted is not None:
+            ok, verified = self._persist_interactive_session(
+                platform or account.platform, account, target, extracted
+            )
+        else:
+            ok = bool(manager.save_state(session_id, str(target)))
+
+        mode = str(state.get("mode") or "password")
+        note = (
+            "短信验证码登录"
+            if mode == "sms"
+            else "浏览器交互登录（自动过验证码 / 人工输入）"
+        )
         self._with_accounts(
             lambda st: st.record_login(
                 account.id, ok=bool(ok),
-                note="浏览器交互登录（自动过验证码 / 人工输入）" if ok else "保存登录态失败",
+                note=note if ok else "保存登录态失败",
             )
         )
         manager.close(session_id)
-        return {"ok": bool(ok), "account": account.public(), "path": str(target)}
+        fresh = self._with_accounts(lambda st: st.get(account.id)) or account
+        return {
+            "ok": bool(ok),
+            "verified": verified,
+            "account": fresh.public(),
+            "path": str(target),
+        }
 
     def cancel_interactive_login(self, session_id: str) -> dict[str, Any]:
         try:
@@ -2168,6 +2356,13 @@ class ConsoleService:
 
     def delete_account(self, viewer: Viewer, account_id: int) -> None:
         account = self._require_account(viewer, account_id)
+        running = self._running_job_for_account(account.id)
+        if running is not None:
+            raise ConsoleError(
+                f"账号「{account.display}」有后台任务正在运行（{running['job_id']}），请先停止任务再删除",
+                kind="busy",
+                status=409,
+            )
         self._with_accounts(lambda st: st.delete(account.id))
         try:
             settings = load_settings(root=self.root, environ=self.environ)
@@ -2177,6 +2372,405 @@ class ConsoleService:
             session_path(cookie).unlink(missing_ok=True)
         except OSError:
             log.debug("删除会话文件失败", exc_info=True)
+
+    def _active_account_meta(
+        self,
+        platform: str,
+        viewer: Viewer | None,
+        *,
+        account_id: int | None = None,
+    ) -> dict[str, Any]:
+        """取目标/当前生效账号的展示元信息（挂在后台任务上，方便多账号并发区分归属）。"""
+        if not platform:
+            return {}
+        owner = viewer.user_id if (viewer and viewer.authenticated) else None
+        try:
+            if account_id is not None:
+                acct = self._require_account(viewer or Viewer(), int(account_id))
+                if acct.platform != platform:
+                    raise ConsoleError(
+                        f"账号 {acct.display} 不属于平台 {platform}",
+                        kind="bad_request",
+                        status=400,
+                    )
+            else:
+                acct = self._with_accounts(lambda st: st.active_any(platform, owner))
+                if acct is None and viewer and viewer.is_superadmin:
+                    acct = self._with_accounts(lambda st: st.active_any(platform, None))
+        except ConsoleError:
+            if account_id is not None:
+                raise
+            acct = None
+        except Exception:  # noqa: BLE001 - 不影响主流程
+            if account_id is not None:
+                raise
+            acct = None
+        if acct is None:
+            return {}
+        return {
+            "account_id": acct.id,
+            "account_label": acct.display,
+            "account_username": acct.username,
+        }
+
+    @staticmethod
+    def _parse_hms_seconds(text: Any) -> int | None:
+        raw = str(text or "").strip()
+        m = re.match(r"^(\d+):(\d{1,2}):(\d{1,2})$", raw)
+        if not m:
+            return None
+        return int(m.group(1)) * 3600 + int(m.group(2)) * 60 + int(m.group(3))
+
+    def sync_account_progress(
+        self, viewer: Viewer, account_id: int
+    ) -> dict[str, Any]:
+        """拉取并持久化**单个账号**的独立学习/作业进度（纯只读，不切换当前号）。
+
+        直接加载该账号专属的 cookie 文件执行只读查询，因此同平台绑了多个号时
+        可以互不干扰地逐个刷新、并排展示各自进度。
+        """
+        account = self._require_account(viewer, account_id)
+        scope = self._check_platform(account.platform)
+        assert scope is not None
+        settings = load_settings(root=self.root, environ=self.environ)
+        cookie_file = str(account.cookie_path(settings.session_dir))
+        creds = Credentials(username=account.username or "", password="")
+        owner_id = account.owner_id
+
+        async def _collect() -> dict[str, Any]:
+            runtime = build_runtime(
+                root=self.root,
+                environ=self._llm_environ(),
+                cookie_file=cookie_file,
+                owner_id=owner_id,
+            )
+            adapter: Any = None
+            try:
+                adapter = runtime.make_adapter(scope)
+                restore_adapter_session(adapter, cookie_file)
+                try:
+                    logged_in = await adapter.refresh_session(creds)
+                except Exception as exc:  # noqa: BLE001
+                    return {
+                        "ok": False,
+                        "synced_at": _now(),
+                        "error": f"会话校验失败：{_friendly_platform_error(scope, exc)}",
+                        "expired": True,
+                    }
+                if not logged_in and account.auto_login:
+                    if self._auto_login(account):
+                        restore_adapter_session(adapter, cookie_file)
+                        try:
+                            logged_in = await adapter.refresh_session(creds)
+                        except Exception:  # noqa: BLE001
+                            logged_in = False
+                if not logged_in:
+                    note = str(getattr(adapter, "last_session_error", "") or "").strip()
+                    return {
+                        "ok": False,
+                        "synced_at": _now(),
+                        "error": note or "会话已失效，请重新登录该账号",
+                        "expired": True,
+                    }
+
+                with contextlib.suppress(Exception):
+                    persist_http_cookies(adapter, runtime.settings)
+
+                courses: list[Any] = []
+                try:
+                    courses = list(await adapter.list_courses())
+                except NotSupportedError:
+                    courses = []
+
+                course_rows: list[dict[str, Any]] = []
+                points_done = 0
+                points_total = 0
+                points_label = ""
+                total_study_seconds = 0
+                has_study_duration = False
+
+                # 1. U校园：课程本身带 finish_point_num / total_point_num，
+                #    再按班读一次 native_grade_ledger 就能拿到每本教材的必修学习时长。
+                if scope == "unipus":
+                    points_label = "任务点"
+                    dur_by_class_book: dict[str, dict[str, tuple[str, int]]] = {}
+                    seen_classes: set[str] = set()
+                    for c in courses:
+                        raw = c.raw if isinstance(c.raw, dict) else {}
+                        cls_key = str(
+                            raw.get("class_numeric_id")
+                            or raw.get("class_id")
+                            or raw.get("course_resource_id")
+                            or ""
+                        )
+                        if cls_key and cls_key in seen_classes:
+                            continue
+                        if cls_key:
+                            seen_classes.add(cls_key)
+                        if hasattr(adapter, "native_grade_ledger"):
+                            try:
+                                ledger = await adapter.native_grade_ledger(c)
+                                bucket = dur_by_class_book.setdefault(cls_key, {})
+                                for item in ledger.get("items") or []:
+                                    if "时长" not in str(item.get("name") or ""):
+                                        continue
+                                    for b in item.get("books") or []:
+                                        bname = str(b.get("name") or "").strip()
+                                        bdur = str(b.get("duration") or "").strip()
+                                        bsec = self._parse_hms_seconds(bdur)
+                                        if bname and bsec is not None:
+                                            bucket[bname] = (bdur, bsec)
+                            except Exception:  # noqa: BLE001
+                                log.debug("读取 U校园成绩账本失败（跳过时长）", exc_info=True)
+
+                    for c in courses:
+                        raw = c.raw if isinstance(c.raw, dict) else {}
+                        cls_key = str(
+                            raw.get("class_numeric_id")
+                            or raw.get("class_id")
+                            or raw.get("course_resource_id")
+                            or ""
+                        )
+                        fin = raw.get("finish_point_num")
+                        tot = raw.get("total_point_num")
+                        c_done = int(fin) if isinstance(fin, (int, float)) else None
+                        c_tot = int(tot) if isinstance(tot, (int, float)) else None
+                        c_pct: int | None = None
+                        c_text = ""
+                        if c_done is not None and c_tot is not None:
+                            c_text = f"{c_done}/{c_tot}"
+                            c_pct = round(c_done / c_tot * 100) if c_tot > 0 else 0
+                            points_done += c_done
+                            points_total += c_tot
+                        book_title = c.name.rsplit("·", 1)[-1].strip() if "·" in c.name else c.name.strip()
+                        study_text = ""
+                        study_sec: int | None = None
+                        class_books = dur_by_class_book.get(cls_key, {})
+                        if book_title in class_books:
+                            study_text, study_sec = class_books[book_title]
+                        else:
+                            for bname, pair in class_books.items():
+                                if bname and book_title and (bname in book_title or book_title in bname):
+                                    study_text, study_sec = pair
+                                    break
+                        if study_sec is not None:
+                            has_study_duration = True
+                            total_study_seconds += study_sec
+                        course_rows.append({
+                            "id": str(c.remote_id),
+                            "name": c.name or str(c.remote_id),
+                            "progress_pct": c_pct,
+                            "progress_text": c_text,
+                            "done": c_done,
+                            "total": c_tot,
+                            "activated": raw.get("activated"),
+                            "study_duration": study_text,
+                            "study_seconds": study_sec,
+                        })
+                    overall_pct = (
+                        round(points_done / points_total * 100)
+                        if points_total > 0
+                        else None
+                    )
+                    return {
+                        "ok": True,
+                        "synced_at": _now(),
+                        "error": "",
+                        "course_count": len(course_rows),
+                        "assignment_total": 0,
+                        "assignment_done": 0,
+                        "assignment_pending": 0,
+                        "assignment_overdue": 0,
+                        "points_done": points_done,
+                        "points_total": points_total,
+                        "points_label": points_label,
+                        "progress_pct": overall_pct,
+                        "study_seconds": total_study_seconds if has_study_duration else None,
+                        "courses": course_rows,
+                    }
+
+                # 2. 其余平台：读取作业/考试列表统计待办与已完成，东软顺带读课程资源完成度
+                assignments: list[Any] = []
+                by_course: dict[str, list[Any]] = {}
+                if hasattr(adapter, "list_assignments_all"):
+                    try:
+                        assignments = list(await adapter.list_assignments_all())
+                    except Exception:  # noqa: BLE001
+                        assignments = []
+                    for item in assignments:
+                        key = str(item.course_name or "其他").strip() or "其他"
+                        by_course.setdefault(key, []).append(item)
+                elif courses:
+                    sem = asyncio.Semaphore(4)
+
+                    async def _fetch_course_assignments(c: Any) -> tuple[Any, list[Any]]:
+                        async with sem:
+                            try:
+                                return c, list(await adapter.list_assignments(c))
+                            except Exception:  # noqa: BLE001
+                                return c, []
+
+                    results = await asyncio.gather(
+                        *(_fetch_course_assignments(c) for c in courses)
+                    )
+                    for c, items in results:
+                        assignments.extend(items)
+                        by_course[c.name or str(c.remote_id)] = items
+
+                # 东软补充每门课视频/文档资源进度
+                res_by_course: dict[str, tuple[int, int]] = {}
+                if scope == "neusoft" and hasattr(adapter, "list_course_resources") and courses:
+                    points_label = "学习资源"
+                    sem_r = asyncio.Semaphore(4)
+
+                    async def _fetch_res(c: Any) -> tuple[str, int, int]:
+                        async with sem_r:
+                            try:
+                                items = list(await adapter.list_course_resources(c))
+                                comp = [r for r in items if getattr(r, "is_completable", True)]
+                                done_r = sum(1 for r in comp if getattr(r, "is_completed", False))
+                                return str(c.remote_id), done_r, len(comp)
+                            except Exception:  # noqa: BLE001
+                                return str(c.remote_id), 0, 0
+
+                    for cid, r_done, r_tot in await asyncio.gather(
+                        *(_fetch_res(c) for c in courses[:12])
+                    ):
+                        if r_tot > 0:
+                            res_by_course[cid] = (r_done, r_tot)
+                            points_done += r_done
+                            points_total += r_tot
+
+                assignment_total = len(assignments)
+                assignment_done = sum(1 for a in assignments if getattr(a, "finished", False))
+                assignment_overdue = sum(
+                    1
+                    for a in assignments
+                    if not getattr(a, "finished", False) and getattr(a, "is_overdue", False)
+                )
+                assignment_pending = max(0, assignment_total - assignment_done - assignment_overdue)
+
+                matched_names: set[str] = set()
+                for c in courses:
+                    cname = c.name or str(c.remote_id)
+                    c_items = by_course.get(cname)
+                    if c_items is None:
+                        c_items = []
+                        for k, v in by_course.items():
+                            if k and cname and (k == cname or cname in k or k in cname):
+                                c_items.extend(v)
+                                matched_names.add(k)
+                    else:
+                        matched_names.add(cname)
+
+                    r_pair = res_by_course.get(str(c.remote_id))
+                    c_a_tot = len(c_items)
+                    c_a_done = sum(1 for a in c_items if getattr(a, "finished", False))
+                    c_a_pend = sum(
+                        1
+                        for a in c_items
+                        if not getattr(a, "finished", False) and not getattr(a, "is_overdue", False)
+                    )
+                    if r_pair:
+                        c_done, c_tot = r_pair
+                        c_pct = round(c_done / c_tot * 100) if c_tot > 0 else 0
+                        c_text = f"资源 {c_done}/{c_tot}" + (f" · 作业 {c_a_done}/{c_a_tot}" if c_a_tot else "")
+                    elif c_a_tot > 0:
+                        c_done, c_tot = c_a_done, c_a_tot
+                        c_pct = round(c_done / c_tot * 100)
+                        c_text = f"{c_done}/{c_tot}"
+                    else:
+                        c_done, c_tot, c_pct, c_text = None, None, None, ""
+                    course_rows.append({
+                        "id": str(c.remote_id),
+                        "name": cname,
+                        "progress_pct": c_pct,
+                        "progress_text": c_text,
+                        "done": c_done,
+                        "total": c_tot,
+                        "pending": c_a_pend,
+                    })
+
+                for k, v in by_course.items():
+                    if k in matched_names or not v:
+                        continue
+                    c_a_tot = len(v)
+                    c_a_done = sum(1 for a in v if getattr(a, "finished", False))
+                    c_a_pend = sum(
+                        1
+                        for a in v
+                        if not getattr(a, "finished", False) and not getattr(a, "is_overdue", False)
+                    )
+                    course_rows.append({
+                        "id": k,
+                        "name": k,
+                        "progress_pct": round(c_a_done / c_a_tot * 100) if c_a_tot else None,
+                        "progress_text": f"{c_a_done}/{c_a_tot}",
+                        "done": c_a_done,
+                        "total": c_a_tot,
+                        "pending": c_a_pend,
+                    })
+
+                if points_total > 0:
+                    overall_pct = round(points_done / points_total * 100)
+                elif assignment_total > 0:
+                    overall_pct = round(assignment_done / assignment_total * 100)
+                else:
+                    overall_pct = None
+
+                return {
+                    "ok": True,
+                    "synced_at": _now(),
+                    "error": "",
+                    "course_count": len(course_rows),
+                    "assignment_total": assignment_total,
+                    "assignment_done": assignment_done,
+                    "assignment_pending": assignment_pending,
+                    "assignment_overdue": assignment_overdue,
+                    "points_done": points_done,
+                    "points_total": points_total,
+                    "points_label": points_label,
+                    "progress_pct": overall_pct,
+                    "study_seconds": None,
+                    "courses": course_rows,
+                }
+            except Exception as exc:  # noqa: BLE001
+                log.warning("账号 %s 同步进度失败: %s", account.id, exc)
+                return {
+                    "ok": False,
+                    "synced_at": _now(),
+                    "error": _friendly_platform_error(scope, exc),
+                    "expired": False,
+                }
+            finally:
+                if adapter is not None:
+                    with contextlib.suppress(Exception):
+                        await adapter.close()
+                runtime.close()
+
+        snapshot = asyncio.run(_collect())
+        if snapshot.get("expired"):
+            self._with_accounts(
+                lambda st: st.record_login(
+                    account.id, ok=False, note=str(snapshot.get("error") or "会话已失效")
+                )
+            )
+        elif snapshot.get("ok") and account.last_login_ok is not True:
+            self._with_accounts(
+                lambda st: st.record_login(
+                    account.id, ok=True, note=account.last_login_note or "会话有效"
+                )
+            )
+        snapshot.pop("expired", None)
+        fresh = self._with_accounts(
+            lambda st: st.save_progress(account.id, snapshot)
+        )
+        return {
+            "ok": bool(snapshot.get("ok")),
+            "account": (fresh or account).public(),
+            "progress": snapshot,
+            "error": str(snapshot.get("error") or ""),
+        }
 
     def _login_account(self, account: PlatformAccount, password: str) -> tuple[bool, str]:
         """用给定密码登录该账号，成功则把 cookie 落到**它自己的文件**里。
@@ -2212,19 +2806,32 @@ class ConsoleService:
             runtime.close()
 
     def _resolve_login(
-        self, platform: str, viewer: Viewer | None
+        self,
+        platform: str,
+        viewer: Viewer | None,
+        *,
+        account_id: int | None = None,
     ) -> tuple[Credentials, str]:
         """这次请求用哪个号、哪个 cookie 文件。
 
+        支持通过 ``account_id`` 显式锁定指定账号（多账号并发执行时不受页面切换活跃号影响）；
         **只认账号库里绑定过的账号**，不再回退到 ``.env``。
-
-        为什么去掉 .env 回退：两套来源并存时，用户永远搞不清「底部用的是哪个
-        号」，而且 .env 里是明文密码。现在只有一条路 —— 在控制台「账号」页绑定，
-        密码只在登录那一刻用一次，之后靠该账号自己的 cookie 文件。
         """
         settings = load_settings(root=self.root, environ=self.environ)
         owner = viewer.user_id if (viewer and viewer.authenticated) else None
         try:
+            if account_id is not None:
+                acct = self._require_account(viewer or Viewer(), int(account_id))
+                if acct.platform != platform:
+                    raise ConsoleError(
+                        f"账号 {acct.display} 不属于平台 {platform}",
+                        kind="bad_request",
+                        status=400,
+                    )
+                return (
+                    Credentials(username=acct.username or "", password=""),
+                    str(acct.cookie_path(settings.session_dir)),
+                )
             try:
                 return self._with_accounts(
                     lambda st: st.resolve_credentials(
@@ -2303,6 +2910,7 @@ class ConsoleService:
                 "events": [], "attempts": [], "stop_reason": "", "message": "",
                 "best_score": None, "initial_essay": initial_essay,
                 "owner_id": viewer.user_id if (viewer and viewer.authenticated) else 0,
+                **self._active_account_meta(scope, viewer),
             }
             self._jobs.append(job)
             self._jobs_by_id[job_id] = job
@@ -2430,13 +3038,16 @@ class ConsoleService:
                     runtime.close()
 
     def start_chaoxing_job(
-        self, action: str, params: dict[str, Any], *, viewer: Viewer | None = None
+        self,
+        action: str,
+        params: dict[str, Any],
+        *,
+        viewer: Viewer | None = None,
+        account_id: int | None = None,
     ) -> dict[str, Any]:
         """启一个学习通后台任务，返回 job（logs/items 供控制台实时渲染）。
 
-        为什么做成后台任务而不是同步动作：做一场考试要几十秒到几分钟，HTTP
-        同步等待会被浏览器超时掐断，而且用户看不到过程。这里沿用刷课那套
-        ``/api/jobs/{id}`` 轮询，作业页里就能看到逐题结果与日志。
+        支持按账号并发：不同学习通账号可同时作答，同一账号防重复并发。
         """
         scope = self._check_platform("chaoxing")
         assert scope is not None
@@ -2451,6 +3062,12 @@ class ConsoleService:
                 raise ConsoleError("缺少考试号（exam_id）", kind="bad_request", status=400)
         if action == "quiz" and not str(params.get("chapter") or "").strip():
             raise ConsoleError("缺少小节 id（chapter）", kind="bad_request", status=400)
+
+        owner_id = viewer.user_id if (viewer and viewer.authenticated) else 0
+        raw_acct_id = account_id if account_id is not None else params.get("account_id")
+        resolved_acct_id = int(raw_acct_id) if raw_acct_id not in (None, "") else None
+        acct_meta = self._active_account_meta(scope, viewer, account_id=resolved_acct_id)
+        slot_key = self._job_slot_for(scope, acct_meta, None, owner_id)
 
         with self._lock:
             self._seq += 1
@@ -2471,14 +3088,12 @@ class ConsoleService:
                 "submitted": False,
                 "summary": "",
                 "error": "",
-                "owner_id": viewer.user_id if (viewer and viewer.authenticated) else 0,
+                "owner_id": owner_id,
+                **acct_meta,
             }
-            self._jobs.append(job)
-            self._jobs_by_id[job_id] = job
-            del self._jobs[:-JOB_HISTORY]
-            for stale in list(self._jobs_by_id):
-                if stale not in {j["job_id"] for j in self._jobs}:
-                    del self._jobs_by_id[stale]
+            self._register_job_locked(
+                job, slot_key, acct_label=str(acct_meta.get("account_label") or "")
+            )
 
         self._plog(scope, "info", f"$ 学习通任务 {job_id}（{action}，course={course}）")
         threading.Thread(
@@ -2509,7 +3124,11 @@ class ConsoleService:
         runtime: Any = None
         adapter: Any = None
         try:
-            creds, cookie_file = self._resolve_login("chaoxing", viewer)
+            with self._lock:
+                locked_acct_id = (self._jobs_by_id.get(job_id) or {}).get("account_id")
+            creds, cookie_file = self._resolve_login(
+                "chaoxing", viewer, account_id=locked_acct_id
+            )
             runtime = build_runtime(
                 root=self.root,
                 environ=self._llm_environ(),
@@ -2627,6 +3246,7 @@ class ConsoleService:
             if runtime is not None:
                 with contextlib.suppress(Exception):
                     runtime.close()
+            self._release_job_slot(job_id)
 
     def _chaoxing_finish(self, job_id: str, result: dict[str, Any], *, confirm: bool) -> None:
         """把作答结果写进 job：逐题信息、分数、是否交卷。"""
@@ -2910,8 +3530,12 @@ class ConsoleService:
     # -- iTEST：一键自动化（取卷 → 转写答题 → 填 → 核验 → 复核 → 待人工/交卷）--
 
     def start_itest_auto(
-        self, exam_id: str, *, viewer: Viewer | None = None,
+        self,
+        exam_id: str,
+        *,
+        viewer: Viewer | None = None,
         autosave_wait: float | None = None,
+        account_id: int | None = None,
     ) -> dict[str, Any]:
         """启动「一键自动化」后台任务，返回 job（内含 logs 供控制台实时滚动）。"""
         scope = self._check_platform("itest")
@@ -2919,6 +3543,10 @@ class ConsoleService:
         exam_id = str(exam_id or "").strip()
         if not exam_id:
             raise ConsoleError("缺少考试号（exam_id）", kind="bad_request", status=400)
+
+        owner_id = viewer.user_id if (viewer and viewer.authenticated) else 0
+        acct_meta = self._active_account_meta("itest", viewer, account_id=account_id)
+        slot_key = self._job_slot_for("itest", acct_meta, None, owner_id)
 
         with self._lock:
             self._seq += 1
@@ -2928,19 +3556,21 @@ class ConsoleService:
                 "exam_id": exam_id, "status": "running",
                 "started_at": _now(), "finished_at": None,
                 "logs": [], "steps": [], "verify": None, "manual": [],
-                "paper": None, "error": "", "owner_id":
-                    viewer.user_id if (viewer and viewer.authenticated) else 0,
+                "paper": None, "error": "", "owner_id": owner_id,
+                **acct_meta,
             }
-            self._jobs.append(job)
-            self._jobs_by_id[job_id] = job
-            del self._jobs[:-JOB_HISTORY]
-            for stale in list(self._jobs_by_id):
-                if stale not in {j["job_id"] for j in self._jobs}:
-                    del self._jobs_by_id[stale]
+            self._register_job_locked(
+                job, slot_key, acct_label=str(acct_meta.get("account_label") or "")
+            )
+
+        def _entry() -> None:
+            try:
+                self._run_itest_auto(job_id, exam_id, viewer, autosave_wait)
+            finally:
+                self._release_job_slot(job_id)
 
         threading.Thread(
-            target=self._run_itest_auto,
-            args=(job_id, exam_id, viewer, autosave_wait),
+            target=_entry,
             name=f"kedaibiao-itest-auto-{job_id}", daemon=True,
         ).start()
         return _jsonable(job)
@@ -2996,7 +3626,11 @@ class ConsoleService:
                     wait = 0.0
 
             self._job_log(job_id, "info", f"$ kedaibiao itest auto --exam {exam_id}")
-            creds, cookie_file = self._resolve_login("itest", viewer)
+            with self._lock:
+                locked_acct_id = (self._jobs_by_id.get(job_id) or {}).get("account_id")
+            creds, cookie_file = self._resolve_login(
+                "itest", viewer, account_id=locked_acct_id
+            )
             runtime = build_runtime(
                 root=self.root, environ=self._llm_environ(), cookie_file=cookie_file,
                 owner_id=viewer.user_id if (viewer and viewer.authenticated) else 0,
@@ -3217,6 +3851,7 @@ class ConsoleService:
             if runtime is not None:
                 with contextlib.suppress(Exception):
                     runtime.close()
+            self._release_job_slot(job_id)
             with self._lock:
                 job = self._jobs_by_id.get(job_id)
                 if job is not None:
@@ -3823,7 +4458,7 @@ class ConsoleService:
                         kind="bad_request", status=400,
                     )
 
-            # 原生作答链路的平台（iTEST）：取题/交卷都在浏览器里做，
+            # 原生作答链路的平台（U校园 / iTEST）：取题/交卷都在原生链路里做，
             # 不走通用的 fetch_questions → answerer → submit 三段式。
             if getattr(adapter, "native_submit_flow", False):
                 if overrides:
@@ -3840,7 +4475,29 @@ class ConsoleService:
                     if "kind" not in plan:
                         plan.update(_submit_plan_envelope(plan, assignment_id))
                     return plan
-                result = await adapter.native_submit(assignment_id)
+                answer_overrides: dict[str, list[str]] = {}
+                if self.llm_status().get("enabled") and hasattr(adapter, "native_plan"):
+                    try:
+                        plan = await adapter.native_plan(assignment_id)
+                        if self._missing_subjective_rows(plan):
+                            answer_overrides = await self._llm_fill_group(
+                                "",
+                                adapter,
+                                {"assignment_id": assignment_id, "name": target.title, "type_label": ""},
+                                plan=plan,
+                                platform=platform,
+                            )
+                    except Exception as exc:  # noqa: BLE001 - 单题提交大模型失败时记录日志并由后续提交决定
+                        self._plog(
+                            platform, "warn",
+                            f"· 单题大模型补答失败（{type(exc).__name__}: {exc}）",
+                        )
+                if answer_overrides:
+                    result = await adapter.native_submit(
+                        assignment_id, answer_overrides=answer_overrides
+                    )
+                else:
+                    result = await adapter.native_submit(assignment_id)
                 result.setdefault("title", target.title)
                 if "kind" not in result:
                     result.update(_submit_result_envelope(result, assignment_id))
@@ -4402,8 +5059,9 @@ class ConsoleService:
         limit: int = 0,
         kinds: list[str] | None = None,
         viewer: Viewer | None = None,
+        account_id: int | None = None,
     ) -> dict[str, Any]:
-        """校验并启动一次跑批。校验全部前置，好让 HTTP 层返回准确的状态码。"""
+        """校验并启动一次跑批。校验全部前置，支持多账号并发（按平台+账号隔离锁）。"""
         if platform not in adapters:
             known = ", ".join(adapters.names()) or "<未注册任何适配器>"
             raise ConsoleError(
@@ -4424,18 +5082,15 @@ class ConsoleService:
 
         # 干跑也要登录（要拉课程才能规划），所以凭据一律前置校验 ——
         # 放在这里比让后台线程抛异常再标 failed 更容易排查。
-        creds, cookie_file = self._resolve_login(platform, viewer)
+        creds, cookie_file = self._resolve_login(platform, viewer, account_id=account_id)
+        acct_meta = self._active_account_meta(platform, viewer, account_id=account_id)
         owner_id = viewer.user_id if (viewer and viewer.authenticated) else 0
+        slot_key = self._job_slot_for(platform, acct_meta, cookie_file, owner_id)
 
         parsed_kinds = _parse_kinds(kinds or [])
         limit = _clamp(int(limit), 0, 10_000)
 
         with self._lock:
-            if self._active_job_id is not None:
-                raise ConsoleError(
-                    f"已有任务在跑（{self._active_job_id}），同一时刻只允许一个。",
-                    kind="busy", status=409,
-                )
             self._seq += 1
             job_id = f"j-{self._seq}"
             job: dict[str, Any] = {
@@ -4452,14 +5107,11 @@ class ConsoleService:
                 "limit": limit,
                 "kinds": sorted(k.value for k in parsed_kinds),
                 "owner_id": owner_id,
+                **acct_meta,
             }
-            self._jobs.append(job)
-            self._jobs_by_id[job_id] = job
-            del self._jobs[:-JOB_HISTORY]
-            for stale in list(self._jobs_by_id):
-                if stale not in {j["job_id"] for j in self._jobs}:
-                    del self._jobs_by_id[stale]
-            self._active_job_id = job_id
+            self._register_job_locked(
+                job, slot_key, acct_label=str(acct_meta.get("account_label") or "")
+            )
 
         self._plog(platform, "info",
                    f"$ 跑批 {job_id}（{'live 真跑' if live else '干跑'}，"
@@ -4540,20 +5192,23 @@ class ConsoleService:
         interval: float = 20.0,
         max_groups: int = 60,
         subjective_placeholder: str = "",
-        llm_subjective: bool = False,
+        llm_subjective: bool | None = None,
         resubmit_incomplete: bool = False,
         rooms: int = 6,
         mode: str = "",
+        duration_strategy: str = "task",
         viewer: Viewer | None = None,
+        account_id: int | None = None,
     ) -> dict[str, Any]:
-        """刷课：一本书 →（可选）提交未完成任务 + 任务模式挂时长。
+        """刷课：一本书 →（可选）提交未完成任务 + 真实任务模式挂时长。
 
-        ``mode`` 明确只做哪一半：``"submit"``（只提交未完成）、``"duration"``
-        （只挂时长）、``"both"``；留空时按 ``submit_pending`` 推断。
+        ``duration_strategy``：
+        - ``"task"``（默认）：真实任务模式（``/unipusio/`` + ``start/stop`` + 真实 ``micro``），
+          1× 实时**真正计入本教材必修时长**，结束后自动回读门户核验入账；
+        - ``"pool"``：旧版房间池（``/unipusiopoint/`` + ``kick-v2``），账号级打点，不计入单本教材必修时长。
 
-        安全默认：``confirm=False`` 只出计划（不提交、不建连接）。
-        ``submit_pending=True`` 才会尝试提交「没做过」的任务组；
-        已做过的组**不会重交**（平台留存首条记录，实测重交不改分）。
+        支持多账号并发：按 ``(平台, 账号)`` 隔离互斥锁，不同账号可同时挂时长/刷课；
+        ``account_id`` 可显式指定目标账号，留空则使用当前活跃账号。
         """
         scope = self._check_platform(platform)
         assert scope is not None
@@ -4583,65 +5238,139 @@ class ConsoleService:
             raise ConsoleError("mode 只能是 submit / duration / both", kind="bad_request", status=400)
         if not mode:
             mode = "both" if submit_pending else "duration"
+        duration_strategy = str(duration_strategy or "task").strip().lower()
+        if duration_strategy not in ("task", "pool"):
+            raise ConsoleError(
+                "duration_strategy 只能是 task / pool", kind="bad_request", status=400
+            )
         submit_pending = mode in ("submit", "both")
         do_duration = mode in ("duration", "both")
+        llm_enabled_now = bool(self.llm_status().get("enabled"))
+        use_llm_subjective = (
+            llm_enabled_now if llm_subjective is None else bool(llm_subjective)
+        )
 
-        creds, cookie_file = self._resolve_login(scope, viewer)
+        creds, cookie_file = self._resolve_login(scope, viewer, account_id=account_id)
+        acct_meta = self._active_account_meta(scope, viewer, account_id=account_id)
         owner_id = viewer.user_id if (viewer and viewer.authenticated) else 0
+        slot_key = self._job_slot_for(scope, acct_meta, cookie_file, owner_id)
 
         with self._lock:
-            if self._active_job_id is not None:
-                raise ConsoleError(
-                    f"已有任务在跑（{self._active_job_id}），同一时刻只允许一个。",
-                    kind="busy", status=409,
-                )
             self._seq += 1
             job_id = f"r-{self._seq}"
+            mode_title = {
+                "duration": f"U校园刷时长（{minutes:g} 分钟）",
+                "submit": "U校园刷课提交",
+                "both": f"U校园刷课与刷时长（{minutes:g} 分钟）",
+            }.get(mode, "U校园刷课")
+            if not confirm:
+                mode_title += " · 预览"
+            is_pool = duration_strategy == "pool"
             job: dict[str, Any] = {
                 "job_id": job_id, "kind": "brush", "platform": scope,
+                "title": mode_title,
                 "course": course, "minutes": minutes, "confirm": bool(confirm),
                 "submit_pending": bool(submit_pending), "only_required": bool(only_required),
-                "mode": mode, "max_groups": max_groups,
-                "status": "running", "started_at": _now(), "finished_at": None,
-                "summary": "", "error": "", "logs": [],
-                "counts": {"submitted": 0, "skipped": 0, "failed": 0,
-                           "targets": 0, "credited_seconds": 0},
+                "llm_subjective": use_llm_subjective,
+                "mode": mode, "duration_strategy": duration_strategy,
+                "max_groups": max_groups,
+                "status": "running", "progress": 0, "started_at": _now(), "finished_at": None,
+                "summary": "任务已创建，正在准备登录会话…", "error": "", "logs": [],
+                "counts": {
+                    "submitted": 0, "skipped": 0, "failed": 0,
+                    "duration_strategy": duration_strategy,
+                    "targets": int(max(2, min(int(rooms or 6), 60))) if (do_duration and is_pool) else 0,
+                    "targets_done": 0,
+                    "rooms": int(max(2, min(int(rooms or 6), 60))) if (do_duration and is_pool) else 0,
+                    "rooms_connected": 0, "rooms_kicked": 0, "alive_rooms": 0,
+                    "timed_seconds": 0, "verified_seconds": 0,
+                    "credited_seconds": 0, "r_set": 0,
+                    "elapsed_seconds": 0,
+                    "total_seconds": int(round(minutes * 60)) if do_duration else 0,
+                },
                 "owner_id": owner_id,
+                **acct_meta,
             }
-            self._jobs.append(job)
-            self._jobs_by_id[job_id] = job
-            del self._jobs[:-JOB_HISTORY]
-            for stale in list(self._jobs_by_id):
-                if stale not in {j["job_id"] for j in self._jobs}:
-                    del self._jobs_by_id[stale]
-            self._active_job_id = job_id
+            self._register_job_locked(
+                job, slot_key, acct_label=str(acct_meta.get("account_label") or "")
+            )
 
+        subj_desc = (
+            "大模型作答"
+            if use_llm_subjective
+            else ("占位文本" if subjective_placeholder else "未开启大模型")
+        )
+        self._job_log(
+            job_id, "info",
+            f"$ {mode_title}（{'真跑' if confirm else '干跑'}；课程 {course}；"
+            + (f"主观题={subj_desc}；" if submit_pending else "")
+            + f"计时模式={'真实任务模式' if duration_strategy == 'task' else '旧版房间池'}）",
+        )
         self._plog(
             scope, "info",
             f"$ 刷课 {job_id}（{'真跑' if confirm else '干跑'}；{minutes:g} 分钟；"
-            f"course={course}；提交未完成={submit_pending}）",
+            f"course={course}；提交未完成={submit_pending}；"
+            f"llm_subjective={use_llm_subjective}；strategy={duration_strategy}）",
         )
         threading.Thread(
             target=self._run_brush,
             args=(job_id, scope, course, minutes, bool(confirm), bool(submit_pending),
                   bool(only_required), interval, owner_id, cookie_file, creds,
                   do_duration, mode, max_groups, str(subjective_placeholder or ""),
-                  bool(llm_subjective), bool(resubmit_incomplete),
-                  max(2, min(int(rooms or 6), 60))),
+                  use_llm_subjective, bool(resubmit_incomplete),
+                  max(2, min(int(rooms or 6), 60)), duration_strategy),
             name=f"kedaibiao-brush-{job_id}", daemon=True,
         ).start()
         return _jsonable(job)
 
+    @staticmethod
+    def _missing_subjective_rows(plan: dict[str, Any] | None) -> list[dict[str, Any]]:
+        """从真实 ``native_plan`` 中筛出「服务端没有标准答案、且需要自拟文本」的题行。
+
+        用真实 plan 而非目录静态标签判定的原因：
+        - 许多「翻译」组服务端其实自带标准答案（``has_standard_answer=True``），
+          直接转发即可，无需调用大模型也不该误拦截；
+        - 许多「讨论（Before you read）」组在内容接口中是 ``kind="study"``
+          （0 计分点、``submitType=2``），不需要也不接受作答文本，直接提交即可。
+        """
+        if not isinstance(plan, dict):
+            return []
+        rows = plan.get("questions") or []
+        return [
+            row for row in rows
+            if isinstance(row, dict)
+            and not row.get("has_standard_answer")
+            and (row.get("needs_answer") or row.get("wants_text"))
+        ]
+
     async def _llm_fill_group(
-        self, job_id: str, adapter: Any, group: dict[str, Any]
+        self,
+        job_id: str,
+        adapter: Any,
+        group: dict[str, Any],
+        *,
+        plan: dict[str, Any] | None = None,
+        platform: str = "",
     ) -> dict[str, list[str]]:
         """对「服务端没有标准答案」的题组用大模型生成内容。
 
-        只处理翻译/写作/主观类（``needs_answer``），返回
+        只处理真正缺标准答案的主观题行（``_missing_subjective_rows``），返回
         ``{instanceId: [子题文本...]}`` 供提交时覆盖。
         生成内容会写进日志（截断）便于人工复查。
         """
         from kedaibiao.tasks.llm import LLMAnswerer, LLMConfig
+
+        def _log(level: str, msg: str) -> None:
+            if job_id:
+                self._job_log(job_id, level, msg)
+            elif platform:
+                self._plog(platform, level, msg)
+
+        if plan is None:
+            plan = await adapter.native_plan(group["assignment_id"])
+        missing_rows = self._missing_subjective_rows(plan)
+        if not missing_rows:
+            return {}
 
         config = LLMConfig.from_env(self._llm_environ())
         if not config.enabled:
@@ -4649,18 +5378,11 @@ class ConsoleService:
                 "大模型未配置（控制台「设置」页填 BASE_URL 与 MODEL 后再试）",
                 kind="bad_request", status=400,
             )
-        plan = await adapter.native_plan(group["assignment_id"])
-        rows = plan.get("questions") or []
         answerer = LLMAnswerer(config)
         overrides: dict[str, list[str]] = {}
-        for row in rows:
-            # 服务端有标准答案就不用模型：标准答案更准（翻译/阅读常带答案）
-            if row.get("has_standard_answer"):
-                continue
-            if not (row.get("needs_answer") or row.get("wants_text")):
-                continue
+        for row in missing_rows:
             instance_id = str(row.get("instanceId") or "")
-            stem = str(row.get("stem") or "").strip()
+            stem = str(row.get("full_stem") or row.get("stem") or "").strip()
             if not instance_id or not stem:
                 continue
             kind = str(row.get("kind") or "")
@@ -4688,39 +5410,46 @@ class ConsoleService:
                 )
                 user = f"题目要求：\n{stem}"
             else:
-                system = (
-                    "你是大学英语答题助手。用英语简明作答，只输出答案正文。"
-                )
-                user = f"题目：\n{stem}"
+                if children > 1:
+                    system = (
+                        "你是大学英语答题助手。请用简洁自然的英语逐题作答；"
+                        "严格按每题一行输出，只输出答案正文，不要加题号、解释或空行。"
+                    )
+                    user = (
+                        f"下面共有 {children} 道小题。请逐题用英语简明作答，"
+                        f"**每题占一行、严格共 {children} 行**，行首不要加编号或符号：\n{stem}"
+                    )
+                else:
+                    system = (
+                        "你是大学英语答题助手。用英语简明作答，只输出答案正文。"
+                    )
+                    user = f"题目：\n{stem}"
             text = ""
             last_error = ""
             for attempt in range(1, 4):     # 网关会偶发返回空串/超时，重试 2 次
                 try:
-                    text = (await answerer.complete(system, user, max_tokens=800) or "").strip()
+                    text = (await answerer.complete(system, user, max_tokens=1500) or "").strip()
                 except Exception as exc:  # noqa: BLE001
                     last_error = f"{type(exc).__name__}: {exc}"
                     text = ""
                 if text:
                     break
                 last_error = last_error or "网关返回空内容"
-                self._job_log(
-                    job_id, "warn",
+                _log(
+                    "warn",
                     f"  · 生成失败第 {attempt}/3 次（{last_error[:60]}）：{stem[:36]}…",
                 )
                 await asyncio.sleep(2.0 * attempt)
             if not text:
-                self._job_log(
-                    job_id, "error",
+                _log(
+                    "error",
                     f"  ✗ 大模型未生成内容，该题跳过（原因：{last_error or '空响应'}）",
                 )
-                continue
-            text = (text or "").strip()
-            if not text:
                 continue
             import re as _re
 
             parts = [
-                _re.sub(r"^\s*\d+[.、)]\s*", "", part).strip()
+                _re.sub(r"^\s*(?:\d+[.、)\]]|[-*•])\s*", "", part).strip()
                 for part in text.split("\n")
                 if part.strip()
             ]
@@ -4731,9 +5460,9 @@ class ConsoleService:
             else:
                 values = parts + [""] * (children - len(parts))
             overrides[instance_id] = values
-            self._job_log(
-                job_id, "info",
-                f"  · 大模型作答（{instance_id}）：{text[:80].replace(chr(10), ' ')}…",
+            _log(
+                "info",
+                f"  · 大模型作答（{instance_id}，{children} 项）：{text[:80].replace(chr(10), ' ')}…",
             )
         return overrides
 
@@ -4746,14 +5475,33 @@ class ConsoleService:
         llm_subjective: bool = False,
         resubmit_incomplete: bool = False,
         rooms: int = 6,
+        duration_strategy: str = "task",
     ) -> None:
         from kedaibiao.platforms.unipus import duration as duration_mod
 
         runtime = None
         adapter: Any = None
-        counts = {"submitted": 0, "skipped": 0, "failed": 0, "targets": 0,
-                  "credited_seconds": 0}
+        is_pool = duration_strategy == "pool"
+        counts: dict[str, Any] = {
+            "submitted": 0, "skipped": 0, "failed": 0,
+            "duration_strategy": duration_strategy,
+            "targets": int(rooms) if (do_duration and is_pool) else 0,
+            "targets_done": 0,
+            "rooms": int(rooms) if (do_duration and is_pool) else 0,
+            "rooms_connected": 0, "rooms_kicked": 0, "alive_rooms": 0,
+            "timed_seconds": 0, "verified_seconds": 0,
+            "credited_seconds": 0, "r_set": 0,
+            "elapsed_seconds": 0,
+            "total_seconds": int(round(minutes * 60)) if do_duration else 0,
+        }
+
+        def _fmt_mmss(sec: float) -> str:
+            s = max(0, int(round(sec)))
+            m, rem = divmod(s, 60)
+            return f"{m:02d}:{rem:02d}"
+
         try:
+            self._job_update(job_id, progress=3, summary="正在恢复登录会话…")
             runtime = build_runtime(
                 root=self.root, environ=self._llm_environ(),
                 cookie_file=cookie_file, owner_id=owner_id,
@@ -4768,6 +5516,7 @@ class ConsoleService:
                 )
             restore_adapter_session(adapter, cookie_file)
             self._restore_session(job_id, adapter, credentials)
+            self._job_update(job_id, progress=6, summary="会话就绪，正在获取课程信息…")
 
             course = None
             for item in asyncio.run(adapter.list_courses()):
@@ -4776,51 +5525,67 @@ class ConsoleService:
                     break
             if course is None:
                 raise RuntimeError(f"找不到课程 {course_id}")
+            mode_prefix = {
+                "duration": f"U校园刷时长（{minutes:g} 分钟）",
+                "submit": "U校园刷课提交",
+                "both": f"U校园刷课与刷时长（{minutes:g} 分钟）",
+            }.get(mode, "U校园刷课")
+            if not confirm:
+                mode_prefix += " · 预览"
+            self._job_update(job_id, title=f"{mode_prefix} · {course.name}")
             self._job_log(job_id, "info", f"→ {course.name}")
-            tree = asyncio.run(adapter.native_course_tree(course, with_state=True))
-            groups = [g for unit in tree["units"] for g in unit["groups"]]
-            required = [g for g in groups if g["required"]]
-            scope_groups = [
-                g for g in groups if (g["required"] or not only_required)
-            ]
-            done = [g for g in scope_groups if g.get("finished")]
-            full = [g for g in done if g.get("full_marks")]
-            incomplete = [g for g in done if not g.get("full_marks")]
-            pending = [g for g in scope_groups if not g.get("finished")]
-            if resubmit_incomplete:
-                # 已完成但没全对的也重交（实测不改分，仅供排查/死马当活马医）
-                pending = incomplete + pending
-            self._job_log(
-                job_id, "info",
-                f"  {tree['group_count']} 个任务组，必修 {tree['required_count']}；"
-                f"范围（{'仅必修' if only_required else '全部'}）{len(scope_groups)} 组："
-                f"未做 {len(scope_groups) - len(done)}，已完成 {len(done)}"
-                f"（其中满分 {len(full)}、未满分 {len(incomplete)}）；本次待提交 {len(pending)}",
-            )
-            if resubmit_incomplete and incomplete:
-                self._job_log(
-                    job_id, "warn",
-                    f"· 已开启「已完成未满分也重交」：{len(incomplete)} 组会再交一次。"
-                    f"注意：平台留存首条记录，实测重交**不改分**，只为排查",
-                )
 
             stopped_any = False
-            if len(pending) > max_groups:
+            tree: dict[str, Any] | None = None
+            if submit_pending:
+                self._job_update(job_id, progress=10, summary="正在读取教材树与任务完成状态…")
+                self._job_log(job_id, "info", "· 正在读取教材树与各任务组完成状态…")
+                tree = asyncio.run(adapter.native_course_tree(course, with_state=True))
+                groups = [g for unit in tree["units"] for g in unit["groups"]]
+                scope_groups = [
+                    g for g in groups if (g["required"] or not only_required)
+                ]
+                done = [g for g in scope_groups if g.get("finished")]
+                full = [g for g in done if g.get("full_marks")]
+                incomplete = [g for g in done if not g.get("full_marks")]
+                pending = [g for g in scope_groups if not g.get("finished")]
+                if resubmit_incomplete:
+                    pending = incomplete + pending
                 self._job_log(
-                    job_id, "warn",
-                    f"· 本轮最多提交 {max_groups} 组（剩余 {len(pending) - max_groups} 组未处理，"
-                    f"可再跑一次；勾选「只处理必修」能少交很多）",
+                    job_id, "info",
+                    f"  {tree['group_count']} 个任务组，必修 {tree['required_count']}；"
+                    f"范围（{'仅必修' if only_required else '全部'}）{len(scope_groups)} 组："
+                    f"未做 {len(scope_groups) - len(done)}，已完成 {len(done)}"
+                    f"（其中满分 {len(full)}、未满分 {len(incomplete)}）；本次待提交 {len(pending)}",
                 )
-                pending = pending[:max_groups]
-            if not only_required:
-                non_required = [g for g in pending if not g.get("required")]
-                if non_required:
+                history_only_n = int(tree.get("history_only_count") or 0)
+                if history_only_n > 0:
                     self._job_log(
                         job_id, "warn",
-                        f"· 未勾选「只处理必修」：这 {len(non_required)} 组不在班级必修里，"
-                        f"提交不会计入门户进度",
+                        f"⚠️ 检测到 {history_only_n} 个必修组存在跨学期历史记录但本班门户未计入完成"
+                        f"（多见于不同学期共用同一本教材），本轮按本班门户未完成口径处理。",
                     )
-            if submit_pending:
+                if resubmit_incomplete and incomplete:
+                    self._job_log(
+                        job_id, "warn",
+                        f"· 已开启「已完成未满分也重交」：{len(incomplete)} 组会再交一次。"
+                        f"注意：平台留存首条记录，实测重交**不改分**，只为排查",
+                    )
+                if len(pending) > max_groups:
+                    self._job_log(
+                        job_id, "warn",
+                        f"· 本轮最多提交 {max_groups} 组（剩余 {len(pending) - max_groups} 组未处理，"
+                        f"可再跑一次；勾选「只处理必修」能少交很多）",
+                    )
+                    pending = pending[:max_groups]
+                if not only_required:
+                    non_required = [g for g in pending if not g.get("required")]
+                    if non_required:
+                        self._job_log(
+                            job_id, "warn",
+                            f"· 未勾选「只处理必修」：这 {len(non_required)} 组不在班级必修里，"
+                            f"提交不会计入门户进度",
+                        )
                 rate_limited = 0
                 permission_denied = 0
                 aborted = False
@@ -4833,6 +5598,8 @@ class ConsoleService:
                         f"（{len(pending)} 组 × 约 {interval + 1.5:.0f}s）；"
                         f"随时可点「停止任务」",
                     )
+                total_pending = max(1, len(pending))
+                submit_span = 40 if do_duration else 85
                 for index, group in enumerate(pending):
                     if self._cancelled(job_id):
                         stopped = True
@@ -4848,10 +5615,29 @@ class ConsoleService:
                         )
                         continue
                     overrides: dict[str, list[str]] = {}
-                    if llm_subjective and group.get("needs_answer"):
+                    plan_for_group: dict[str, Any] | None = None
+                    missing_rows: list[dict[str, Any]] = []
+                    if group.get("needs_answer") and hasattr(adapter, "native_plan"):
+                        try:
+                            plan_for_group = asyncio.run(
+                                adapter.native_plan(group["assignment_id"])
+                            )
+                            missing_rows = self._missing_subjective_rows(plan_for_group)
+                        except Exception as exc:  # noqa: BLE001 - 计划读取失败交由后续提交或报错处理
+                            self._job_log(
+                                job_id, "warn",
+                                f"  · 读取 {group['name']} 题目详情失败（{type(exc).__name__}: {exc}）",
+                            )
+                            missing_rows = [{"needs_answer": True}]
+                    elif group.get("needs_answer"):
+                        missing_rows = [{"needs_answer": True}]
+
+                    if missing_rows and llm_subjective:
                         try:
                             overrides = asyncio.run(
-                                self._llm_fill_group(job_id, adapter, group)
+                                self._llm_fill_group(
+                                    job_id, adapter, group, plan=plan_for_group
+                                )
                             )
                         except Exception as exc:  # noqa: BLE001 - 生成失败就退回无覆盖
                             self._job_log(
@@ -4859,26 +5645,46 @@ class ConsoleService:
                                 f"  · 大模型作答失败（{type(exc).__name__}: {exc}），"
                                 f"该组退回占位/空答案",
                             )
-                    if group.get("needs_answer") and not overrides and not subjective_placeholder:
+                    if missing_rows and not overrides and not subjective_placeholder:
                         counts["failed"] += 1
+                        if not llm_subjective:
+                            llm_ready = bool(self.llm_status().get("enabled"))
+                            reason = (
+                                "本次未开启「主观题用大模型作答」开关（已检测到已配置大模型，勾选后重跑即可自动作答）"
+                                if llm_ready
+                                else "未开启大模型作答（请先在「账号与设置 → 大模型」配置后勾选，或开启占位文本）"
+                            )
+                        else:
+                            reason = "大模型未生成有效内容（空提交会记 0 分，而平台留存首条记录、之后改不了）"
                         self._job_log(
                             job_id, "error",
-                            f"✗ {group['name']} 跳过提交：服务端无标准答案，"
-                            f"且大模型没有生成内容（空提交会记 0 分，而平台留存首条记录、"
-                            f"之后改不了）",
+                            f"✗ {group['name']} 跳过提交：服务端无标准答案，且{reason}",
                         )
+                        self._job_update(job_id, counts=dict(counts))
                         continue
                     try:
-                        result = asyncio.run(
-                            adapter.native_submit(
-                                group["assignment_id"], answer_overrides=overrides or None
+                        if overrides:
+                            result = asyncio.run(
+                                adapter.native_submit(
+                                    group["assignment_id"], answer_overrides=overrides
+                                )
                             )
-                        )
+                        else:
+                            result = asyncio.run(
+                                adapter.native_submit(group["assignment_id"])
+                            )
                         counts["submitted"] += 1
                         rate_limited = 0
                         self._job_log(
                             job_id, "ok",
                             f"✓ 已提交 {group['name']}：code={result.get('code')!r}",
+                        )
+                        pct_now = 10 + int(round(((index + 1) / total_pending) * submit_span))
+                        self._job_update(
+                            job_id,
+                            progress=min(95, pct_now),
+                            counts=dict(counts),
+                            summary=f"刷课提交中：{index + 1}/{len(pending)} 组（成功 {counts['submitted']} / 失败 {counts['failed']}）",
                         )
                         if index < len(pending) - 1:
                             if self._sleep_interruptible(job_id, interval):
@@ -4906,8 +5712,8 @@ class ConsoleService:
                             job_id, "error",
                             f"✗ {group['name']} 提交失败：{type(exc).__name__}: {exc}{hint}",
                         )
+                        self._job_update(job_id, counts=dict(counts))
                         if is_limit:
-                            # 平台明确说「休息几分钟」：继续打只会把号打进更长的冷却
                             wait = float(getattr(exc, "retry_after", 0) or 0)
                             self._job_log(
                                 job_id, "warn",
@@ -4927,7 +5733,13 @@ class ConsoleService:
                         elif rate_limited >= 2:
                             aborted = True
             else:
-                self._job_log(job_id, "info", "· 未勾选「提交未完成后任务」，只刷时长")
+                if duration_strategy == "task":
+                    self._job_log(
+                        job_id, "info",
+                        "· 纯刷时长（真实任务模式）：快速读取教材必修目录与 micro，将按 1× 实时计入本教材必修时长",
+                    )
+                else:
+                    self._job_log(job_id, "info", "· 纯刷时长（旧版房间池）：跳过教材树扫描，直接建立账号级房间池")
 
             if not do_duration:
                 counts["targets"] = 0
@@ -4935,102 +5747,515 @@ class ConsoleService:
                     f"完成：提交 {counts['submitted']}，跳过 {counts['skipped']}，"
                     f"失败 {counts['failed']}（未刷时长）"
                 )
-                with self._lock:
-                    job = self._jobs_by_id.get(job_id)
-                    if job is not None:
-                        job["counts"] = counts
+                self._job_update(job_id, counts=dict(counts), progress=100)
                 self._finish_batch_job(job_id, "done", summary=summary)
                 self._job_log(job_id, "ok", f"■ {summary}")
                 self._plog(platform, "ok", f"■ 刷课 {job_id} {summary}")
                 return
 
-            # 多房间刷时长（实测：单房间不记账，6 房间 150s 记 509s）
             from kedaibiao.platforms.unipus import endpoints as unipus_endpoints
 
-            token = adapter.client().auth_headers(
+            unipus_client = adapter.client()
+            session = unipus_client.session
+            token = unipus_client.auth_headers(
                 unipus_endpoints.UnipusApp.UCONTENT
             )[unipus_endpoints.UCONTENT_AUTH_HEADER]
-            counts["targets"] = 0
-            # 先把「要干什么」喊出来：这个池子会一口气阻塞 minutes 分钟，
-            # 不先交代清楚，日志会停在上一行看起来像卡死（2026-11-16 用户就这么以为）。
-            plan_preview = duration_mod.plan_duration_pool(
-                adapter.client().session.open_id,
-                token,
-                seconds=minutes * 60,
-                rooms=int(rooms or 6),
-            )
-            self._job_log(
-                job_id, "info",
-                f"· 开始刷时长：目标 {minutes} 分钟（{minutes * 60} 秒），"
-                f"{len(plan_preview.rooms)} 个房间并发"
-                + ("（超过安全区 20，可能握手被拒）" if len(plan_preview.rooms) > 20 else ""),
-            )
-            for line in plan_preview.warnings:
-                self._job_log(job_id, "warn", f"⚠️ {line}")
-            if confirm:
-                self._job_log(
-                    job_id, "info",
-                    "· 连接中：入房 → kick → 每 20s 心跳；期间每 15 秒回报一次进度，"
-                    "整段跑完才出记账结果",
-                )
+            total_sec = float(minutes) * 60.0
+            base_pct = 50 if submit_pending else 0
+            span_pct = 46 if submit_pending else 96
 
-            def _pool_progress(elapsed: float, total: float, alive: int) -> None:
-                self._job_log(
-                    job_id, "info",
-                    f"  …刷时长进行中：已等 {elapsed:.0f}s / 目标 {total:.0f}s"
-                    f"（{alive} 个房间仍在跑；点「停止」会提前结束，记账按已收到的算）",
-                )
+            if duration_strategy == "task":
+                # 真实任务模式（/unipusio/ + start/stop + 真实 micro）：
+                # 2026-12-02 实测 1× 实时真正计入「本教材必修时长」与逐组 duration。
+                from kedaibiao.api import actions as api_actions
 
-            pool_report = duration_mod.run_duration_pool(
-                adapter.client().session.open_id,
-                token,
-                seconds=minutes * 60,
-                rooms=int(rooms or 6),
-                confirm=confirm,
-                on_progress=_pool_progress if confirm else None,
-                should_stop=lambda: self._cancelled(job_id),
-            )
-            counts["rooms"] = len(pool_report.plan.rooms)
-            counts["credited_seconds"] = int(pool_report.credited_seconds)
-            counts["r_set"] = pool_report.r_set_updates
-            if not confirm:
-                self._job_log(job_id, "info", f"· 干跑计划：{pool_report.plan.summary()}")
+                self._job_update(
+                    job_id,
+                    progress=max(base_pct + 4, 8),
+                    summary="正在读取本教材必修任务组与真实 micro…",
+                )
+                if tree is None:
+                    tree = asyncio.run(adapter.native_course_tree(course, with_state=False))
+                instance_id = str((tree or {}).get("instance_id") or "")
+                page_base = str((tree or {}).get("page_base") or "")
+                if not instance_id or not page_base:
+                    raise RuntimeError(
+                        "读不到本教材真实任务页地址（缺 instance_id / page_base），"
+                        "无法按教材任务模式计时；请确认教材已激活或在高级选项中切换旧版房间池"
+                    )
+
+                picked_groups, pick_warnings = api_actions._unipus_study_pick_groups(tree)
+                for line in pick_warnings:
+                    self._job_log(job_id, "info", f"· {line}")
+                if not picked_groups:
+                    raise RuntimeError("这门课没有可用的任务组，无法启动任务模式计时")
+
+                seg_count = 1 if total_sec <= 360.0 else max(1, min(48, int(round(total_sec / 300.0))))
+                per_seg = max(30.0, total_sec / seg_count)
+                need_unique = min(seg_count, len(picked_groups))
+
+                async def _resolve_targets() -> tuple[list[Any], list[str]]:
+                    cache: dict[str, list[str]] = {}
+                    warns: list[str] = []
+                    resolved: list[Any] = []
+                    for grp in picked_groups:
+                        uid = str(grp.get("unit_id") or "")
+                        if not uid:
+                            continue
+                        micros = await api_actions._unipus_unit_micros(
+                            unipus_client, instance_id, uid, session.open_id, cache, warns
+                        )
+                        if not micros:
+                            continue
+                        resolved.append(
+                            duration_mod.TaskTarget(
+                                instance=instance_id,
+                                unit=uid,
+                                group=str(grp.get("id") or ""),
+                                micro=micros[0],
+                                name=str(grp.get("name") or ""),
+                            )
+                        )
+                        if len(resolved) >= need_unique:
+                            break
+                    return resolved, warns
+
+                base_targets, micro_warns = asyncio.run(_resolve_targets())
+                for line in micro_warns[:4]:
+                    self._job_log(job_id, "warn", f"⚠️ {line}")
+                if not base_targets:
+                    raise RuntimeError(
+                        "本教材必修单元均未读到真实 micro（tag2 必须为真实 micro id），无法任务模式计时"
+                    )
+                targets = [base_targets[i % len(base_targets)] for i in range(seg_count)]
+                counts["targets"] = len(targets)
+                counts["targets_done"] = 0
+                counts["rooms"] = 0
+                counts["total_seconds"] = int(round(per_seg * len(targets)))
+
+                plan_preview = duration_mod.plan_task_duration(
+                    session.open_id,
+                    token,
+                    targets,
+                    seconds=per_seg,
+                    page_base=page_base,
+                )
+                self._job_update(
+                    job_id,
+                    progress=max(base_pct + 6, 10),
+                    counts=dict(counts),
+                    summary=f"已选定 {len(targets)} 段必修任务（每段 {int(round(per_seg))}s），正在连入计时通道…",
+                )
                 self._job_log(
                     job_id, "info",
-                    f"· 将连 {len(pool_report.plan.rooms)} 条连接："
-                    + "、".join(f"{m}/{g}" for m, g in pool_report.plan.rooms),
+                    f"· 真实任务模式计划：目标 {minutes:g} 分钟（共 {len(targets)} 段 × {per_seg:.0f}s），"
+                    f"1× 实时计入本教材必修时长",
                 )
+                for idx_t, tgt in enumerate(targets[:8], start=1):
+                    self._job_log(job_id, "info", f"    [{idx_t}/{len(targets)}] {tgt.describe()}")
+                if len(targets) > 8:
+                    self._job_log(job_id, "info", f"    …其余 {len(targets) - 8} 段将依次轮换计时")
+
+                raw_course = course.raw if isinstance(course.raw, dict) else {}
+                resource_id = str(raw_course.get("course_resource_id") or "")
+                app_user_id = str(getattr(session, "app_user_id", "") or "")
+                touched_units = sorted({t.unit for t in targets})
+                touched_groups = sorted({t.group for t in targets})
+                before_records: dict[str, dict[str, Any]] = {}
+                before_sum: float | None = None
+
+                if confirm and resource_id and app_user_id:
+                    read_warns: list[str] = []
+                    before_records = asyncio.run(
+                        api_actions._unipus_study_unit_records(
+                            unipus_client,
+                            resource_id=resource_id,
+                            unit_ids=touched_units,
+                            app_user_id=app_user_id,
+                            open_id=session.open_id,
+                            warnings=read_warns,
+                        )
+                    )
+                    if before_records or not read_warns:
+                        before_sum = sum(
+                            float((before_records.get(gid) or {}).get("duration") or 0.0)
+                            for gid in touched_groups
+                        )
+                        self._job_log(
+                            job_id, "info",
+                            f"· 计时前门户基线：涉及 {len(touched_groups)} 个必修组，当前累计 {before_sum:.0f} 秒",
+                        )
+
+                task_tracker = {"last_hb_elapsed": 0.0}
+
+                def _task_event(kind: str, payload: dict[str, Any]) -> None:
+                    total_s = max(1.0, float(payload.get("total") or payload.get("total_seconds") or counts["total_seconds"] or 1.0))
+                    elapsed_s = float(payload.get("elapsed") or counts["elapsed_seconds"] or 0.0)
+                    ratio = max(0.0, min(1.0, elapsed_s / total_s))
+                    pct = min(96, max(base_pct + 6, base_pct + int(round(ratio * span_pct))))
+                    if kind == "joined":
+                        ok_j = bool(payload.get("joined"))
+                        self._job_log(
+                            job_id, "ok" if ok_j else "warn",
+                            "✓ 已连入 U校园任务计时通道（/unipusio/），开始逐段计时"
+                            if ok_j
+                            else "⚠️ 未收到入房回执，仍继续尝试发送 start 计时",
+                        )
+                        return
+                    if kind == "target_start":
+                        idx_n = int(payload.get("index", 0)) + 1
+                        tot_n = int(payload.get("total", len(targets)))
+                        name_t = str(payload.get("name") or payload.get("group") or "")
+                        if payload.get("skipped"):
+                            self._job_log(
+                                job_id, "warn",
+                                f"⚠️ [{idx_n}/{tot_n}] start 被拒（code={payload.get('code')!r} {payload.get('msg') or ''}），跳过 {name_t}",
+                            )
+                        else:
+                            ack_note = f"ack={payload.get('code')}" if payload.get("ok") else "未回执"
+                            self._job_log(
+                                job_id, "info",
+                                f"▶ [{idx_n}/{tot_n}] 开始计时：{name_t}（本段 {int(round(per_seg))}s，{ack_note}）",
+                            )
+                            self._job_update(
+                                job_id,
+                                progress=pct,
+                                summary=(
+                                    f"任务模式计时 [{idx_n}/{tot_n}] {name_t}："
+                                    f"已挂 {_fmt_mmss(elapsed_s)} / {_fmt_mmss(total_s)} · "
+                                    f"已结算 {counts['timed_seconds']} 秒"
+                                ),
+                                counts=dict(counts),
+                            )
+                        return
+                    if kind == "tick":
+                        idx_n = int(payload.get("target_index", 0)) + 1
+                        tot_n = int(payload.get("targets_total", len(targets)))
+                        name_t = str(payload.get("target_name") or "")
+                        counts["elapsed_seconds"] = int(round(elapsed_s))
+                        counts["targets_done"] = int(payload.get("completed_targets") or counts["targets_done"])
+                        pct_disp = int(round(ratio * 100))
+                        live_summary = (
+                            f"任务模式计时 [{idx_n}/{tot_n}] {name_t}："
+                            f"已挂 {_fmt_mmss(elapsed_s)} / {_fmt_mmss(total_s)}（{pct_disp}%）"
+                            f" · 已结算 {counts['timed_seconds']} 秒（1× 实时计入教材必修）"
+                        )
+                        self._job_update(
+                            job_id,
+                            progress=pct,
+                            summary=live_summary,
+                            counts=dict(counts),
+                        )
+                        if elapsed_s - task_tracker["last_hb_elapsed"] >= 30.0:
+                            task_tracker["last_hb_elapsed"] = elapsed_s
+                            self._job_log(
+                                job_id, "info",
+                                f"  …计时中 [{idx_n}/{tot_n}] {name_t}："
+                                f"已挂 {_fmt_mmss(elapsed_s)} / {_fmt_mmss(total_s)}（{pct_disp}%）"
+                                f" · ping {payload.get('pings_sent', 0)}/{payload.get('pongs_received', 0)}"
+                                f" · 已结算 {counts['timed_seconds']}s",
+                            )
+                        return
+                    if kind == "target_stop":
+                        idx_n = int(payload.get("index", 0)) + 1
+                        tot_n = int(payload.get("total", len(targets)))
+                        name_t = str(payload.get("name") or payload.get("group") or "")
+                        held_s = float(payload.get("held_seconds") or 0.0)
+                        cum_timed = int(round(float(payload.get("cumulative_timed_seconds") or 0.0)))
+                        counts["elapsed_seconds"] = int(round(elapsed_s))
+                        counts["targets_done"] = int(payload.get("completed_targets") or idx_n)
+                        counts["timed_seconds"] = cum_timed
+                        counts["credited_seconds"] = max(counts["verified_seconds"], cum_timed)
+                        ack_txt = "stop ack=0" if payload.get("ok") else f"stop ack={payload.get('code')!r}"
+                        self._job_log(
+                            job_id, "ok" if payload.get("ok") else "warn",
+                            f"✓ [{idx_n}/{tot_n}] 已结算：{name_t}（保持 {held_s:.0f}s，{ack_txt}；累计已结算 {cum_timed}s）",
+                        )
+                        self._job_update(
+                            job_id,
+                            progress=pct,
+                            summary=(
+                                f"已结算 {counts['targets_done']}/{tot_n} 段："
+                                f"累计 {cum_timed} 秒（{_fmt_mmss(elapsed_s)} / {_fmt_mmss(total_s)}）"
+                            ),
+                            counts=dict(counts),
+                        )
+
+                task_report = duration_mod.run_task_duration(
+                    session.open_id,
+                    token,
+                    targets,
+                    seconds=per_seg,
+                    page_base=page_base,
+                    confirm=confirm,
+                    should_stop=lambda: self._cancelled(job_id),
+                    on_event=_task_event if confirm else None,
+                    tick_interval=2.0,
+                )
+                timed_sec = int(round(float(task_report.timed_seconds or 0.0)))
+                counts["timed_seconds"] = timed_sec
+                counts["targets_done"] = sum(
+                    1 for rec in task_report.records if not rec.skipped and rec.held_seconds > 0
+                )
+                counts["r_set"] = int(task_report.r_set_updates or 0)
+                if not confirm:
+                    self._job_log(job_id, "info", f"· 干跑计划：{task_report.plan.summary()}")
+                else:
+                    if task_report.error:
+                        self._job_log(job_id, "warn", f"⚠️ 任务计时通道异常：{task_report.error}")
+                    if getattr(task_report, "stopped", "") == "cancelled":
+                        stopped_any = True
+                        self._job_log(
+                            job_id, "warn",
+                            f"⚠️ 刷时长已手动停止：已先发 stop 结算当前分段（累计已结算 {timed_sec} 秒）",
+                        )
+                    else:
+                        counts["elapsed_seconds"] = counts["total_seconds"]
+
+                    # 门户学习记录回读核验（服务端落盘通常有 15~60s 传播延迟）
+                    verified_delta = 0.0
+                    if resource_id and app_user_id and timed_sec > 0 and before_sum is not None:
+                        self._job_update(
+                            job_id,
+                            progress=97 if not stopped_any else min(95, int(round((counts["elapsed_seconds"] / max(1, counts["total_seconds"])) * 100))),
+                            summary=f"计时结束（已结算 {timed_sec} 秒），正在回读门户核验本教材必修时长入账…",
+                            counts=dict(counts),
+                        )
+                        self._job_log(
+                            job_id, "info",
+                            "· 正在回读门户学习记录，核验本教材必修时长入账（服务端同步约需 15~60 秒）…",
+                        )
+                        expected_floor = max(5.0, float(timed_sec) * 0.5)
+                        poll_budget = 12.0 if stopped_any else 65.0
+                        poll_step = 8.0
+                        waited_rb = 0.0
+                        after_sum = before_sum
+                        while True:
+                            rb_warns: list[str] = []
+                            after_records = asyncio.run(
+                                api_actions._unipus_study_unit_records(
+                                    unipus_client,
+                                    resource_id=resource_id,
+                                    unit_ids=touched_units,
+                                    app_user_id=app_user_id,
+                                    open_id=session.open_id,
+                                    warnings=rb_warns,
+                                )
+                            )
+                            if after_records:
+                                after_sum = sum(
+                                    float((after_records.get(gid) or {}).get("duration") or 0.0)
+                                    for gid in touched_groups
+                                )
+                                verified_delta = max(0.0, after_sum - before_sum)
+                            if verified_delta >= expected_floor or waited_rb >= poll_budget:
+                                break
+                            time.sleep(min(poll_step, poll_budget - waited_rb))
+                            waited_rb += poll_step
+
+                        counts["verified_seconds"] = int(round(verified_delta))
+                        if verified_delta > 0:
+                            counts["credited_seconds"] = int(round(verified_delta))
+                            self._job_log(
+                                job_id, "ok",
+                                f"✓ 门户入账核验通过：本教材必修组实增 +{verified_delta:.0f} 秒"
+                                f"（{before_sum:.0f}s → {after_sum:.0f}s）",
+                            )
+                        else:
+                            counts["credited_seconds"] = timed_sec
+                            self._job_log(
+                                job_id, "info",
+                                f"· 全部 start/stop 已发送（已结算 {timed_sec} 秒，ack {task_report.acks_ok}/{task_report.acks_seen}）；"
+                                f"门户账本落盘略有延迟，请 1 分钟后点「刷新时长」核对最新读数",
+                            )
+                    else:
+                        counts["credited_seconds"] = timed_sec
+
+                prefix = "已停止" if stopped_any else "完成"
+                if not submit_pending:
+                    if not confirm:
+                        summary = f"预览完成：任务模式目标 {minutes:g} 分钟，将分段计时 {len(targets)} 组（计入本教材必修时长）"
+                    else:
+                        verify_part = (
+                            f"，门户实增 +{counts['verified_seconds']} 秒"
+                            if counts["verified_seconds"] > 0
+                            else "（门户约 1 分钟内同步入账）"
+                        )
+                        summary = (
+                            f"{prefix}：任务模式 {counts['targets_done']}/{len(targets)} 段，"
+                            f"已结算 {counts['timed_seconds']} 秒{verify_part}"
+                        )
+                else:
+                    summary = (
+                        f"{prefix}：提交 {counts['submitted']}，跳过 {counts['skipped']}，"
+                        f"失败 {counts['failed']}，任务计时已结算 {counts['timed_seconds']} 秒"
+                        + (f"（门户实增 +{counts['verified_seconds']} 秒）" if counts["verified_seconds"] > 0 else "")
+                    )
             else:
+                # 旧版多房间刷时长池（账号级打点，不计入单本教材必修时长）
+                plan_preview = duration_mod.plan_duration_pool(
+                    session.open_id,
+                    token,
+                    seconds=total_sec,
+                    rooms=int(rooms or 6),
+                )
+                counts["targets"] = len(plan_preview.rooms)
+                counts["rooms"] = len(plan_preview.rooms)
+                counts["total_seconds"] = int(round(total_sec))
+                self._job_update(
+                    job_id,
+                    progress=50 if submit_pending else 8,
+                    counts=dict(counts),
+                    summary=f"正在建立 {len(plan_preview.rooms)} 个学习时长房间连接…",
+                )
                 self._job_log(
                     job_id, "info",
-                    f"· 房间池：连接 {pool_report.rooms_connected} 个 / kick {pool_report.rooms_kicked} 个；"
-                    f"记账 {pool_report.credited_seconds:.0f} 秒（r_set {pool_report.r_set_updates} 条）",
+                    f"· 开始刷时长（旧版房间池）：目标 {minutes:g} 分钟（{int(round(total_sec))} 秒），"
+                    f"{len(plan_preview.rooms)} 个房间并发"
+                    + ("（超过安全区 20，可能握手被拒）" if len(plan_preview.rooms) > 20 else ""),
                 )
-                for name, credited in list(pool_report.per_room.items())[:6]:
-                    self._job_log(job_id, "info", f"    {name}: {credited:.0f}s")
-                for err in pool_report.errors[:3]:
-                    self._job_log(job_id, "warn", f"    {err}")
-            counts["targets"] = len(pool_report.plan.rooms)
-            if getattr(pool_report, "stopped", "") == "cancelled":
-                stopped_any = True
-                self._job_log(
-                    job_id, "warn",
-                    "⚠️ 刷时长被手动停止：本次提前结束，记账只算已收到的那部分",
+                for line in plan_preview.warnings:
+                    self._job_log(job_id, "warn", f"⚠️ {line}")
+                if confirm:
+                    self._job_log(
+                        job_id, "info",
+                        "· 正在并发入房 → kick → 每 20s 心跳；实时更新进度条、在线房间与 r_set 记账",
+                    )
+
+                live_tracker = {"announced_ready": False, "last_credited": 0, "last_r_set": 0}
+
+                def _pool_snapshot(snap: dict[str, Any]) -> None:
+                    elapsed = float(snap.get("elapsed") or 0.0)
+                    total = max(1.0, float(snap.get("total") or total_sec or 1.0))
+                    ratio = max(0.0, min(1.0, elapsed / total))
+                    pct = min(99, max(base_pct + 2, base_pct + int(round(ratio * span_pct))))
+                    connected = int(snap.get("rooms_connected") or 0)
+                    kicked = int(snap.get("rooms_kicked") or 0)
+                    alive_n = int(snap.get("alive_rooms") or 0)
+                    rooms_n = int(snap.get("rooms_total") or len(plan_preview.rooms))
+                    credited = int(round(float(snap.get("credited_seconds") or 0.0)))
+                    r_set_n = int(snap.get("r_set_updates") or 0)
+
+                    counts["elapsed_seconds"] = int(round(elapsed))
+                    counts["total_seconds"] = int(round(total))
+                    counts["alive_rooms"] = alive_n
+                    counts["rooms_connected"] = connected
+                    counts["rooms_kicked"] = kicked
+                    counts["credited_seconds"] = credited
+                    counts["r_set"] = r_set_n
+
+                    pct_disp = int(round(ratio * 100))
+                    credit_part = (
+                        f" · 实时记账 {credited} 秒（r_set {r_set_n} 条）"
+                        if credited > 0
+                        else " · 等待首批 r_set 记账（约每 60s 回报）"
+                    )
+                    live_summary = (
+                        f"已挂 {_fmt_mmss(elapsed)} / {_fmt_mmss(total)}（{pct_disp}%）"
+                        f" · {alive_n}/{rooms_n} 房间在线（入房 {kicked}）{credit_part}"
+                    )
+                    self._job_update(
+                        job_id,
+                        progress=pct,
+                        summary=live_summary,
+                        counts=dict(counts),
+                    )
+
+                    ev = str(snap.get("event") or "")
+                    detail = snap.get("detail") or {}
+                    if ev == "kicked" and not live_tracker["announced_ready"] and kicked >= max(1, min(2, rooms_n)):
+                        live_tracker["announced_ready"] = True
+                        self._job_log(
+                            job_id, "ok",
+                            f"✓ 房间池已入房并开始计时（当前已连接 {connected}/{rooms_n}，已 kick {kicked}/{rooms_n}）",
+                        )
+                    elif ev == "r_set":
+                        delta = int(round(float(detail.get("delta") or 0.0)))
+                        room_name = str(detail.get("room") or "")
+                        self._job_log(
+                            job_id, "ok",
+                            f"✓ 实时记账 +{delta}s（{room_name}；累计记账 {credited}s / r_set {r_set_n} 条）",
+                        )
+                    elif ev == "error":
+                        room_name = str(detail.get("room") or "")
+                        err_txt = str(detail.get("error") or "连接异常")
+                        self._job_log(job_id, "warn", f"⚠️ 房间异常（{room_name}）：{err_txt}")
+
+                def _pool_progress(elapsed: float, total: float, alive: int) -> None:
+                    pct_disp = int(round(min(1.0, elapsed / max(1.0, total)) * 100))
+                    self._job_log(
+                        job_id, "info",
+                        f"  …刷时长进行中：已挂 {_fmt_mmss(elapsed)} / {_fmt_mmss(total)}（{pct_disp}%）"
+                        f" · 在线房间 {alive}/{len(plan_preview.rooms)}"
+                        f" · 累计记账 {counts['credited_seconds']}s（r_set {counts['r_set']} 条）",
+                    )
+
+                pool_report = duration_mod.run_duration_pool(
+                    session.open_id,
+                    token,
+                    seconds=total_sec,
+                    rooms=int(rooms or 6),
+                    confirm=confirm,
+                    on_progress=_pool_progress if confirm else None,
+                    on_snapshot=_pool_snapshot if confirm else None,
+                    snapshot_interval=2.0,
+                    should_stop=lambda: self._cancelled(job_id),
                 )
-            report = pool_report
-            prefix = "已停止" if stopped_any else "完成"
-            summary = (
-                f"{prefix}：提交 {counts['submitted']}，跳过 {counts['skipped']}，"
-                f"失败 {counts['failed']}，时长目标 {counts['targets']} 个，"
-                f"记账 {counts['credited_seconds']} 秒"
-            )
-            with self._lock:
-                job = self._jobs_by_id.get(job_id)
-                if job is not None:
-                    job["counts"] = counts
-            self._finish_batch_job(job_id, "done", summary=summary)
-            self._job_log(job_id, "ok", f"■ {summary}")
-            self._plog(platform, "ok", f"■ 刷课 {job_id} {summary}")
+                counts["rooms"] = len(pool_report.plan.rooms)
+                counts["rooms_connected"] = pool_report.rooms_connected
+                counts["rooms_kicked"] = pool_report.rooms_kicked
+                counts["alive_rooms"] = 0
+                counts["credited_seconds"] = int(pool_report.credited_seconds)
+                counts["r_set"] = pool_report.r_set_updates
+                counts["elapsed_seconds"] = int(round(total_sec)) if confirm and not getattr(pool_report, "stopped", "") else counts["elapsed_seconds"]
+                if not confirm:
+                    self._job_log(job_id, "info", f"· 干跑计划：{pool_report.plan.summary()}")
+                    self._job_log(
+                        job_id, "info",
+                        f"· 将连 {len(pool_report.plan.rooms)} 条连接："
+                        + "、".join(f"{m}/{g}" for m, g in pool_report.plan.rooms),
+                    )
+                else:
+                    self._job_log(
+                        job_id, "info",
+                        f"· 房间池汇总：连接 {pool_report.rooms_connected} 个 / kick {pool_report.rooms_kicked} 个；"
+                        f"累计记账 {pool_report.credited_seconds:.0f} 秒（r_set {pool_report.r_set_updates} 条）",
+                    )
+                    for name, credited in list(pool_report.per_room.items())[:6]:
+                        self._job_log(job_id, "info", f"    {name}: {credited:.0f}s")
+                    for err in pool_report.errors[:3]:
+                        self._job_log(job_id, "warn", f"    {err}")
+                counts["targets"] = len(pool_report.plan.rooms)
+                if getattr(pool_report, "stopped", "") == "cancelled":
+                    stopped_any = True
+                    self._job_log(
+                        job_id, "warn",
+                        "⚠️ 刷时长被手动停止：本次提前结束，记账只算已收到的那部分",
+                    )
+                prefix = "已停止" if stopped_any else "完成"
+                if not submit_pending:
+                    if not confirm:
+                        summary = f"预览完成：目标 {minutes:g} 分钟，将启用 {counts['targets']} 个并发房间"
+                    else:
+                        summary = (
+                            f"{prefix}：目标 {minutes:g} 分钟（连接 {pool_report.rooms_connected}/{counts['targets']} 房间），"
+                            f"累计记账 {counts['credited_seconds']} 秒（r_set {counts['r_set']} 条）"
+                        )
+                else:
+                    summary = (
+                        f"{prefix}：提交 {counts['submitted']}，跳过 {counts['skipped']}，"
+                        f"失败 {counts['failed']}，时长房间 {counts['targets']} 个，"
+                        f"记账 {counts['credited_seconds']} 秒"
+                    )
+
+            final_status = "cancelled" if stopped_any else "done"
+            if final_status == "done":
+                self._job_update(job_id, counts=dict(counts), progress=100)
+            else:
+                self._job_update(job_id, counts=dict(counts))
+            self._finish_batch_job(job_id, final_status, summary=summary)
+            self._job_log(job_id, "ok" if final_status == "done" else "warn", f"■ {summary}")
+            self._plog(platform, "ok" if final_status == "done" else "warn", f"■ 刷课 {job_id} {summary}")
         except Exception as exc:  # noqa: BLE001
             message = f"{type(exc).__name__}: {exc}"
             self._finish_batch_job(job_id, "failed", error=message)
@@ -5044,9 +6269,7 @@ class ConsoleService:
             if runtime is not None:
                 with contextlib.suppress(Exception):
                     runtime.close()
-            with self._lock:
-                if self._active_job_id == job_id:
-                    self._active_job_id = None
+            self._release_job_slot(job_id)
 
     # -- 批量提交（原生提交链路平台，例如 U校园）---------------------------
 
@@ -5059,21 +6282,14 @@ class ConsoleService:
         limit: int = 0,
         interval: float = 8.0,
         skip_done: bool = True,
+        llm_subjective: bool | None = None,
+        subjective_placeholder: str = "",
         viewer: Viewer | None = None,
+        account_id: int | None = None,
     ) -> dict[str, Any]:
         """一键全部提交：后台任务，逐组「读状态 → 干跑计划 →（确认后）真交」。
 
-        - ``confirm=False``（默认）= **只规划不提交**，回报「哪些会交、哪些跳过/被拦」；
-        - ``confirm=True`` 才逐组真的写平台（不可逆），组间默认停 ``interval`` 秒；
-        - ``skip_done=True``（默认）跳过**所有已完成**（``first_pass`` 有值）的组。
-          为什么连"没全对"也跳过：2026-10-20 实测，平台的留存策略
-          ``record_every_submit=false`` —— 一组只保留首条记录，重交**不会改分**
-          （提交前后 ``state.score`` 完全一致）。想覆盖旧记录只能人工在网页端重做；
-        - ``course`` 可填课程号或课程名片段，留空 = 全部课程；
-        - ``limit`` 最多处理多少个任务（0 = 不限），给首次试跑限流用。
-
-        任务进度写进 ``job.logs``（同时进平台日志），前端按 ``job_id`` 轮询
-        ``GET /api/jobs/<id>``。同一时刻只允许一个任务（与跑批共用闸门）。
+        支持多账号并发：按 ``(平台, 账号)`` 隔离互斥锁，不同账号可同时跑批/刷时长。
         """
         scope = self._check_platform(platform)
         assert scope is not None
@@ -5099,17 +6315,19 @@ class ConsoleService:
         except (TypeError, ValueError):
             interval = 8.0
         interval = max(0.5, min(interval, 120.0))
+        use_llm_subjective = (
+            bool(self.llm_status().get("enabled"))
+            if llm_subjective is None
+            else bool(llm_subjective)
+        )
 
         # 先校验账号存在（批量任务里再登录），这样 HTTP 层能立刻回 400/404
-        creds, cookie_file = self._resolve_login(scope, viewer)
+        creds, cookie_file = self._resolve_login(scope, viewer, account_id=account_id)
+        acct_meta = self._active_account_meta(scope, viewer, account_id=account_id)
         owner_id = viewer.user_id if (viewer and viewer.authenticated) else 0
+        slot_key = self._job_slot_for(scope, acct_meta, cookie_file, owner_id)
 
         with self._lock:
-            if self._active_job_id is not None:
-                raise ConsoleError(
-                    f"已有任务在跑（{self._active_job_id}），同一时刻只允许一个。",
-                    kind="busy", status=409,
-                )
             self._seq += 1
             job_id = f"b-{self._seq}"
             job: dict[str, Any] = {
@@ -5121,6 +6339,7 @@ class ConsoleService:
                 "limit": limit,
                 "interval": interval,
                 "skip_done": bool(skip_done),
+                "llm_subjective": use_llm_subjective,
                 "status": "running",
                 "started_at": _now(),
                 "finished_at": None,
@@ -5133,24 +6352,23 @@ class ConsoleService:
                     "blocked": 0, "failed": 0,
                 },
                 "owner_id": owner_id,
+                **acct_meta,
             }
-            self._jobs.append(job)
-            self._jobs_by_id[job_id] = job
-            del self._jobs[:-JOB_HISTORY]
-            for stale in list(self._jobs_by_id):
-                if stale not in {j["job_id"] for j in self._jobs}:
-                    del self._jobs_by_id[stale]
-            self._active_job_id = job_id
+            self._register_job_locked(
+                job, slot_key, acct_label=str(acct_meta.get("account_label") or "")
+            )
 
         self._plog(
             scope, "info",
             f"$ 批量提交 {job_id}（{'真交，不可逆' if confirm else '干跑，不提交'}；"
-            f"course={course or '全部课程'}，limit={limit or '不限'}）",
+            f"course={course or '全部课程'}，limit={limit or '不限'}，"
+            f"llm_subjective={use_llm_subjective}）",
         )
         threading.Thread(
             target=self._run_batch_submit,
             args=(job_id, scope, course, bool(confirm), limit, interval,
-                  bool(skip_done), owner_id, cookie_file, creds),
+                  bool(skip_done), owner_id, cookie_file, creds,
+                  use_llm_subjective, str(subjective_placeholder or "")),
             name=f"kedaibiao-batch-{job_id}",
             daemon=True,
         ).start()
@@ -5168,6 +6386,8 @@ class ConsoleService:
         owner_id: int,
         cookie_file: str | None,
         credentials: Any,
+        llm_subjective: bool = False,
+        subjective_placeholder: str = "",
     ) -> None:
         """批量提交的后台线程：逐课程 → 逐任务，单组失败不拖垮整批。"""
         runtime = None
@@ -5179,6 +6399,8 @@ class ConsoleService:
                 cookie_file=cookie_file, owner_id=owner_id,
             )
             adapter = runtime.make_adapter(platform)
+            if subjective_placeholder and hasattr(adapter, "subjective_placeholder"):
+                adapter.subjective_placeholder = str(subjective_placeholder)
             restore_adapter_session(adapter, cookie_file)
             self._restore_session(job_id, adapter, credentials)
 
@@ -5211,6 +6433,8 @@ class ConsoleService:
                     self._batch_one(
                         job_id, adapter, assignment,
                         confirm=confirm, skip_done=skip_done, interval=interval,
+                        llm_subjective=llm_subjective,
+                        subjective_placeholder=subjective_placeholder,
                     )
                     if limit and processed >= limit:
                         break
@@ -5237,9 +6461,7 @@ class ConsoleService:
             if runtime is not None:
                 with contextlib.suppress(Exception):
                     runtime.close()
-            with self._lock:
-                if self._active_job_id == job_id:
-                    self._active_job_id = None
+            self._release_job_slot(job_id)
 
     def _batch_one(
         self,
@@ -5250,6 +6472,8 @@ class ConsoleService:
         confirm: bool,
         skip_done: bool,
         interval: float,
+        llm_subjective: bool = False,
+        subjective_placeholder: str = "",
     ) -> None:
         """处理一个任务组：读状态 → 干跑计划 →（确认后）真交。"""
         assignment_id = str(getattr(assignment, "remote_id", "") or "")
@@ -5302,17 +6526,53 @@ class ConsoleService:
             )
             return
 
+        missing_rows = self._missing_subjective_rows(plan)
         self._bump(job_id, "planned")
         detail = (
             f"题目 {plan.get('question_count')} · 计分点 {plan.get('item_count')}"
             f" · submitType {plan.get('submit_type')}"
         )
+        if missing_rows:
+            detail += (
+                f" · 缺标准答案主观题 {len(missing_rows)} 题"
+                + ("（真交将用大模型作答）" if llm_subjective else "（未开启大模型）")
+            )
         if not confirm:
             self._job_log(job_id, "ok", f"✓ 可提交 {title}（{detail}）")
             return
 
+        overrides: dict[str, list[str]] = {}
+        if missing_rows and llm_subjective:
+            try:
+                overrides = asyncio.run(
+                    self._llm_fill_group(
+                        job_id,
+                        adapter,
+                        {"assignment_id": assignment_id, "name": title, "type_label": ""},
+                        plan=plan,
+                    )
+                )
+            except Exception as exc:  # noqa: BLE001
+                self._job_log(
+                    job_id, "warn",
+                    f"  · 大模型作答失败（{type(exc).__name__}: {exc}）",
+                )
+        if missing_rows and not overrides and not subjective_placeholder:
+            self._bump(job_id, "blocked")
+            self._job_log(
+                job_id, "error",
+                f"✗ 被拦 {title}：服务端无标准答案，且"
+                + ("大模型未生成有效内容" if llm_subjective else "未开启「主观题用大模型作答」"),
+            )
+            return
+
         try:
-            result = asyncio.run(adapter.native_submit(assignment_id))
+            if overrides:
+                result = asyncio.run(
+                    adapter.native_submit(assignment_id, answer_overrides=overrides)
+                )
+            else:
+                result = asyncio.run(adapter.native_submit(assignment_id))
         except Exception as exc:  # noqa: BLE001
             retry_after = getattr(exc, "retry_after", None)
             self._bump(job_id, "failed")
@@ -5360,6 +6620,8 @@ class ConsoleService:
                 return
             job["status"] = status
             job["finished_at"] = _now()
+            if status in ("done", "succeeded"):
+                job["progress"] = 100
             if summary:
                 job["summary"] = summary
             if error:
@@ -5456,6 +6718,84 @@ class ConsoleService:
                 raise
         raise RuntimeError("会话恢复失败")
 
+    @property
+    def _active_job_id(self) -> str | None:
+        """向后兼容属性：返回当前任意一个活跃任务 id（无活跃任务时为 None）。"""
+        with self._lock:
+            return next(iter(self._active_jobs_by_key.values()), None)
+
+    @staticmethod
+    def _job_slot_for(
+        platform: str,
+        acct_meta: dict[str, Any],
+        cookie_file: str | None,
+        owner_id: int,
+    ) -> str:
+        """按「平台 + 账号」生成并发槽位键：不同账号可并行，同一账号防冲突。"""
+        acct_id = acct_meta.get("account_id")
+        if acct_id not in (None, "", 0):
+            return f"{platform}:acct:{acct_id}"
+        if cookie_file:
+            return f"{platform}:cookie:{cookie_file}"
+        return f"{platform}:owner:{owner_id}"
+
+    def _register_job_locked(
+        self,
+        job: dict[str, Any],
+        slot_key: str,
+        *,
+        acct_label: str = "",
+    ) -> None:
+        """需在持有 ``self._lock`` 时调用：校验按账号互斥并登记后台任务。"""
+        existing = self._active_jobs_by_key.get(slot_key)
+        if existing is not None:
+            who = f"账号「{acct_label}」" if acct_label else "当前账号"
+            raise ConsoleError(
+                f"{who}已有任务在跑（{existing}），请等待完成或停止后再启动；"
+                f"切换到其他账号可并行运行。",
+                kind="busy",
+                status=409,
+            )
+        if len(self._active_jobs_by_key) >= MAX_CONCURRENT_JOBS:
+            raise ConsoleError(
+                f"当前并发后台任务已达上限（{MAX_CONCURRENT_JOBS} 个），"
+                f"请等待部分任务完成或手动停止后再启动。",
+                kind="busy",
+                status=409,
+            )
+        job_id = job["job_id"]
+        self._jobs.append(job)
+        self._jobs_by_id[job_id] = job
+        self._active_jobs_by_key[slot_key] = job_id
+        self._job_slot_key[job_id] = slot_key
+        # 只裁剪已结束的旧历史，绝不驱逐仍在运行中的并发任务
+        if len(self._jobs) > JOB_HISTORY:
+            active_ids = set(self._job_slot_key)
+            finished = [j for j in self._jobs if j["job_id"] not in active_ids]
+            keep_finished = {j["job_id"] for j in finished[-JOB_HISTORY:]}
+            self._jobs = [
+                j for j in self._jobs
+                if j["job_id"] in active_ids or j["job_id"] in keep_finished
+            ]
+            alive_ids = {j["job_id"] for j in self._jobs}
+            for stale in list(self._jobs_by_id):
+                if stale not in alive_ids:
+                    del self._jobs_by_id[stale]
+
+    def _release_job_slot(self, job_id: str) -> None:
+        with self._lock:
+            slot_key = self._job_slot_key.pop(job_id, None)
+            if slot_key and self._active_jobs_by_key.get(slot_key) == job_id:
+                del self._active_jobs_by_key[slot_key]
+
+    def _running_job_for_account(self, account_id: int) -> dict[str, Any] | None:
+        with self._lock:
+            for jid in self._job_slot_key:
+                job = self._jobs_by_id.get(jid)
+                if job and job.get("account_id") == account_id and job.get("status") == "running":
+                    return _jsonable(job)
+        return None
+
     def _cancelled(self, job_id: str) -> bool:
         with self._lock:
             return job_id in self._cancel_requested
@@ -5472,12 +6812,12 @@ class ConsoleService:
         return self._cancelled(job_id)
 
     def wait_for_idle(self, timeout: float = 30.0) -> bool:
-        """等当前任务结束。给测试与优雅关闭用。"""
+        """等所有并发后台任务结束。给测试与优雅关闭用。"""
         deadline = threading.Event()
         waited = 0.0
         while waited < timeout:
             with self._lock:
-                if self._active_job_id is None:
+                if not self._active_jobs_by_key:
                     return True
             deadline.wait(0.05)
             waited += 0.05
@@ -5548,10 +6888,10 @@ class ConsoleService:
             if runtime is not None:
                 runtime.close()
             with self._lock:
-                job = self._jobs_by_id[job_id]
-                job["finished_at"] = _now()
-                if self._active_job_id == job_id:
-                    self._active_job_id = None
+                job = self._jobs_by_id.get(job_id)
+                if job is not None:
+                    job["finished_at"] = _now()
+            self._release_job_slot(job_id)
 
     def _record_event(self, event: Any) -> None:
         entry = {

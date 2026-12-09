@@ -1595,3 +1595,704 @@ class TestBrush(ServiceTestBase):
             self.service.course_tree(NATIVE, "no-such-course")
         self.assertEqual(ctx.exception.status, 501)
         self.assertEqual(ctx.exception.kind, "not_supported")
+
+    def test_duration_mode_skips_tree_and_streams_live_progress_and_logs(self) -> None:
+        """纯刷时长模式：不扫描教材树、初始即有标题/进度/日志、运行中实时更新进度与记账。"""
+        import time
+        from unittest import mock
+        from kedaibiao.platforms.unipus import duration as duration_mod
+        from kedaibiao.platforms.unipus import endpoints as unipus_endpoints
+
+        tree_called = False
+        mid_snapshot_seen: dict[str, Any] = {}
+
+        class FakeSession:
+            open_id = "fake-open-id"
+
+        class FakeClient:
+            session = FakeSession()
+
+            def auth_headers(self, app):
+                return {unipus_endpoints.UCONTENT_AUTH_HEADER: "fake-ucontent-token"}
+
+        async def boom_tree(self_adapter, course, *, with_state=False):
+            nonlocal tree_called
+            tree_called = True
+            raise AssertionError("纯刷时长模式不应调用耗时的 native_course_tree")
+
+        def fake_pool(
+            open_id, token, *, seconds, rooms=6, confirm=False,
+            on_progress=None, on_snapshot=None, should_stop=None, **kwargs
+        ):
+            plan = duration_mod.plan_duration_pool(open_id, token, seconds=seconds, rooms=rooms)
+            if on_snapshot:
+                on_snapshot({
+                    "rooms_total": len(plan.rooms),
+                    "rooms_connected": 2,
+                    "rooms_kicked": 2,
+                    "rooms_failed": 0,
+                    "credited_seconds": 0.0,
+                    "r_set_updates": 0,
+                    "elapsed": 10.0,
+                    "total": seconds,
+                    "alive_rooms": len(plan.rooms),
+                    "event": "kicked",
+                    "detail": {"room": "cmgt/h5"},
+                })
+                on_snapshot({
+                    "rooms_total": len(plan.rooms),
+                    "rooms_connected": len(plan.rooms),
+                    "rooms_kicked": len(plan.rooms),
+                    "rooms_failed": 0,
+                    "credited_seconds": 85.0,
+                    "r_set_updates": 2,
+                    "elapsed": seconds * 0.5,
+                    "total": seconds,
+                    "alive_rooms": len(plan.rooms),
+                    "event": "r_set",
+                    "detail": {"room": "cmgt/h5", "delta": 45.0},
+                })
+                # 在任务仍在 running 期间抓一份状态快照，确认 UI 轮询能看到实时进度与记账
+                cur_id = self.service._active_job_id
+                if cur_id:
+                    mid_snapshot_seen.update(self.service.job(cur_id))
+            if on_progress:
+                on_progress(seconds * 0.5, seconds, len(plan.rooms))
+            return duration_mod.DurationPoolReport(
+                plan=plan,
+                dry_run=not confirm,
+                rooms_connected=len(plan.rooms),
+                rooms_kicked=len(plan.rooms),
+                credited_seconds=170.0,
+                r_set_updates=4,
+                per_room={"cmgt/h5": 170.0},
+            )
+
+        with (
+            mock.patch.object(NativeBatchAdapter, "client", lambda self_a: FakeClient(), create=True),
+            mock.patch.object(NativeBatchAdapter, "native_course_tree", boom_tree, create=True),
+            mock.patch.object(duration_mod, "run_duration_pool", side_effect=fake_pool),
+        ):
+            initial = self.service.start_brush(
+                NATIVE, course="c1", minutes=2.0, rooms=4, mode="duration",
+                duration_strategy="pool", confirm=True,
+            )
+            job_id = initial["job_id"]
+            self.assertIn("U校园刷时长", initial["title"])
+            self.assertEqual(initial["counts"]["total_seconds"], 120)
+            self.assertTrue(initial["logs"], "创建任务时应立即写入首条日志")
+
+            deadline = time.monotonic() + 5.0
+            final = self.service.job(job_id)
+            while (final["status"] == "running" or self.service._active_job_id is not None) and time.monotonic() < deadline:
+                time.sleep(0.05)
+                final = self.service.job(job_id)
+
+        self.assertFalse(tree_called, "纯刷时长模式不得触发 native_course_tree")
+        self.assertGreater(mid_snapshot_seen.get("progress", 0), 30)
+        self.assertEqual(mid_snapshot_seen["counts"]["credited_seconds"], 85)
+        self.assertEqual(mid_snapshot_seen["counts"]["r_set"], 2)
+        self.assertIn("已挂", mid_snapshot_seen["summary"])
+
+        self.assertEqual(final["status"], "done")
+        self.assertEqual(final["progress"], 100)
+        self.assertEqual(final["counts"]["credited_seconds"], 170)
+        self.assertEqual(final["counts"]["r_set"], 4)
+        self.assertIn("累计记账 170 秒", final["summary"])
+        self.assertNotIn("提交 0", final["summary"])
+        log_text = "\n".join(entry["text"] for entry in final["logs"])
+        self.assertIn("跳过教材树扫描", log_text)
+        self.assertIn("房间池已入房并开始计时", log_text)
+        self.assertIn("实时记账 +45s", log_text)
+        self.assertIn("刷时长进行中", log_text)
+
+    def test_default_task_duration_mode_credits_course_and_verifies_readback(self) -> None:
+        """默认真实任务模式：轻量读目录(with_state=False)、取真实 micro、跑 start/stop 并回读核验门户实增。"""
+        import time
+        from unittest import mock
+        from kedaibiao.api import actions as api_actions
+        from kedaibiao.platforms.unipus import duration as duration_mod
+        from kedaibiao.platforms.unipus import endpoints as unipus_endpoints
+
+        tree_calls: list[bool] = []
+        readback_calls = {"n": 0}
+        mid_snapshot: dict[str, Any] = {}
+
+        class FakeSession:
+            open_id = "fake-open-id"
+            app_user_id = "fake-app-user-id"
+
+        class FakeClient:
+            session = FakeSession()
+
+            def auth_headers(self, app):
+                return {unipus_endpoints.UCONTENT_AUTH_HEADER: "fake-ucontent-token"}
+
+        async def fake_courses(self_adapter):
+            return [
+                Course(
+                    remote_id="c1",
+                    name="新标准大学英语视听说教程2",
+                    raw={"course_resource_id": "res-999"},
+                )
+            ]
+
+        async def fast_tree(self_adapter, course, *, with_state=True, state_scope="required"):
+            tree_calls.append(bool(with_state))
+            return {
+                "course_id": "c1",
+                "course_name": course.name,
+                "instance_id": "inst-42",
+                "page_base": "https://ucontent.unipus.cn/_explorationpc_default/pc.html?cid=1&cloudCurriculaId=2&courseResourceId=res-999",
+                "units": [
+                    {
+                        "id": "u1",
+                        "name": "Unit 1",
+                        "groups": [
+                            {
+                                "id": "g1",
+                                "unit_id": "u1",
+                                "unit_name": "Unit 1",
+                                "name": "Listening 1",
+                                "required": True,
+                                "is_study": True,
+                                "type": "listening",
+                            }
+                        ],
+                    }
+                ],
+            }
+
+        async def fake_unit_micros(client, instance_id, unit_id, open_id, cache, warnings):
+            return ["micro-real-001"]
+
+        async def fake_readback(client, *, resource_id, unit_ids, app_user_id, open_id, warnings):
+            readback_calls["n"] += 1
+            if readback_calls["n"] == 1:
+                return {"g1": {"id": "g1", "duration": 60.0}}
+            return {"g1": {"id": "g1", "duration": 180.0}}
+
+        def fake_task_run(
+            open_id, token, targets, *, seconds, page_base, confirm=False,
+            should_stop=None, on_event=None, tick_interval=2.0, **kwargs
+        ):
+            plan = duration_mod.plan_task_duration(
+                open_id, token, targets, seconds=seconds, page_base=page_base
+            )
+            rec = duration_mod.TaskTargetRecord(
+                index=0,
+                target=targets[0],
+                start_timer_ms=1000,
+                stop_timer_ms=121000,
+                held_seconds=120.0,
+                start_ack=duration_mod.TaskAck(index=0, code=0, msg="ok", ok=True),
+                stop_ack=duration_mod.TaskAck(index=1, code=0, msg="ok", ok=True),
+            )
+            if on_event:
+                on_event("joined", {"joined": True, "targets_total": len(targets), "total": seconds * len(targets)})
+                on_event("target_start", {
+                    "index": 0, "total": len(targets), "name": targets[0].name,
+                    "ok": True, "skipped": "", "code": 0, "msg": "ok",
+                    "elapsed": 0.0, "total_seconds": seconds * len(targets),
+                })
+                on_event("tick", {
+                    "target_index": 0, "targets_total": len(targets), "target_name": targets[0].name,
+                    "elapsed": 60.0, "total": seconds * len(targets),
+                    "completed_targets": 0, "pings_sent": 3, "pongs_received": 3,
+                })
+                cur_id = self.service._active_job_id
+                if cur_id:
+                    mid_snapshot.update(self.service.job(cur_id))
+                on_event("target_stop", {
+                    "index": 0, "total": len(targets), "name": targets[0].name,
+                    "held_seconds": 120.0, "timed_seconds": 120.0,
+                    "cumulative_timed_seconds": 120.0, "ok": True, "code": 0,
+                    "completed_targets": 1, "elapsed": 120.0, "total_seconds": seconds * len(targets),
+                })
+            return duration_mod.TaskDurationReport(
+                plan=plan,
+                dry_run=not confirm,
+                connected=True,
+                joined=True,
+                starts_sent=1,
+                stops_sent=1,
+                elapsed_seconds=120.0,
+                records=[rec],
+            )
+
+        with (
+            mock.patch.object(NativeBatchAdapter, "client", lambda self_a: FakeClient(), create=True),
+            mock.patch.object(NativeBatchAdapter, "list_courses", fake_courses),
+            mock.patch.object(NativeBatchAdapter, "native_course_tree", fast_tree, create=True),
+            mock.patch.object(api_actions, "_unipus_unit_micros", side_effect=fake_unit_micros),
+            mock.patch.object(api_actions, "_unipus_study_unit_records", side_effect=fake_readback),
+            mock.patch.object(duration_mod, "run_task_duration", side_effect=fake_task_run),
+        ):
+            initial = self.service.start_brush(
+                NATIVE, course="c1", minutes=2.0, mode="duration", confirm=True
+            )
+            job_id = initial["job_id"]
+            self.assertEqual(initial["duration_strategy"], "task")
+            deadline = time.monotonic() + 5.0
+            final = self.service.job(job_id)
+            while (final["status"] == "running" or self.service._active_job_id is not None) and time.monotonic() < deadline:
+                time.sleep(0.05)
+                final = self.service.job(job_id)
+
+        self.assertEqual(tree_calls, [False], "纯刷时长应以 with_state=False 快速读取教材目录，不扫描 60 组状态")
+        self.assertGreater(mid_snapshot.get("progress", 0), 30)
+        self.assertIn("任务模式计时", mid_snapshot.get("summary", ""))
+        self.assertEqual(final["status"], "done")
+        self.assertEqual(final["progress"], 100)
+        self.assertEqual(final["counts"]["duration_strategy"], "task")
+        self.assertEqual(final["counts"]["timed_seconds"], 120)
+        self.assertEqual(final["counts"]["verified_seconds"], 120)
+        self.assertIn("门户实增 +120 秒", final["summary"])
+        log_text = "\n".join(entry["text"] for entry in final["logs"])
+        self.assertIn("计时前门户基线", log_text)
+        self.assertIn("已结算：Listening 1", log_text)
+        self.assertIn("门户入账核验通过：本教材必修组实增 +120 秒", log_text)
+
+    def test_duration_mode_cancelled_marks_cancelled(self) -> None:
+        """刷时长中途被停止时，状态应为 cancelled 且保留已收到的记账数。"""
+        import time
+        from unittest import mock
+        from kedaibiao.platforms.unipus import duration as duration_mod
+        from kedaibiao.platforms.unipus import endpoints as unipus_endpoints
+
+        class FakeSession:
+            open_id = "fake-open-id"
+
+        class FakeClient:
+            session = FakeSession()
+
+            def auth_headers(self, app):
+                return {unipus_endpoints.UCONTENT_AUTH_HEADER: "fake-ucontent-token"}
+
+        def cancelled_pool(open_id, token, *, seconds, rooms=6, confirm=False, on_snapshot=None, **kwargs):
+            plan = duration_mod.plan_duration_pool(open_id, token, seconds=seconds, rooms=rooms)
+            if on_snapshot:
+                on_snapshot({
+                    "rooms_total": len(plan.rooms),
+                    "rooms_connected": 2,
+                    "rooms_kicked": 2,
+                    "rooms_failed": 0,
+                    "credited_seconds": 40.0,
+                    "r_set_updates": 1,
+                    "elapsed": 30.0,
+                    "total": seconds,
+                    "alive_rooms": 2,
+                    "event": "tick",
+                    "detail": {},
+                })
+            return duration_mod.DurationPoolReport(
+                plan=plan,
+                dry_run=False,
+                rooms_connected=2,
+                rooms_kicked=2,
+                credited_seconds=40.0,
+                r_set_updates=1,
+                stopped="cancelled",
+            )
+
+        with (
+            mock.patch.object(NativeBatchAdapter, "client", lambda self_a: FakeClient(), create=True),
+            mock.patch.object(duration_mod, "run_duration_pool", side_effect=cancelled_pool),
+        ):
+            initial = self.service.start_brush(
+                NATIVE, course="c1", minutes=2.0, rooms=4, mode="duration",
+                duration_strategy="pool", confirm=True,
+            )
+            job_id = initial["job_id"]
+            deadline = time.monotonic() + 5.0
+            final = self.service.job(job_id)
+            while (final["status"] == "running" or self.service._active_job_id is not None) and time.monotonic() < deadline:
+                time.sleep(0.05)
+                final = self.service.job(job_id)
+
+        self.assertEqual(final["status"], "cancelled")
+        self.assertLess(final["progress"], 100)
+        self.assertEqual(final["counts"]["credited_seconds"], 40)
+        self.assertIn("已停止", final["summary"])
+
+
+class TestMultiAccountConcurrency(ServiceTestBase):
+    """多账号并发任务隔离、同账号防重入、删除自动补位与运行中删号保护。"""
+
+    def test_parallel_brush_on_two_accounts_same_platform(self) -> None:
+        import threading
+        from unittest import mock
+        from kedaibiao.api.service import Viewer
+        from kedaibiao.platforms.unipus import duration as duration_mod
+        from kedaibiao.platforms.unipus import endpoints as unipus_endpoints
+        from kedaibiao.security.accounts import AccountStore
+
+        store = AccountStore(self.root / "api.db")
+        try:
+            accts = store.list_for(0, NATIVE)
+            acct_a = accts[0]
+            acct_b = store.add(0, NATIVE, label="小号B", username="stu_b")
+        finally:
+            store.close()
+
+        viewer = Viewer(user_id=0, is_superadmin=True)
+        both_started = threading.Barrier(2, timeout=5.0)
+        release = threading.Event()
+
+        class FakeSession:
+            open_id = "oid-parallel"
+
+        class FakeClient:
+            session = FakeSession()
+
+            def auth_headers(self, app):
+                return {unipus_endpoints.UCONTENT_AUTH_HEADER: "tok-parallel"}
+
+        def blocking_pool(open_id, token, *, seconds, rooms=6, confirm=False, **kwargs):
+            plan = duration_mod.plan_duration_pool(open_id, token, seconds=seconds, rooms=rooms)
+            try:
+                both_started.wait()
+            except threading.BrokenBarrierError:
+                pass
+            release.wait(timeout=5.0)
+            return duration_mod.DurationPoolReport(
+                plan=plan, dry_run=False, rooms_connected=2, rooms_kicked=2,
+                credited_seconds=60.0, r_set_updates=1,
+            )
+
+        with (
+            mock.patch.object(NativeBatchAdapter, "client", lambda self_a: FakeClient(), create=True),
+            mock.patch.object(duration_mod, "run_duration_pool", side_effect=blocking_pool),
+        ):
+            try:
+                job_a = self.service.start_brush(
+                    NATIVE, course="c1", minutes=2.0, rooms=2, mode="duration",
+                    duration_strategy="pool", confirm=True, account_id=acct_a.id, viewer=viewer,
+                )
+                # 同一账号再次启动应被 409 拦截
+                with self.assertRaises(ConsoleError) as ctx_dup:
+                    self.service.start_brush(
+                        NATIVE, course="c1", minutes=2.0, rooms=2, mode="duration",
+                        duration_strategy="pool", confirm=True, account_id=acct_a.id, viewer=viewer,
+                    )
+                self.assertEqual(ctx_dup.exception.status, 409)
+                self.assertEqual(ctx_dup.exception.kind, "busy")
+
+                # 另一个账号应能立即并发启动（无需等待账号 A 完成）
+                job_b = self.service.start_brush(
+                    NATIVE, course="c1", minutes=2.0, rooms=2, mode="duration",
+                    duration_strategy="pool", confirm=True, account_id=acct_b.id, viewer=viewer,
+                )
+                self.assertEqual(job_a["account_id"], acct_a.id)
+                self.assertEqual(job_b["account_id"], acct_b.id)
+                self.assertNotEqual(job_a["job_id"], job_b["job_id"])
+
+                listing = self.service.jobs()
+                self.assertEqual(listing["active_count"], 2)
+                self.assertIn(job_a["job_id"], listing["running_job_ids"])
+                self.assertIn(job_b["job_id"], listing["running_job_ids"])
+
+                # 运行中的账号不允许直接删除
+                with self.assertRaises(ConsoleError) as ctx_del:
+                    self.service.delete_account(viewer, acct_a.id)
+                self.assertEqual(ctx_del.exception.status, 409)
+            finally:
+                release.set()
+                self.assertTrue(self.service.wait_for_idle(timeout=5.0))
+
+        self.assertEqual(self.service.job(job_a["job_id"])["status"], "done")
+        self.assertEqual(self.service.job(job_b["job_id"])["status"], "done")
+
+    def test_cross_platform_concurrent_start_run(self) -> None:
+        job_slow = self.service.start_run(SLOW)
+        job_good = self.service.start_run(GOOD)
+        self.assertNotEqual(job_slow["job_id"], job_good["job_id"])
+        self.assertTrue(self.service.wait_for_idle(timeout=8.0))
+        self.assertEqual(self.service.job(job_slow["job_id"])["status"], "succeeded")
+        self.assertEqual(self.service.job(job_good["job_id"])["status"], "succeeded")
+
+    def test_delete_active_account_promotes_next_account(self) -> None:
+        from kedaibiao.security.accounts import AccountStore
+
+        store = AccountStore(self.root / "api.db")
+        try:
+            acct_a = store.list_for(0, GOOD)[0]
+            acct_b = store.add(0, GOOD, label="备选号B", username="stu_b2")
+            self.assertTrue(acct_a.is_active)
+            self.assertFalse(acct_b.is_active)
+            store.delete(acct_a.id)
+            remaining = store.list_for(0, GOOD)
+            self.assertEqual(len(remaining), 1)
+            self.assertEqual(remaining[0].id, acct_b.id)
+            self.assertTrue(remaining[0].is_active, "删除当前活跃号后应自动将下一个号设为活跃")
+        finally:
+            store.close()
+
+
+class TestBrushAndBatchLlmSubjective(ServiceTestBase):
+    """验证 U校园刷课/批量提交的主观题判定与大模型默认生效逻辑。"""
+
+    def test_brush_submits_standard_translation_discussion_and_llm_short_answer(self) -> None:
+        """真实三类主观标签题组：
+        1) discussion（study/0 计分点）不需 LLM 直接提交；
+        2) translation（服务端自带标准答案）不需 LLM 直接提交；
+        3) short_answer（无标准答案、4 小题、>200 字完整题干）自动走 LLM，且不截断题干。
+        """
+        from kedaibiao.tasks.llm import LLMAnswerer
+
+        long_stem = (
+            "1. At the beginning of the video, Janet introduces London. What does she say?\n"
+            "2. Speaking of her job, Janet says she is shadowing Andy. What does she mean?\n"
+            "3. When Joe argues that New York is the greatest city, what does Andy say?\n"
+            "4. What does Janet say about London towards the end of the video and why?"
+        )
+        self.assertGreater(len(long_stem), 200)
+
+        submitted_calls: list[tuple[str, dict[str, list[str]] | None]] = []
+        llm_prompts: list[tuple[str, str]] = []
+
+        async def fake_tree(adapter_self: Any, course: Any, **kwargs: Any) -> dict[str, Any]:
+            return {
+                "course": course.name,
+                "group_count": 3,
+                "required_count": 3,
+                "units": [
+                    {
+                        "id": "u1",
+                        "name": "Unit 1",
+                        "groups": [
+                            {
+                                "id": "g-disc", "name": "Before you read", "unit_name": "Unit 1",
+                                "required": True, "finished": False, "full_marks": False,
+                                "needs_answer": True, "type_label": "讨论",
+                                "assignment_id": "c1/g-disc",
+                            },
+                            {
+                                "id": "g-trans", "name": "Exercise 3", "unit_name": "Unit 1",
+                                "required": True, "finished": False, "full_marks": False,
+                                "needs_answer": True, "type_label": "翻译",
+                                "assignment_id": "c1/g-trans",
+                            },
+                            {
+                                "id": "g-short", "name": "Exercise 2", "unit_name": "Unit 1",
+                                "required": True, "finished": False, "full_marks": False,
+                                "needs_answer": True, "type_label": "简答/翻译",
+                                "assignment_id": "c1/g-short",
+                            },
+                        ],
+                    }
+                ],
+            }
+
+        async def fake_plan(adapter_self: Any, assignment_id: str) -> dict[str, Any]:
+            if assignment_id == "c1/g-disc":
+                return {
+                    "can_submit": True, "blockers": [],
+                    "questions": [{
+                        "instanceId": "1001", "kind": "study", "child_count": 1,
+                        "has_standard_answer": False, "needs_answer": False, "wants_text": False,
+                        "stem": "Share on discussion board.", "full_stem": "Share on discussion board.",
+                    }],
+                }
+            if assignment_id == "c1/g-trans":
+                return {
+                    "can_submit": True, "blockers": [],
+                    "questions": [{
+                        "instanceId": "1002", "kind": "subjective", "child_count": 1,
+                        "has_standard_answer": True, "needs_answer": True, "wants_text": True,
+                        "stem": "青年人不可避免地会面临许多选择。", "full_stem": "青年人不可避免地会面临许多选择。",
+                    }],
+                }
+            return {
+                "can_submit": True, "blockers": [],
+                "questions": [{
+                    "instanceId": "1003", "kind": "subjective", "child_count": 4,
+                    "has_standard_answer": False, "needs_answer": True, "wants_text": True,
+                    "stem": long_stem[:200], "full_stem": long_stem,
+                }],
+            }
+
+        async def fake_submit(
+            adapter_self: Any, assignment_id: str, *, answer_overrides: dict[str, list[str]] | None = None
+        ) -> dict[str, Any]:
+            submitted_calls.append((assignment_id, answer_overrides))
+            return {"code": 0, "ok": True, "server_finish": True, "score_pct": 1.0}
+
+        async def fake_complete(llm_self: Any, system: str, user: str, *, max_tokens: int = 1200) -> str:
+            llm_prompts.append((system, user))
+            return (
+                "1. She introduces London as vibrant and historic.\n"
+                "2. She means she is observing Andy at work to learn.\n"
+                "3. Andy says London has richer history and culture.\n"
+                "4. She says it is probably the best city to leave room for other views."
+            )
+
+        from kedaibiao.api.service import Viewer
+        self.addCleanup(self.service.wait_for_idle, 5.0)
+        self.service.update_llm_config(
+            Viewer(user_id=1, is_superadmin=True, username="admin"),
+            {
+                "base_url": "https://example.invalid/v1",
+                "model": "demo-llm",
+                "api_key": "sk-test",
+            },
+        )
+        with (
+            mock.patch.object(NativeBatchAdapter, "native_course_tree", fake_tree, create=True),
+            mock.patch.object(NativeBatchAdapter, "native_plan", fake_plan),
+            mock.patch.object(NativeBatchAdapter, "native_submit", fake_submit),
+            mock.patch.object(LLMAnswerer, "complete", fake_complete),
+            mock.patch.object(self.service, "_sleep_interruptible", return_value=False),
+        ):
+            job = self.service.start_brush(
+                NATIVE, course="c1", mode="submit", confirm=True, llm_subjective=None,
+            )
+            self.assertTrue(job["llm_subjective"], "已配置大模型且未显式关闭时应默认开启")
+            self.assertTrue(self.service.wait_for_idle(timeout=5.0))
+
+        done = self.service.job(job["job_id"])
+        self.assertEqual(done["status"], "done", done)
+        self.assertEqual(done["counts"]["submitted"], 3)
+        self.assertEqual(done["counts"]["failed"], 0)
+        # 仅无标准答案的 short_answer 调了一次 LLM，且拿到了完整 >200 字题干与 4 行要求
+        self.assertEqual(len(llm_prompts), 1)
+        self.assertIn("4. What does Janet say about London towards the end", llm_prompts[0][1])
+        self.assertIn("共 4 行", llm_prompts[0][1])
+        # 三组都成功提交；short_answer 带上了 4 条去序号的答案覆盖
+        by_id = dict(submitted_calls)
+        self.assertEqual(set(by_id.keys()), {"c1/g-disc", "c1/g-trans", "c1/g-short"})
+        self.assertIsNone(by_id["c1/g-disc"])
+        self.assertIsNone(by_id["c1/g-trans"])
+        self.assertEqual(len(by_id["c1/g-short"]["1003"]), 4)
+        self.assertTrue(all(x and not x.startswith("1.") for x in by_id["c1/g-short"]["1003"]))
+
+    def test_brush_explicit_llm_false_keeps_standard_groups_and_explains_missing(self) -> None:
+        """显式关闭 llm_subjective=False 时：有标准答案的翻译与纯学习讨论组照常提交，
+        真正缺标准答案的主观题准确提示「未开启大模型开关」。
+        """
+        submitted_ids: list[str] = []
+
+        async def fake_tree(adapter_self: Any, course: Any, **kwargs: Any) -> dict[str, Any]:
+            return {
+                "course": course.name, "group_count": 3, "required_count": 3,
+                "units": [{
+                    "id": "u1", "name": "Unit 1",
+                    "groups": [
+                        {"id": "g-disc", "name": "Before you read", "unit_name": "Unit 1",
+                         "required": True, "finished": False, "full_marks": False,
+                         "needs_answer": True, "assignment_id": "c1/g-disc"},
+                        {"id": "g-trans", "name": "Exercise 3", "unit_name": "Unit 1",
+                         "required": True, "finished": False, "full_marks": False,
+                         "needs_answer": True, "assignment_id": "c1/g-trans"},
+                        {"id": "g-short", "name": "Exercise 2", "unit_name": "Unit 1",
+                         "required": True, "finished": False, "full_marks": False,
+                         "needs_answer": True, "assignment_id": "c1/g-short"},
+                    ],
+                }],
+            }
+
+        async def fake_plan(adapter_self: Any, assignment_id: str) -> dict[str, Any]:
+            if assignment_id == "c1/g-disc":
+                return {"can_submit": True, "blockers": [], "questions": [
+                    {"instanceId": "1", "kind": "study", "has_standard_answer": False,
+                     "needs_answer": False, "wants_text": False, "stem": "Discuss"}
+                ]}
+            if assignment_id == "c1/g-trans":
+                return {"can_submit": True, "blockers": [], "questions": [
+                    {"instanceId": "2", "kind": "subjective", "has_standard_answer": True,
+                     "needs_answer": True, "wants_text": True, "stem": "翻译题"}
+                ]}
+            return {"can_submit": True, "blockers": [], "questions": [
+                {"instanceId": "3", "kind": "subjective", "has_standard_answer": False,
+                 "needs_answer": True, "wants_text": True, "stem": "Answer this."}
+            ]}
+
+        async def fake_submit(adapter_self: Any, assignment_id: str, **kwargs: Any) -> dict[str, Any]:
+            submitted_ids.append(assignment_id)
+            return {"code": 0, "ok": True}
+
+        from kedaibiao.api.service import Viewer
+        self.addCleanup(self.service.wait_for_idle, 5.0)
+        self.service.update_llm_config(
+            Viewer(user_id=1, is_superadmin=True, username="admin"),
+            {
+                "base_url": "https://example.invalid/v1",
+                "model": "demo-llm",
+                "api_key": "sk-test",
+            },
+        )
+        with (
+            mock.patch.object(NativeBatchAdapter, "native_course_tree", fake_tree, create=True),
+            mock.patch.object(NativeBatchAdapter, "native_plan", fake_plan),
+            mock.patch.object(NativeBatchAdapter, "native_submit", fake_submit),
+            mock.patch.object(self.service, "_sleep_interruptible", return_value=False),
+        ):
+            job = self.service.start_brush(
+                NATIVE, course="c1", mode="submit", confirm=True, llm_subjective=False,
+            )
+            self.assertFalse(job["llm_subjective"])
+            self.assertTrue(self.service.wait_for_idle(timeout=5.0))
+
+        done = self.service.job(job["job_id"])
+        self.assertEqual(done["counts"]["submitted"], 2)
+        self.assertEqual(done["counts"]["failed"], 1)
+        self.assertEqual(submitted_ids, ["c1/g-disc", "c1/g-trans"])
+        logs_text = " ".join(x["text"] for x in done["logs"])
+        self.assertIn("未开启「主观题用大模型作答」开关", logs_text)
+
+    def test_batch_submit_uses_llm_for_missing_subjective(self) -> None:
+        """一键批量提交遇到无标准答案主观题时，若已配置大模型应默认自动补答再提交。"""
+        from kedaibiao.tasks.llm import LLMAnswerer
+
+        submitted_calls: list[tuple[str, dict[str, list[str]] | None]] = []
+
+        async def fake_state(adapter_self: Any, assignment_id: str) -> dict[str, Any]:
+            return {"finished": False, "total_items": 1, "correct_items": 0}
+
+        async def fake_plan(adapter_self: Any, assignment_id: str) -> dict[str, Any]:
+            return {
+                "can_submit": True, "blockers": [], "question_count": 1, "item_count": 1, "submit_type": 1,
+                "questions": [{
+                    "instanceId": "9001", "kind": "subjective", "child_count": 1,
+                    "has_standard_answer": False, "needs_answer": True, "wants_text": True,
+                    "stem": "Why do people travel?", "full_stem": "Why do people travel?",
+                }],
+            }
+
+        async def fake_submit(
+            adapter_self: Any, assignment_id: str, *, answer_overrides: dict[str, list[str]] | None = None
+        ) -> dict[str, Any]:
+            submitted_calls.append((assignment_id, answer_overrides))
+            return {"code": 0, "ok": True, "score_pct": 1.0, "server_finish": True}
+
+        async def fake_complete(llm_self: Any, system: str, user: str, *, max_tokens: int = 1200) -> str:
+            return "People travel to explore new cultures and broaden their horizons."
+
+        from kedaibiao.api.service import Viewer
+        self.addCleanup(self.service.wait_for_idle, 5.0)
+        self.service.update_llm_config(
+            Viewer(user_id=1, is_superadmin=True, username="admin"),
+            {
+                "base_url": "https://example.invalid/v1",
+                "model": "demo-llm",
+                "api_key": "sk-test",
+            },
+        )
+        with (
+            mock.patch.object(NativeBatchAdapter, "native_assignment_state", fake_state),
+            mock.patch.object(NativeBatchAdapter, "native_plan", fake_plan),
+            mock.patch.object(NativeBatchAdapter, "native_submit", fake_submit),
+            mock.patch.object(LLMAnswerer, "complete", fake_complete),
+        ):
+            job = self.service.start_batch_submit(NATIVE, confirm=True, limit=1, interval=0.5)
+            self.assertTrue(job["llm_subjective"])
+            self.assertTrue(self.service.wait_for_idle(timeout=5.0))
+
+        done = self.service.job(job["job_id"])
+        self.assertEqual(done["status"], "done", done)
+        self.assertEqual(done["counts"]["submitted"], 1)
+        self.assertEqual(len(submitted_calls), 1)
+        self.assertEqual(
+            submitted_calls[0][1],
+            {"9001": ["People travel to explore new cultures and broaden their horizons."]},
+        )
