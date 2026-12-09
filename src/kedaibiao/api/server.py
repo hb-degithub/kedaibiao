@@ -49,10 +49,8 @@ SESSION_COOKIE = "kdb_session"
 #: **登录页本身必须公开** —— 它就在 index.html 里，被登录门拦住的话
 #: 浏览器只会看到一个 401，用户连输入账号密码的地方都没有。
 PUBLIC_PATHS = {
-    # 新版控制台（v3）就是 / —— 自带登录门，所以入口必须公开。
+    # 控制台（v3）就是 / —— 自带登录门，所以入口必须公开。
     "/", "/index.html", "/v3", "/v3/",
-    # 上一版控制台（v2）保留在 /v2 与 /next；v1 保留在 /classic。
-    "/v2", "/v2/", "/next", "/classic", "/classic/index.html",
     "/api/auth/login", "/api/auth/me",
     # 健康检查：排障时先确认服务活着（不返回任何数据）
     "/healthz",
@@ -297,15 +295,9 @@ class ConsoleHandler(BaseHTTPRequestHandler):
         if path == "/healthz":
             return self._json(200, {"ok": True, "service": "kedaibiao-console"})
         svc = self.service
-        # / 与 /v3 = 新版控制台（v3，模块化资源在 /static/v3/）
+        # / 与 /v3 = 模块化控制台（v3，资源在 /static/v3/）
         if path in ("/", "/index.html", "/v3", "/v3/"):
             return self._static("v3/index.html")
-        # /v2 与 /next = 上一版控制台（v2，资源在 /static/next/）
-        if path in ("/v2", "/v2/", "/next"):
-            return self._static("index.html")
-        # /classic = 早期 v1 控制台（v1.html）
-        if path in ("/classic", "/classic/index.html"):
-            return self._static("v1.html")
         if path.startswith("/static/"):
             return self._static(path[len("/static/") :])
 
@@ -376,6 +368,20 @@ class ConsoleHandler(BaseHTTPRequestHandler):
             self.wfile.write(frame)
             return
         # 注意顺序：/api/platforms/<name>/actions 必须先于 /api/platforms 判断
+        if path.startswith("/api/platforms/") and path.endswith("/pending-summary"):
+            name = path[len("/api/platforms/") : -len("/pending-summary")].strip("/")
+            if not name or "/" in name:
+                return self._error(404, f"没有这个路由: {path}", "not_found")
+            query = self._query()
+            raw_acct = (query.get("account_id") or [""])[0].strip()
+            include_ended = (query.get("include_ended") or ["0"])[0] in ("1", "true", "yes")
+            return self._json(200, self.service.unipus_pending_summary(
+                name,
+                viewer=viewer,
+                account_id=int(raw_acct) if raw_acct else None,
+                include_ended=include_ended,
+            ))
+
         if path.startswith("/api/platforms/") and path.endswith("/course-tree"):
             name = path[len("/api/platforms/") : -len("/course-tree")].strip("/")
             if not name or "/" in name:
@@ -757,6 +763,37 @@ class ConsoleHandler(BaseHTTPRequestHandler):
                 account_id=int(raw_acct) if raw_acct not in (None, "") else None,
             ))
 
+        if path.startswith("/api/platforms/") and path.endswith("/auto-complete-all"):
+            name = path[len("/api/platforms/") : -len("/auto-complete-all")].strip("/")
+            if not name or "/" in name:
+                return self._error(404, f"没有这个路由: {path}", "not_found")
+            payload = self._body_json()
+            if not isinstance(payload, dict):
+                raise ConsoleError(
+                    "请求体必须是 JSON 对象", kind="bad_request", status=400
+                )
+            raw_acct = payload.get("account_id")
+            raw_llm = payload.get("llm_subjective")
+            raw_round = payload.get("round_minutes")
+            raw_courses = payload.get("courses")
+            courses_list = list(raw_courses) if isinstance(raw_courses, list) else None
+            return self._json(202, self.service.start_unipus_auto_complete_all(
+                name,
+                courses=courses_list,
+                do_tasks=bool(payload.get("do_tasks", True)),
+                do_duration=bool(payload.get("do_duration", True)),
+                confirm=bool(payload.get("confirm", False)),
+                only_required=bool(payload.get("only_required", True)),
+                llm_subjective=None if raw_llm is None else bool(raw_llm),
+                subjective_placeholder=str(payload.get("subjective_placeholder") or ""),
+                interval=payload.get("interval") or 20,
+                max_groups_per_course=payload.get("max_groups_per_course") or 200,
+                round_minutes=None if raw_round in (None, "") else raw_round,
+                include_ended=bool(payload.get("include_ended", False)),
+                viewer=viewer,
+                account_id=int(raw_acct) if raw_acct not in (None, "") else None,
+            ))
+
         if path.startswith("/api/platforms/") and path.endswith("/brush"):
             name = path[len("/api/platforms/") : -len("/brush")].strip("/")
             if not name or "/" in name:
@@ -768,10 +805,12 @@ class ConsoleHandler(BaseHTTPRequestHandler):
                 )
             raw_acct = payload.get("account_id")
             raw_llm = payload.get("llm_subjective")
+            raw_target_hours = payload.get("target_hours")
+            raw_round_min = payload.get("round_minutes")
             return self._json(202, self.service.start_brush(
                 name,
                 course=str(payload.get("course") or ""),
-                minutes=payload.get("minutes") or 10,
+                minutes=payload.get("minutes") if payload.get("minutes") not in (None, "") else 10,
                 confirm=bool(payload.get("confirm", False)),
                 submit_pending=bool(payload.get("submit_pending", False)),
                 only_required=bool(payload.get("only_required", True)),
@@ -783,6 +822,9 @@ class ConsoleHandler(BaseHTTPRequestHandler):
                 rooms=payload.get("rooms") or 6,
                 mode=str(payload.get("mode") or ""),
                 duration_strategy=str(payload.get("duration_strategy") or "task"),
+                until_target=bool(payload.get("until_target", False)),
+                target_hours=None if raw_target_hours in (None, "") else raw_target_hours,
+                round_minutes=None if raw_round_min in (None, "") else raw_round_min,
                 viewer=viewer,
                 account_id=int(raw_acct) if raw_acct not in (None, "") else None,
             ))

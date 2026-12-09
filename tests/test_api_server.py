@@ -340,7 +340,7 @@ class TestKeepAliveBody(ServerTestBase):
 class TestStatic(ServerTestBase):
     def test_index_served_if_present(self) -> None:
         status, body, headers = self.call("/")
-        if (STATIC_DIR / "index.html").is_file():
+        if (STATIC_DIR / "v3" / "index.html").is_file():
             self.assertEqual(status, 200)
             self.assertIn("text/html", headers.get("Content-Type", ""))
             self.assertIn(b"<", body)
@@ -353,37 +353,38 @@ class TestStatic(ServerTestBase):
         self.assertEqual(status, 404)
 
     def test_console_is_public(self) -> None:
-        """新版控制台（v3）就是 /，和登录页一样公开；v2 保留在 /v2 与 /next。"""
-        for path, marker in (
-            ("/", b"/static/v3/app.js"),
-            ("/v3", b"/static/v3/app.js"),
-            ("/v2", b"/static/next/app.js"),
-            ("/next", b"/static/next/app.js"),
-        ):
+        """控制台（v3）接在 / 与 /v3，和登录页一样公开。"""
+        for path in ("/", "/index.html", "/v3", "/v3/"):
             with self.subTest(path=path):
                 status, body, headers = self.call(path, auth=False)
                 self.assertEqual(status, 200)
                 self.assertIn("text/html", headers.get("Content-Type", ""))
-                self.assertIn(marker, body)
+                self.assertIn(b"/static/v3/app.js", body)
 
-    def test_classic_console_served(self) -> None:
-        """旧版控制台留在 /classic；/next 只是别名，两版共用同一套接口。"""
-        status, body, headers = self.call("/classic", auth=False)
-        self.assertEqual(status, 200)
-        self.assertIn("text/html", headers.get("Content-Type", ""))
-        # v1 的方案页 id 是它独有的标记（v2 的动态页面里没有）
-        self.assertIn(b'id="page-overview"', body)
-
-    def test_next_assets_served(self) -> None:
+    def test_v3_assets_served(self) -> None:
         for path, kind in (
-            ("/static/next/app.js", "javascript"),
-            ("/static/next/app.css", "text/css"),
+            ("/static/v3/app.js", "javascript"),
+            ("/static/v3/api.js", "javascript"),
+            ("/static/v3/components.js", "javascript"),
+            ("/static/v3/workspaces.js", "javascript"),
+            ("/static/v3/styles.css", "text/css"),
         ):
             with self.subTest(path=path):
                 status, body, headers = self.call(path, auth=False)
                 self.assertEqual(status, 200)
                 self.assertIn(kind, headers.get("Content-Type", ""))
                 self.assertGreater(len(body), 1000)
+
+    def test_legacy_console_routes_removed(self) -> None:
+        """v1/v2 旧控制台入口与静态文件已下线，不再暴露。"""
+        for path in ("/v2", "/next", "/classic", "/classic/index.html"):
+            with self.subTest(path=path):
+                status, _, _ = self.call(path, auth=True)
+                self.assertEqual(status, 404)
+        for path in ("/static/v1.html", "/static/app.js", "/static/next/app.js", "/static/index.html"):
+            with self.subTest(path=path):
+                status, _, _ = self.call(path, auth=False)
+                self.assertEqual(status, 404)
 
     def test_traversal_blocked(self) -> None:
         status, _ = self.raw_call("/static/../../etc/passwd", host=f"127.0.0.1:{self.port}")

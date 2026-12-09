@@ -361,17 +361,17 @@ def expect(
 # GET 成功路径与错误分支都放在同一张表里，顺序 = server.py 的读取顺序。
 
 GET_CASES: list[tuple[str, set[int], str | None, bool]] = [
-    # 静态页面与资源
+    # 静态页面与资源（v3）
     ("/", {200}, None, True),
     ("/index.html", {200}, None, True),
-    ("/classic", {200}, None, True),
-    ("/classic/index.html", {200}, None, True),
-    ("/next", {200}, None, True),
-    ("/static/next/app.js", {200}, None, True),
-    ("/static/next/app.css", {200}, None, True),
-    ("/static/style.css", {200}, None, True),
-    ("/static/v1.html", {200}, None, True),
-    ("/static/next/not-here.js", {404}, "not_found", True),
+    ("/v3", {200}, None, True),
+    ("/v3/", {200}, None, True),
+    ("/static/v3/app.js", {200}, None, True),
+    ("/static/v3/api.js", {200}, None, True),
+    ("/static/v3/components.js", {200}, None, True),
+    ("/static/v3/workspaces.js", {200}, None, True),
+    ("/static/v3/styles.css", {200}, None, True),
+    ("/static/v3/not-here.js", {404}, "not_found", True),
     # 认证 / 用户 / 账号
     ("/api/auth/me", {200}, None, True),
     ("/api/users", {200}, None, True),
@@ -545,8 +545,7 @@ def _discover_routes() -> tuple[set[str], set[str]]:
         for match in re.finditer(r'"(/[^"]*)"', line):
             value = match.group(1)
             if not (value.startswith("/api/") or value.startswith("/static/")
-                    or value in {"/", "/index.html", "/next", "/classic",
-                                 "/classic/index.html"}):
+                    or value in {"/", "/index.html", "/v3", "/v3/"}):
                 continue
             if "startswith" in line and value.endswith("/"):
                 prefixes.add(value)
@@ -987,7 +986,7 @@ def section_concurrency(h: Harness, rep: Report) -> None:
 
 
 def section_static(h: Harness, rep: Report) -> None:
-    print("\n== 7. 静态资源（v2 在 /，v1 在 /classic） ==")
+    print("\n== 7. 静态资源（v3 在 / 与 /v3） ==")
 
     def content_type(path: str, needle: str) -> tuple[Resp, str]:
         resp = h.request(path)
@@ -997,48 +996,36 @@ def section_static(h: Harness, rep: Report) -> None:
             raise AssertionError(f"{path} Content-Type={ctype!r}，期望含 {needle!r}")
         return resp, ctype
 
-    def root_is_v2() -> str:
-        resp, ctype = content_type("/", "text/html")
-        if b"/static/next/app.js" not in resp.body:
-            raise AssertionError("/ 没有引用 /static/next/app.js（看起来不是 v2）")
-        return "v2 外壳"
+    def root_is_v3() -> str:
+        resp, _ = content_type("/", "text/html")
+        if b"/static/v3/app.js" not in resp.body:
+            raise AssertionError("/ 没有引用 /static/v3/app.js（看起来不是 v3）")
+        return "v3 外壳"
 
-    def classic_is_v1() -> str:
-        resp, ctype = content_type("/classic", "text/html")
-        if b'id="page-overview"' not in resp.body:
-            raise AssertionError("/classic 里没有 v1 的 id=\"page-overview\"")
-        if b"/static/app.js" not in resp.body:
-            raise AssertionError("/classic 没有引用 /static/app.js（看起来不是 v1）")
-        return "v1 外壳"
+    def v3_alias() -> str:
+        resp, _ = content_type("/v3", "text/html")
+        if b"/static/v3/app.js" not in resp.body:
+            raise AssertionError("/v3 没有引用 /static/v3/app.js")
+        return "v3 别名"
 
-    def next_js() -> str:
-        _, ctype = content_type("/static/next/app.js", "javascript")
+    def v3_js() -> str:
+        _, ctype = content_type("/static/v3/app.js", "javascript")
         return ctype
 
-    def next_css() -> str:
-        _, ctype = content_type("/static/next/app.css", "text/css")
-        return ctype
-
-    def v1_js() -> str:
-        _, ctype = content_type("/static/app.js", "javascript")
-        return ctype
-
-    def v1_html_direct() -> str:
-        _, ctype = content_type("/static/v1.html", "text/html")
+    def v3_css() -> str:
+        _, ctype = content_type("/static/v3/styles.css", "text/css")
         return ctype
 
     def static_404() -> str:
-        resp = h.request("/static/next/missing-file.js")
+        resp = h.request("/static/v3/missing-file.js")
         return expect(resp, {404}, kind="not_found")
 
     for name, fn in [
-        ("GET / → v2 外壳", root_is_v2),
-        ("GET /classic → v1 外壳", classic_is_v1),
-        ("GET /static/next/app.js → JS", next_js),
-        ("GET /static/next/app.css → CSS", next_css),
-        ("GET /static/app.js → JS（v1）", v1_js),
-        ("GET /static/v1.html → HTML", v1_html_direct),
-        ("GET /static/next/missing-file.js → 404", static_404),
+        ("GET / → v3 外壳", root_is_v3),
+        ("GET /v3 → v3 别名", v3_alias),
+        ("GET /static/v3/app.js → JS", v3_js),
+        ("GET /static/v3/styles.css → CSS", v3_css),
+        ("GET /static/v3/missing-file.js → 404", static_404),
     ]:
         rep.check(name, fn)
 
