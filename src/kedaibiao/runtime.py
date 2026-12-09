@@ -266,7 +266,11 @@ def build_runtime(
 
     bus = EventBus()
     bank = QuestionBank(settings.db_path)
-    store = ProgressStore(settings.db_path)
+    try:
+        store = ProgressStore(settings.db_path)
+    except Exception:
+        bank.close()
+        raise
     notifier = build_notifier(settings, environ=resolved_env)
 
     # 答题链顺序：题库（最可靠）→ 大模型（会用外部 API，未配置则跳过）→ 规则兜底。

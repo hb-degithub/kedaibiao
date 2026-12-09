@@ -233,8 +233,9 @@ def execute_job(root: str | Path, job: ScheduleJob) -> dict[str, Any]:
             job.platform, session_dir=settings.session_dir
         )
     except AccountError as exc:
-        accounts.close()
         raise RuntimeError(f"定时任务 {job.name!r} 取不到 {job.platform} 的账号：{exc}") from exc
+    finally:
+        accounts.close()
 
     runtime = build_runtime(
         root=root, settings=settings, config=config, cookie_file=cookie_file
@@ -243,7 +244,6 @@ def execute_job(root: str | Path, job: ScheduleJob) -> dict[str, Any]:
         report = asyncio.run(runtime.run(job.platform, credentials=creds))
     finally:
         runtime.close()
-        accounts.close()
     return {
         "name": job.name,
         "platform": job.platform,

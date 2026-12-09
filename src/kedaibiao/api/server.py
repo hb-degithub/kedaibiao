@@ -1101,6 +1101,19 @@ def make_server(
     return httpd
 
 
+def _raise_nofile_limit(target: int = 16384) -> None:
+    """在 POSIX 下尽量拉高软文件句柄上限，避免长跑多账号并发时撞上 1024。"""
+    try:
+        import resource
+
+        soft, hard = resource.getrlimit(resource.RLIMIT_NOFILE)
+        want = target if hard == resource.RLIM_INFINITY else min(target, hard)
+        if soft < want:
+            resource.setrlimit(resource.RLIMIT_NOFILE, (want, hard))
+    except Exception:  # noqa: BLE001 - 非 POSIX 或容器受限时静默忽略
+        pass
+
+
 def serve(
     service: ConsoleService,
     *,
@@ -1110,6 +1123,7 @@ def serve(
     banner: bool = True,
 ) -> None:
     """启动控制台并阻塞。``Ctrl-C`` 退出。"""
+    _raise_nofile_limit()
     try:
         httpd = make_server(service, host=host, port=port, allow_hosts=allow_hosts)
     except OSError as exc:

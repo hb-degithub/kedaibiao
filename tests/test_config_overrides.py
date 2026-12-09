@@ -43,6 +43,36 @@ class TestOverrideStore(unittest.TestCase):
         empty = OverrideStore(Path(self.tmp.name) / "nope" / "deep" / "y.db")
         self.assertEqual(empty.all("llm."), {})
 
+    def test_repeated_operations_do_not_leak_fds(self) -> None:
+        """WAL 模式下反复读写覆盖配置绝不能泄漏 sqlite 文件句柄。"""
+        import os
+        import sqlite3
+
+        fd_dir = Path(f"/proc/{os.getpid()}/fd")
+        if not fd_dir.is_dir():
+            self.skipTest("仅在带 /proc/<pid>/fd 的 Linux 上统计文件句柄")
+
+        # 先把库切到 WAL 模式（与主库 kedaibiao.db 一致）
+        con = sqlite3.connect(self.store.path)
+        try:
+            con.execute("PRAGMA journal_mode=WAL")
+            con.commit()
+        finally:
+            con.close()
+
+        # 预热一次消除首次初始化波动
+        self.store.put_many({"llm.model": "warm"})
+        self.store.all("llm.")
+        before = len(list(fd_dir.iterdir()))
+
+        for idx in range(100):
+            self.store.put_many({"llm.model": f"m-{idx}"})
+            self.assertEqual(self.store.all("llm.")["llm.model"], f"m-{idx}")
+        self.store.delete(["llm.model"])
+
+        after = len(list(fd_dir.iterdir()))
+        self.assertLessEqual(after - before, 2, f"疑似 FD 泄漏: before={before} after={after}")
+
 
 class TestLlmConfig(unittest.TestCase):
     def setUp(self) -> None:

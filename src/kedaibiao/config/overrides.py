@@ -19,6 +19,7 @@
 from __future__ import annotations
 
 import sqlite3
+from contextlib import closing
 from datetime import datetime
 from pathlib import Path
 
@@ -33,19 +34,28 @@ class OverrideStore:
 
     def _connect(self) -> sqlite3.Connection:
         self.path.parent.mkdir(parents=True, exist_ok=True)
-        con = sqlite3.connect(self.path)
-        con.execute(
-            f"CREATE TABLE IF NOT EXISTS {TABLE} ("
-            "  key TEXT PRIMARY KEY,"
-            "  value TEXT NOT NULL,"
-            "  updated_at TEXT NOT NULL"
-            ")"
-        )
+        con = sqlite3.connect(self.path, timeout=30.0)
+        try:
+            con.execute("PRAGMA busy_timeout=10000")
+            con.execute(
+                f"CREATE TABLE IF NOT EXISTS {TABLE} ("
+                "  key TEXT PRIMARY KEY,"
+                "  value TEXT NOT NULL,"
+                "  updated_at TEXT NOT NULL"
+                ")"
+            )
+            con.commit()
+        except Exception:
+            con.close()
+            raise
         return con
 
     def all(self, prefix: str = "") -> dict[str, str]:
         try:
-            with self._connect() as con:
+            # 注意：sqlite3.Connection.__exit__ 只提交/回滚事务，**不会**关闭连接；
+            # 必须套 closing(...) 显式 close，否则在 WAL 模式下每次调用都会泄漏
+            # .db / .db-wal 两个 FD，跑久了撞上 ulimit 报 unable to open database file。
+            with closing(self._connect()) as con, con:
                 if prefix:
                     rows = con.execute(
                         f"SELECT key, value FROM {TABLE} WHERE key LIKE ? ORDER BY key",
@@ -64,7 +74,7 @@ class OverrideStore:
         rows = [(str(k), str(v), now) for k, v in values.items()]
         if not rows:
             return 0
-        with self._connect() as con:
+        with closing(self._connect()) as con, con:
             con.executemany(
                 f"INSERT INTO {TABLE} (key, value, updated_at) VALUES (?, ?, ?) "
                 "ON CONFLICT(key) DO UPDATE SET value=excluded.value, "
@@ -76,6 +86,6 @@ class OverrideStore:
     def delete(self, keys: list[str]) -> int:
         if not keys:
             return 0
-        with self._connect() as con:
+        with closing(self._connect()) as con, con:
             con.executemany(f"DELETE FROM {TABLE} WHERE key=?", [(k,) for k in keys])
         return len(keys)

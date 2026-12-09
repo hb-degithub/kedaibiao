@@ -797,7 +797,11 @@ class ConsoleService:
 
             def __init__(self, path: Path) -> None:
                 self.bank = QuestionBank(path)
-                self.store = ProgressStore(path)
+                try:
+                    self.store = ProgressStore(path)
+                except Exception:
+                    self.bank.close()
+                    raise
 
             def close(self) -> None:
                 self.bank.close()

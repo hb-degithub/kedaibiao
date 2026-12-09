@@ -28,13 +28,18 @@ class SqliteStore:
         if self.path != ":memory:":
             Path(self.path).parent.mkdir(parents=True, exist_ok=True)
         self._lock = threading.RLock()
-        self._conn = sqlite3.connect(self.path, check_same_thread=False)
-        self._conn.row_factory = sqlite3.Row
-        self._conn.execute("PRAGMA journal_mode=WAL")
-        self._conn.execute("PRAGMA foreign_keys=ON")
-        self._conn.executescript(self.schema())
-        self.migrate()
-        self._conn.commit()
+        self._conn = sqlite3.connect(self.path, check_same_thread=False, timeout=30.0)
+        try:
+            self._conn.row_factory = sqlite3.Row
+            self._conn.execute("PRAGMA busy_timeout=10000")
+            self._conn.execute("PRAGMA journal_mode=WAL")
+            self._conn.execute("PRAGMA foreign_keys=ON")
+            self._conn.executescript(self.schema())
+            self.migrate()
+            self._conn.commit()
+        except Exception:
+            self._conn.close()
+            raise
 
     # -- 子类覆写 ---------------------------------------------------------
 
