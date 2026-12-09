@@ -77,7 +77,12 @@ class SqliteStore:
         """``ddl`` 是列定义（不含列名），例如 ``TEXT NOT NULL DEFAULT ''``。"""
         if not self.table_exists(table) or column in self.columns(table):
             return False
-        self._conn.execute(f"ALTER TABLE {table} ADD COLUMN {column} {ddl}")
+        try:
+            self._conn.execute(f"ALTER TABLE {table} ADD COLUMN {column} {ddl}")
+        except sqlite3.OperationalError as exc:
+            if "duplicate column name" in str(exc).lower():
+                return False
+            raise
         return True
 
     def index(self, name: str, table: str, columns: Sequence[str]) -> None:

@@ -18,7 +18,9 @@
 
 from __future__ import annotations
 
+import json
 import logging
+import sqlite3
 from dataclasses import dataclass
 from datetime import datetime
 from pathlib import Path
@@ -54,6 +56,9 @@ class PlatformAccount:
     last_login_note: str = ""
     #: 是否「记住密码」（勾选后会话过期可自动重登）。**默认关**。
     auto_login: bool = False
+    #: 该账号独立的进度快照（课程数、完成度、待办数、学习时长与逐课进度）
+    progress: dict[str, Any] | None = None
+    progress_updated_at: str | None = None
 
     @property
     def display(self) -> str:
@@ -86,6 +91,8 @@ class PlatformAccount:
             "last_login_ok": self.last_login_ok,
             "last_login_note": self.last_login_note,
             "auto_login": bool(self.auto_login),
+            "progress": self.progress,
+            "progress_updated_at": self.progress_updated_at,
         }
 
 
@@ -132,6 +139,8 @@ class AccountStore(SqliteStore):
     _EXTRA_COLUMNS = (
         ("secret", "TEXT NOT NULL DEFAULT ''"),
         ("auto_login", "INTEGER NOT NULL DEFAULT 0"),
+        ("progress_json", "TEXT NOT NULL DEFAULT ''"),
+        ("progress_updated_at", "TEXT"),
     )
 
     def _ensure_columns(self) -> None:
@@ -140,9 +149,13 @@ class AccountStore(SqliteStore):
         for name, ddl in self._EXTRA_COLUMNS:
             if name in have:
                 continue
-            with self.cursor() as cur:
-                cur.execute(f"ALTER TABLE platform_accounts ADD COLUMN {name} {ddl}")
-            log.info("账号表补列：%s", name)
+            try:
+                with self.cursor() as cur:
+                    cur.execute(f"ALTER TABLE platform_accounts ADD COLUMN {name} {ddl}")
+                log.info("账号表补列：%s", name)
+            except sqlite3.OperationalError as exc:
+                if "duplicate column name" not in str(exc).lower():
+                    raise
 
     def _dedupe(self) -> int:
         """保留每个 (归属, 平台, 用户名) 最早的一条，删掉其余；返回删除数。
@@ -317,17 +330,34 @@ class AccountStore(SqliteStore):
             )
 
     def resolve_credentials(
-        self, platform: str, *, owner_id: int | None = None, session_dir: str | Path = "."
+        self,
+        platform: str,
+        *,
+        owner_id: int | None = None,
+        session_dir: str | Path = ".",
+        account_id: int | None = None,
     ) -> tuple[Any, str]:
         """返回 ``(Credentials, cookie_file)``；没有绑定账号则抛 ``AccountError``。
 
-        密码留空 —— 这个号登录过之后，会话就在它自己的 cookie 文件里，
-        ``refresh_session`` 会先探 ``is_logged_in()``，有效就不用再登录。
-        真失效了会让用户重新输一次密码（``login_account``）。
+        支持通过 ``account_id`` 显式锁定指定账号（多账号并发执行时避免受「当前活跃号」切换影响）；
+        不传则取当前活跃号。密码留空 —— 靠该账号自己的独立 cookie 文件维持会话。
         """
         from kedaibiao.core.models import Credentials
 
-        account = self.active_any(platform, owner_id)
+        if account_id is not None:
+            account = self.get(int(account_id))
+            if account is None:
+                raise AccountError("指定账号不存在", kind="not_found", status=404)
+            if account.platform != platform:
+                raise AccountError(
+                    f"账号 {account.display} 不属于平台 {platform}",
+                    kind="bad_request",
+                    status=400,
+                )
+            if owner_id is not None and account.owner_id != owner_id:
+                raise AccountError("无权使用该账号", kind="forbidden", status=403)
+        else:
+            account = self.active_any(platform, owner_id)
         if account is None:
             raise AccountError(
                 f"{platform} 还没有绑定账号。请先在控制台「账号」页添加一个 "
@@ -362,9 +392,28 @@ class AccountStore(SqliteStore):
             (_iso_now(), int(ok), note[:500], account_id),
         )
 
+    def save_progress(
+        self, account_id: int, snapshot: dict[str, Any]
+    ) -> PlatformAccount | None:
+        """持久化单个账号的独立进度快照。"""
+        now = str(snapshot.get("synced_at") or _iso_now())
+        encoded = json.dumps(snapshot, ensure_ascii=False)
+        self.execute(
+            """UPDATE platform_accounts
+               SET progress_json=?, progress_updated_at=?
+               WHERE id=?""",
+            (encoded, now, account_id),
+        )
+        return self.get(account_id)
+
     def delete(self, account_id: int) -> None:
+        target = self.get(account_id)
         self.execute("DELETE FROM active_accounts WHERE account_id=?", (account_id,))
         self.execute("DELETE FROM platform_accounts WHERE id=?", (account_id,))
+        if target is not None:
+            remaining = self.list_for(target.owner_id, target.platform)
+            if remaining and not any(a.is_active for a in remaining):
+                self.set_active(target.owner_id, target.platform, remaining[0].id)
 
     def delete_for_owner(self, owner_id: int) -> None:
         self.execute(
@@ -388,9 +437,22 @@ class AccountStore(SqliteStore):
             return None
         ok = row["last_login_ok"]
         # sqlite3.Row 的 `in` 判的是**值**不是列名，所以先取列名集合；
-        # 老库可能还没补 auto_login 列。
+        # 老库可能还没补 auto_login / progress_json 列。
         columns = set(row.keys())
         auto_login = bool(row["auto_login"]) if "auto_login" in columns else False
+        progress: dict[str, Any] | None = None
+        if "progress_json" in columns:
+            raw_progress = row["progress_json"] or ""
+            if raw_progress:
+                try:
+                    parsed = json.loads(raw_progress)
+                    if isinstance(parsed, dict):
+                        progress = parsed
+                except json.JSONDecodeError:
+                    progress = None
+        progress_updated_at = (
+            row["progress_updated_at"] if "progress_updated_at" in columns else None
+        )
         return PlatformAccount(
             id=int(row["id"]),
             owner_id=int(row["owner_id"]),
@@ -403,4 +465,6 @@ class AccountStore(SqliteStore):
             last_login_ok=None if ok is None else bool(ok),
             last_login_note=row["last_login_note"] or "",
             auto_login=auto_login,
+            progress=progress,
+            progress_updated_at=progress_updated_at,
         )
