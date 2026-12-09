@@ -1,0 +1,210 @@
+<!DOCTYPE html>
+<html lang="zh-CN" data-theme="dark">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<meta name="referrer" content="no-referrer">
+<meta name="color-scheme" content="dark light">
+<meta http-equiv="Content-Security-Policy"
+      content="default-src 'none'; script-src 'self'; style-src 'self'; connect-src 'self'; img-src 'self' data:; font-src 'self'; form-action 'none'; base-uri 'none'">
+<title>课代表 kedaibiao · 控制台</title>
+<link rel="stylesheet" href="/static/v3/styles.css?v=19">
+</head>
+<body>
+
+<!-- 登录页 -->
+<div id="login-view" class="login-screen" hidden>
+  <div class="login-shell">
+    <div class="login-hero">
+      <div class="brand">
+        <span class="brand-mark" aria-hidden="true">课</span>
+        <div class="brand-text">
+          <span class="brand-name">课代表</span>
+          <span class="brand-sub">kedaibiao · 多平台自动化控制台</span>
+        </div>
+      </div>
+
+      <h1 class="hero-title">少点操作，<br>直接把待办清掉。</h1>
+      <p class="hero-desc">按“工作台 → 平台工作区 → 任务中心”重新整理：不再手动抄 ID、不再猜提交入口、切页保留筛选状态。</p>
+
+      <div class="hero-highlights">
+        <div class="highlight-item">
+          <span class="highlight-badge">01</span>
+          <div>
+            <strong>一屏看清各平台状态</strong>
+            <p>账号是否过期、快捷直达作业、课程刷课与考勤全部集中在工作台。</p>
+          </div>
+        </div>
+        <div class="highlight-item">
+          <span class="highlight-badge">02</span>
+          <div>
+            <strong>课程与作业真正打通</strong>
+            <p>点课程直达作业、课程下拉筛选、仅看未完成、每行唯一清晰主按钮。</p>
+          </div>
+        </div>
+        <div class="highlight-item">
+          <span class="highlight-badge">03</span>
+          <div>
+            <strong>智能登录向导 &amp; 全局任务条</strong>
+            <p>按平台自动匹配推荐登录方式；后台任务常驻底部，切页不丢失进度。</p>
+          </div>
+        </div>
+      </div>
+
+      <div class="hero-foot">
+        <a class="text-link" href="/v2">打开旧版 v2 控制台</a>
+        <span class="sep">·</span>
+        <span>本地运行 · 零外链 · HttpOnly Cookie</span>
+      </div>
+    </div>
+
+    <div class="login-card-wrap">
+      <div class="login-card">
+        <div class="login-card-head">
+          <h2>登录控制台</h2>
+          <p>会话由 <span class="mono">HttpOnly Cookie</span> 承载，页面不保存任何令牌。</p>
+        </div>
+
+        <form id="login-form" class="stack-md" autocomplete="off">
+          <label class="field">
+            <span class="field-label">用户名</span>
+            <input id="login-user" class="input mono" type="text" autocomplete="username" placeholder="admin" required>
+          </label>
+          <label class="field">
+            <span class="field-label">密码</span>
+            <input id="login-pass" class="input mono" type="password" autocomplete="current-password" placeholder="输入控制台密码" required>
+          </label>
+          <div id="login-error" class="alert alert-danger" hidden></div>
+          <button id="login-submit" class="btn btn-primary btn-lg btn-block" type="submit">登录</button>
+        </form>
+
+        <p class="login-hint">登录后数据按账号隔离；超级管理员可在顶栏切换归属查看他人数据。</p>
+      </div>
+    </div>
+  </div>
+</div>
+
+<!-- 主应用外壳 -->
+<div id="app-shell" class="app-shell" hidden>
+  <!-- 左侧精简导航 -->
+  <aside id="sidebar" class="sidebar" aria-label="主导航">
+    <div class="sidebar-top">
+      <a class="brand" href="#/hub" aria-label="回到工作台">
+        <span class="brand-mark" aria-hidden="true">课</span>
+        <div class="brand-text">
+          <span class="brand-name">课代表</span>
+          <span class="brand-sub">kedaibiao</span>
+        </div>
+      </a>
+    </div>
+
+    <nav id="nav-primary" class="nav-section" aria-label="核心功能"></nav>
+
+    <div class="nav-divider"></div>
+
+    <div class="nav-section nav-platforms-wrap">
+      <div class="nav-label">快速进入平台</div>
+      <div id="nav-platforms" class="nav-platforms"></div>
+    </div>
+
+    <div class="sidebar-foot">
+      <button id="open-palette-btn" class="cmd-trigger" type="button">
+        <span>快速跳转 / 搜索</span>
+        <kbd class="kbd">⌘K</kbd>
+      </button>
+      <div class="sidebar-links">
+        <a class="text-link small" href="/v2">切回旧版 v2</a>
+        <button id="theme-toggle-btn" class="icon-btn" type="button" title="切换深浅色" aria-label="切换深浅色">☀</button>
+      </div>
+    </div>
+  </aside>
+
+  <!-- 右侧主内容区 -->
+  <div class="workspace-frame">
+    <header class="topbar">
+      <div class="topbar-left">
+        <button id="mobile-menu-btn" class="icon-btn mobile-only" type="button" aria-label="打开导航">☰</button>
+        <div id="topbar-breadcrumb" class="breadcrumb"></div>
+      </div>
+
+      <div class="topbar-right">
+        <select id="owner-scope-sel" class="select select-sm" hidden aria-label="归属用户筛选"></select>
+
+        <button id="global-refresh-btn" class="btn btn-ghost btn-sm" type="button" title="刷新当前数据">刷新</button>
+
+        <div id="user-pill" class="user-pill">
+          <span id="user-avatar" class="avatar">A</span>
+          <span id="user-name" class="user-name">—</span>
+        </div>
+        <button id="logout-btn" class="icon-btn" type="button" title="退出登录" aria-label="退出登录">⏻</button>
+      </div>
+    </header>
+
+    <main id="main-content" class="main-content" tabindex="-1"></main>
+  </div>
+</div>
+
+<!-- 全局底部浮动后台任务条（支持多账号并发切换） -->
+<div id="job-dock" class="job-dock" hidden>
+  <div class="job-dock-shell">
+    <div id="job-dock-tabs" class="job-dock-tabs" hidden></div>
+    <div class="job-dock-inner">
+      <span id="job-dock-dot" class="status-dot pulse"></span>
+      <div class="job-dock-info">
+        <div id="job-dock-title" class="job-dock-title">后台任务运行中</div>
+        <div id="job-dock-sub" class="job-dock-sub">准备中…</div>
+      </div>
+      <div class="job-dock-progress">
+        <div class="progress-track compact">
+          <div id="job-dock-fill" class="progress-fill w-0"></div>
+        </div>
+      </div>
+      <div class="job-dock-actions">
+        <button id="job-dock-view" class="btn btn-sm btn-soft" type="button">查看日志</button>
+        <button id="job-dock-stop" class="btn btn-sm btn-danger-ghost" type="button">停止</button>
+        <button id="job-dock-close" class="icon-btn" type="button" title="收起提示" aria-label="收起" hidden>✕</button>
+      </div>
+    </div>
+  </div>
+</div>
+
+<!-- 右侧统一滑出抽屉 -->
+<div id="drawer" class="drawer-layer" hidden>
+  <div id="drawer-backdrop" class="layer-backdrop"></div>
+  <aside class="drawer-panel" role="dialog" aria-modal="true" aria-labelledby="drawer-title">
+    <div class="drawer-head">
+      <div class="drawer-head-text">
+        <div id="drawer-eyebrow" class="drawer-eyebrow"></div>
+        <h2 id="drawer-title" class="drawer-title">详情</h2>
+        <div id="drawer-sub" class="drawer-sub"></div>
+      </div>
+      <button id="drawer-close" class="icon-btn" type="button" aria-label="关闭抽屉">✕</button>
+    </div>
+    <div id="drawer-body" class="drawer-body"></div>
+    <div id="drawer-foot" class="drawer-foot" hidden></div>
+  </aside>
+</div>
+
+<!-- 移动端侧栏遮罩 -->
+<div id="sidebar-backdrop" class="sidebar-backdrop" hidden></div>
+
+<!-- 命令面板 ⌘K -->
+<div id="palette" class="palette-layer" hidden>
+  <div id="palette-backdrop" class="layer-backdrop"></div>
+  <div class="palette-card" role="dialog" aria-modal="true" aria-label="快速跳转">
+    <div class="palette-input-wrap">
+      <span class="palette-icon" aria-hidden="true">⌕</span>
+      <input id="palette-input" class="palette-input" type="search" autocomplete="off"
+             placeholder="输入平台名、页面或操作（如：U校园、刷课、账号、题库）…">
+      <kbd class="kbd">ESC</kbd>
+    </div>
+    <div id="palette-list" class="palette-list"></div>
+  </div>
+</div>
+
+<!-- 全局轻提示 -->
+<div id="toast-stack" class="toast-stack" role="status" aria-live="polite"></div>
+
+<script type="module" src="/static/v3/app.js?v=19"></script>
+</body>
+</html>
