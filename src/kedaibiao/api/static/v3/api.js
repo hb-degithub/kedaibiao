@@ -236,6 +236,19 @@ export class ConsoleClient {
     return this.post(`/api/platforms/${encodeURIComponent(platform)}/brush`, payload);
   }
 
+  getPendingSummary(platform, { accountId = null, includeEnded = false } = {}, opts = {}) {
+    const q = {};
+    if (accountId != null) { q.account_id = String(accountId); }
+    if (includeEnded) { q.include_ended = '1'; }
+    return this.get(`/api/platforms/${encodeURIComponent(platform)}/pending-summary`, q, {
+      timeoutMs: 45000, ...opts,
+    });
+  }
+
+  startAutoCompleteAll(platform, payload) {
+    return this.post(`/api/platforms/${encodeURIComponent(platform)}/auto-complete-all`, payload);
+  }
+
   startBatchSubmit(platform, payload) {
     return this.post(`/api/platforms/${encodeURIComponent(platform)}/batch-submit`, payload);
   }

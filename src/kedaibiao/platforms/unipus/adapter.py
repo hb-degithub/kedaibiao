@@ -556,7 +556,12 @@ class UnipusAdapter(PlatformAdapter):
         return data
 
     async def native_course_tree(
-        self, course: Course, *, with_state: bool = True, state_scope: str = "required"
+        self,
+        course: Course,
+        *,
+        with_state: bool = True,
+        state_scope: str = "required",
+        with_study_record: bool | None = None,
     ) -> dict[str, Any]:
         """教材树：单元 → 分组（+ 必修标记与完成状态）。控制台「刷课」页用。
 
@@ -672,8 +677,10 @@ class UnipusAdapter(PlatformAdapter):
                 self.log.info("读取成绩账本失败（不影响教材树）：%s", exc)
                 return {}
 
+        want_study_record = with_state if with_study_record is None else bool(with_study_record)
+
         async def _load_study_record() -> dict[str, Any]:
-            if not with_state:
+            if not want_study_record:
                 return {}
             try:
                 return await self._fetch_study_record(course, units)

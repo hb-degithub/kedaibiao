@@ -15,7 +15,7 @@ import {
   el, clear, append, btn, safeActionBtn, pill, statusDot, progressBar,
   card, emptyState, skeleton, field, kvList, renderTable, renderEnvelope,
   logView, renderLogsInto, toast, openDrawer, closeDrawer, createPlanEditor,
-} from './components.js?v=19';
+} from './components.js?v=23';
 
 /* ================================================================ 通用两步提交 */
 
@@ -356,6 +356,8 @@ export function openUnipusBrushDrawer({
   body.appendChild(treeHost);
 
   const minutesInput = el('input', 'input mono'); minutesInput.type = 'number'; minutesInput.value = '15'; minutesInput.min = '1'; minutesInput.max = '240';
+  const targetHoursInput = el('input', 'input mono'); targetHoursInput.type = 'number'; targetHoursInput.min = '0.1'; targetHoursInput.max = '48'; targetHoursInput.step = '0.5'; targetHoursInput.placeholder = '留空自动按门户考核方案';
+  let untilTarget = true;
   const strategySel = el('select', 'select');
   const optTask = el('option', '', '真实任务模式（推荐 · 计入本教材必修时长，1× 实时）');
   optTask.value = 'task';
@@ -620,16 +622,52 @@ export function openUnipusBrushDrawer({
   let closed = false;
   let treeCtrl = null;
   let minutesHintEl = null;
+  let goalBannerEl = null;
+  let targetHoursHintEl = null;
 
   function durationHintText() {
     const info = extractUnipusDuration(treeState.data, course);
     if (info && info.remainingSeconds > 0) {
-      return `建议单次 10 ~ 30 分钟；距目标还差约 ${Math.ceil(info.remainingSeconds / 60)} 分钟`;
+      return `建议单次 10 ~ 240 分钟；距目标还差约 ${Math.ceil(info.remainingSeconds / 60)} 分钟`;
     }
     if (info && info.remainingSeconds === 0 && info.targetHours) {
       return '当前已达到考核目标时长，无需继续刷取（仍可按需补充）';
     }
-    return '建议单次 10 ~ 30 分钟';
+    return '建议单次 10 ~ 240 分钟';
+  }
+
+  function updateGoalSummary() {
+    const info = extractUnipusDuration(treeState.data, course);
+    if (info && info.targetHours) {
+      targetHoursInput.placeholder = `自动读取：${info.targetHours} 小时（留空即用此目标）`;
+    } else {
+      targetHoursInput.placeholder = '留空自动按门户考核方案（未读到时请手填）';
+    }
+    if (!goalBannerEl) { return; }
+    if (treeState.loading && !treeState.data) {
+      goalBannerEl.className = 'alert';
+      goalBannerEl.textContent = '正在读取门户考核目标时长与已累计时长…将按真实任务模式每 60 分钟一轮自动续跑直至达标，不受 240 分钟单次上限限制。';
+      return;
+    }
+    if (info && info.targetHours) {
+      const scopeLabel = info.targetScope === 'book' ? '本教材考核要求' : '班级考核要求';
+      if (info.remainingSeconds > 0) {
+        goalBannerEl.className = 'alert';
+        goalBannerEl.textContent = `目标：${info.targetHours} 小时（${scopeLabel}）· 当前已累计 ${formatDurationZh(info.targetBaseSeconds)}，还差约 ${formatDurationZh(info.remainingSeconds, { compact: true })}。将按真实任务模式每 60 分钟一轮自动续跑、回读门户核验并自动刷新会话，刷满自动停止（随时可手动中断并结算）。`;
+      } else {
+        goalBannerEl.className = 'alert alert-ok';
+        goalBannerEl.textContent = `✓ 当前已达到考核目标时长（${info.targetHours} 小时，已累计 ${formatDurationZh(info.targetBaseSeconds)}）；如需继续补充，可在下方填自定义目标小时数或切换「指定单次时长」。`;
+      }
+      if (targetHoursHintEl) {
+        targetHoursHintEl.textContent = `已自动识别门户目标 ${info.targetHours} 小时；留空即可直接按门户目标刷满`;
+      }
+    } else {
+      goalBannerEl.className = 'alert alert-warn';
+      goalBannerEl.textContent = '暂未从门户考核方案读到该课程的自动目标小时数；请在下方填写「目标总时长（小时）」后再启动，或切换到「指定单次时长」。';
+      if (targetHoursHintEl) {
+        targetHoursHintEl.textContent = '请输入目标总时长（0.1 ~ 48 小时）';
+      }
+    }
   }
 
   function loadTree(scope = 'required') {
@@ -639,17 +677,20 @@ export function openUnipusBrushDrawer({
     currentScope = scope;
     treeState = { loading: true, data: treeState.data, error: '' };
     renderDurationCard();
+    updateGoalSummary();
     renderTreeHost();
     client.getCourseTree('unipus', course.id, scope, { signal: ctrl.signal }).then((tree) => {
       if (closed || treeCtrl !== ctrl) { return; }
       treeState = { loading: false, data: tree, error: '' };
       renderDurationCard();
       if (minutesHintEl) { minutesHintEl.textContent = durationHintText(); }
+      updateGoalSummary();
       renderTreeHost();
     }).catch((e) => {
       if (closed || treeCtrl !== ctrl || (e && e.kind === 'aborted')) { return; }
       treeState = { loading: false, data: treeState.data, error: (e && e.message) || '读取失败' };
       renderDurationCard();
+      updateGoalSummary();
       renderTreeHost();
     });
   }
@@ -659,24 +700,46 @@ export function openUnipusBrushDrawer({
     m2.classList.toggle('active', mode === 'duration');
     clear(formHost);
     minutesHintEl = null;
+    goalBannerEl = null;
+    targetHoursHintEl = null;
 
     if (mode === 'duration') {
       renderDurationCard();
       formHost.appendChild(durationCardHost);
-      const minutesField = field('本次刷取时长（分钟）', minutesInput, durationHintText());
-      minutesHintEl = minutesField.querySelector('.field-hint');
-      formHost.appendChild(minutesField);
-      formHost.appendChild(el(
-        'div',
-        'alert',
-        '默认走「真实任务模式（/unipusio/）」，自动分段计时本教材必修任务组，1× 实时计入「本教材已累计必修时长」；结束后自动回读门户核验实增秒数，随时可停止（会先发 stop 结算已挂时长）。',
-      ));
-      const durAdv = el('details', 'details-box');
-      durAdv.appendChild(el('summary', '', '高级：计时通道（默认真实任务模式）'));
-      const durInner = el('div', 'details-inner');
-      durInner.appendChild(field('计时协议', strategySel, '只有「真实任务模式」会真正增加本教材必修时长'));
-      durAdv.appendChild(durInner);
-      formHost.appendChild(durAdv);
+
+      const durSeg = el('div', 'segmented');
+      const dAuto = el('button', `seg-btn ${untilTarget ? 'active' : ''}`, '自动刷到目标为止（推荐）');
+      dAuto.type = 'button';
+      const dFixed = el('button', `seg-btn ${!untilTarget ? 'active' : ''}`, '指定单次时长');
+      dFixed.type = 'button';
+      dAuto.addEventListener('click', () => { untilTarget = true; paintMode(); });
+      dFixed.addEventListener('click', () => { untilTarget = false; paintMode(); });
+      append(durSeg, dAuto, dFixed);
+      formHost.appendChild(durSeg);
+
+      if (untilTarget) {
+        goalBannerEl = el('div', 'alert', '');
+        formHost.appendChild(goalBannerEl);
+        const thField = field('目标总时长（小时，留空自动按门户）', targetHoursInput, '留空自动读取门户考核目标；也可手动指定 0.1 ~ 48 小时');
+        targetHoursHintEl = thField.querySelector('.field-hint');
+        formHost.appendChild(thField);
+        updateGoalSummary();
+      } else {
+        const minutesField = field('本次刷取时长（分钟）', minutesInput, durationHintText());
+        minutesHintEl = minutesField.querySelector('.field-hint');
+        formHost.appendChild(minutesField);
+        formHost.appendChild(el(
+          'div',
+          'alert',
+          '默认走「真实任务模式（/unipusio/）」，自动分段计时本教材必修任务组，1× 实时计入「本教材已累计必修时长」；结束后自动回读门户核验实增秒数，随时可停止（会先发 stop 结算已挂时长）。',
+        ));
+        const durAdv = el('details', 'details-box');
+        durAdv.appendChild(el('summary', '', '高级：计时通道（默认真实任务模式）'));
+        const durInner = el('div', 'details-inner');
+        durInner.appendChild(field('计时协议', strategySel, '只有「真实任务模式」会真正增加本教材必修时长'));
+        durAdv.appendChild(durInner);
+        formHost.appendChild(durAdv);
+      }
       renderTreeHost();
       return;
     }
@@ -723,24 +786,35 @@ export function openUnipusBrushDrawer({
 
   async function fire(confirm) {
     try {
+      const isUntilTarget = mode === 'duration' && untilTarget;
+      const customTargetVal = String(targetHoursInput.value || '').trim();
       const job = await client.startBrush('unipus', {
         course: course.id,
         mode,
         confirm,
-        minutes: Number(minutesInput.value) || 15,
+        minutes: isUntilTarget ? 60 : (Number(minutesInput.value) || 15),
         submit_pending: mode === 'submit',
         only_required: onlyReqCb.checked,
         max_groups: Number(maxGroupsInput.value) || 60,
         rooms: 6,
         interval: 20,
-        duration_strategy: strategySel.value || 'task',
+        duration_strategy: isUntilTarget ? 'task' : (strategySel.value || 'task'),
+        until_target: isUntilTarget,
+        ...(isUntilTarget && customTargetVal ? { target_hours: Number(customTargetVal) } : {}),
         llm_subjective: llmSubjCb.checked,
         subjective_placeholder: placeholderCb.checked ? '[已提交]' : '',
         resubmit_incomplete: resubmitCb.checked,
         ...(account && account.id ? { account_id: account.id } : {}),
       });
       trackJob(job);
-      toast(confirm ? `已开始${acctDisplay ? `（${acctDisplay}）` : ''}刷课/刷时长任务` : '已启动干跑预览', 'ok');
+      toast(
+        confirm
+          ? (isUntilTarget
+            ? `已启动${acctDisplay ? `（${acctDisplay}）` : ''}自动刷满目标时长（达标即停）`
+            : `已开始${acctDisplay ? `（${acctDisplay}）` : ''}刷课/刷时长任务`)
+          : '已启动干跑预览',
+        'ok',
+      );
       openJobLog(job);
     } catch (e) {
       toast((e && e.message) || '启动刷课失败', 'danger');
@@ -769,6 +843,280 @@ export function openUnipusBrushDrawer({
       if (treeCtrl) { try { treeCtrl.abort(); } catch { /* ignore */ } treeCtrl = null; }
     },
   });
+}
+
+/* ================================================================ U校园：一键统计未完成 & 一键全清 */
+
+export function openUnipusAccountPendingDrawer({
+  client,
+  platLabel = 'U校园 AI 版 (Unipus)',
+  account = null,
+  itestAccounts = null,
+  llm = null,
+  trackJob,
+  openJobLog,
+  onOpenItest = null,
+}) {
+  const acctDisplay = account ? (account.label || account.username || `账号 #${account.id}`) : '当前账号';
+  const llmReady = !!(llm && llm.enabled);
+  const llmModelName = llm && llm.model ? String(llm.model) : '';
+
+  let closed = false;
+  let loadCtrl = null;
+  let includeEnded = false;
+  let summaryData = null;
+  let selectedIds = new Set();
+
+  const body = el('div', 'stack-md');
+  const statusHost = el('div', 'stack-sm');
+  const coursesHost = el('div', 'stack-sm');
+  const examsHost = el('div', 'stack-sm');
+
+  const doTasksCb = el('input'); doTasksCb.type = 'checkbox'; doTasksCb.checked = true;
+  const doDurCb = el('input'); doDurCb.type = 'checkbox'; doDurCb.checked = true;
+  const llmCb = el('input'); llmCb.type = 'checkbox'; llmCb.checked = llmReady;
+  const incEndedCb = el('input'); incEndedCb.type = 'checkbox'; incEndedCb.checked = false;
+
+  const optsWrap = el('div', 'stack-sm');
+  const optChips = el('div', 'row');
+  const tChip = el('label', 'toggle-chip active');
+  append(tChip, doTasksCb, el('span', '', '自动清完未完成必修任务点'));
+  doTasksCb.onchange = () => tChip.classList.toggle('active', doTasksCb.checked);
+
+  const dChip = el('label', 'toggle-chip active');
+  append(dChip, doDurCb, el('span', '', '自动逐本刷满考核目标时长'));
+  doDurCb.onchange = () => dChip.classList.toggle('active', doDurCb.checked);
+
+  const lChip = el('label', `toggle-chip ${llmCb.checked ? 'active' : ''}`);
+  append(
+    lChip,
+    llmCb,
+    el('span', '', llmReady
+      ? `主观题用大模型作答（${llmModelName || '已配置'}）`
+      : '主观题用大模型作答（未配置）'),
+  );
+  llmCb.onchange = () => lChip.classList.toggle('active', llmCb.checked);
+  append(optChips, tChip, dChip, lChip);
+  optsWrap.appendChild(optChips);
+  optsWrap.appendChild(el(
+    'div',
+    'alert',
+    '同账号不同教材将自动按序清完（先提交所有选中教材的未完成必修任务点，再逐本 1× 实时刷满目标时长，避免同账号并发限流与时长摊薄）；切换其他账号可独立并发跑另一套全清队列。',
+  ));
+
+  append(body, statusHost, coursesHost, examsHost, card('一键全清执行策略', optsWrap));
+
+  function renderSummary() {
+    clear(statusHost);
+    clear(coursesHost);
+    clear(examsHost);
+    if (!summaryData) { return; }
+
+    const tot = summaryData.totals || {};
+    const statRow = el('div', 'row');
+    statRow.appendChild(pill(
+      `待补任务点 ${tot.pending_tasks || 0} 组（${tot.courses_with_pending_tasks || 0} 门）`,
+      tot.pending_tasks ? 'warn' : 'ok',
+    ));
+    statRow.appendChild(pill(
+      tot.remaining_duration_seconds
+        ? `待补时长 ${formatDurationZh(tot.remaining_duration_seconds, { compact: true })}（${tot.courses_with_pending_duration || 0} 门）`
+        : '考核时长已达标',
+      tot.remaining_duration_seconds ? 'accent' : 'ok',
+    ));
+    const curUsername = String(summaryData.account_username || account?.username || '').trim().toLowerCase();
+    const matchedItestAcct = Array.isArray(itestAccounts)
+      ? (curUsername
+        ? (itestAccounts.find((a) => a.is_active && String(a.username || '').trim().toLowerCase() === curUsername)
+          || itestAccounts.find((a) => String(a.username || '').trim().toLowerCase() === curUsername)
+          || null)
+        : null)
+      : null;
+    const examsMatched = summaryData.itest_account_matched === false
+      ? false
+      : (Array.isArray(itestAccounts) ? Boolean(matchedItestAcct) : true);
+    const matchedItestId = summaryData.itest_account_id || (matchedItestAcct ? matchedItestAcct.id : null);
+    const exams = examsMatched ? (summaryData.exams || []) : [];
+    const pendingExamsCount = examsMatched ? (tot.pending_exams || exams.length || 0) : 0;
+    if (pendingExamsCount) {
+      statRow.appendChild(pill(`门户待办考试 ${pendingExamsCount} 场`, 'warn'));
+    }
+    const refreshBtn = btn('重新扫描', 'btn-ghost btn-sm', () => loadSummary());
+    const endedChip = el('label', `toggle-chip ${incEndedCb.checked ? 'active' : ''}`);
+    append(endedChip, incEndedCb, el('span', '', `显示已结课历史学期 (${tot.ended_courses || 0})`));
+    incEndedCb.onchange = () => {
+      includeEnded = incEndedCb.checked;
+      endedChip.classList.toggle('active', includeEnded);
+      loadSummary();
+    };
+    const topBox = el('div', 'stack-sm');
+    topBox.appendChild(statRow);
+    topBox.appendChild(el(
+      'div',
+      'small muted',
+      `本账号共 ${tot.courses_total || 0} 门教材（本学期活跃 ${tot.active_courses || 0} 门；已累计必修时长 ${formatDurationZh(tot.current_duration_seconds || 0, { compact: true })} / 总目标 ${formatDurationZh(tot.target_duration_seconds || 0, { compact: true })}）。`,
+    ));
+    topBox.appendChild(endedChip);
+    statusHost.appendChild(card('账号未完成总览', topBox, { aside: refreshBtn }));
+
+    const allCourses = summaryData.courses || [];
+    const visibleCourses = includeEnded ? allCourses : allCourses.filter((c) => !c.ended);
+    const listWrap = el('div', 'stack-xs');
+    if (!visibleCourses.length) {
+      listWrap.appendChild(emptyState('✓', '没有待处理教材', '当前账号活跃课程均已完成。'));
+    } else {
+      for (const c of visibleCourses) {
+        const cid = String(c.course_id);
+        const row = el('div', 'tree-group');
+        const cb = el('input');
+        cb.type = 'checkbox';
+        cb.checked = selectedIds.has(cid);
+        cb.disabled = !c.activated;
+        cb.onchange = () => {
+          if (cb.checked) { selectedIds.add(cid); } else { selectedIds.delete(cid); }
+        };
+
+        const infoBox = el('div', 'stack-xs');
+        infoBox.appendChild(el('div', '', c.name || cid));
+        const subMeta = el('div', 'row');
+        if (!c.activated) {
+          subMeta.appendChild(pill('未激活', 'danger'));
+        }
+        if (c.ended) {
+          subMeta.appendChild(pill('已结课', ''));
+        }
+        if (c.total_points > 0) {
+          subMeta.appendChild(pill(
+            c.pending_tasks > 0
+              ? `任务 ${c.finish_points}/${c.total_points}（差 ${c.pending_tasks} 组）`
+              : `任务 ${c.finish_points}/${c.total_points} 已满`,
+            c.pending_tasks > 0 ? 'warn' : 'ok',
+          ));
+        }
+        if (c.target_hours) {
+          subMeta.appendChild(pill(
+            c.remaining_seconds > 0
+              ? `时长 ${formatDurationZh(c.current_seconds, { compact: true })} / ${c.target_hours}h（差 ${formatDurationZh(c.remaining_seconds, { compact: true })}）`
+              : `时长已满 ${c.target_hours}h`,
+            c.remaining_seconds > 0 ? 'accent' : 'ok',
+          ));
+        } else if (c.current_seconds > 0) {
+          subMeta.appendChild(pill(`已学 ${formatDurationZh(c.current_seconds, { compact: true })}`));
+        }
+        infoBox.appendChild(subMeta);
+
+        const leftWrap = el('label', 'row');
+        append(leftWrap, cb, infoBox);
+        row.appendChild(leftWrap);
+        listWrap.appendChild(row);
+      }
+    }
+    const selAllBtn = btn('全选未完成', 'btn-ghost btn-sm', () => {
+      selectedIds = new Set(visibleCourses.filter((c) => c.needs_action && c.activated).map((c) => String(c.course_id)));
+      renderSummary();
+    });
+    coursesHost.appendChild(card(`涉及教材清单（${visibleCourses.length} 门）`, listWrap, { aside: selAllBtn }));
+
+    if (exams.length) {
+      const exList = el('div', 'stack-xs');
+      for (const ex of exams) {
+        const exRow = el('div', 'row-between');
+        const exInfo = el('div', '');
+        exInfo.appendChild(el('div', '', ex.name || `考试 ${ex.exam_id || ''}`));
+        exInfo.appendChild(el('div', 'small muted mono', `截止：${ex.end_at || '—'} · 本体在 iTEST`));
+        exRow.appendChild(exInfo);
+        if (typeof onOpenItest === 'function') {
+          exRow.appendChild(btn('去 iTEST 处理', 'btn-soft btn-sm', () => {
+            closeDrawer();
+            onOpenItest(matchedItestId);
+          }));
+        }
+        exList.appendChild(exRow);
+      }
+      examsHost.appendChild(card(`门户待办考试（${exams.length} 场 · 需在 iTEST 确认交卷）`, exList));
+    }
+  }
+
+  function loadSummary() {
+    if (loadCtrl) { try { loadCtrl.abort(); } catch { /* ignore */ } }
+    const ctrl = new AbortController();
+    loadCtrl = ctrl;
+    clear(statusHost);
+    clear(coursesHost);
+    clear(examsHost);
+    statusHost.appendChild(card('正在统计该账号全部未完成项…', skeleton(4)));
+    client.getPendingSummary(
+      'unipus',
+      { accountId: account && account.id ? account.id : null, includeEnded },
+      { signal: ctrl.signal },
+    ).then((res) => {
+      if (closed || loadCtrl !== ctrl) { return; }
+      summaryData = res;
+      selectedIds = new Set(
+        (res.courses || [])
+          .filter((c) => c.needs_action && c.activated)
+          .map((c) => String(c.course_id)),
+      );
+      renderSummary();
+    }).catch((e) => {
+      if (closed || loadCtrl !== ctrl || (e && e.kind === 'aborted')) { return; }
+      clear(statusHost);
+      statusHost.appendChild(card('统计失败', el('div', 'alert alert-danger', (e && e.message) || '读取失败'), {
+        aside: btn('重试', 'btn-sm', () => loadSummary()),
+      }));
+    });
+  }
+
+  async function fire(confirm) {
+    const courseIds = Array.from(selectedIds);
+    if (!doTasksCb.checked && !doDurCb.checked) {
+      toast('请至少勾选「任务点」或「目标时长」之一', 'danger');
+      return;
+    }
+    if (summaryData && !courseIds.length) {
+      toast('当前没有选中的未完成教材', 'danger');
+      return;
+    }
+    try {
+      const job = await client.startAutoCompleteAll('unipus', {
+        courses: courseIds.length ? courseIds : undefined,
+        do_tasks: doTasksCb.checked,
+        do_duration: doDurCb.checked,
+        confirm,
+        only_required: true,
+        llm_subjective: llmCb.checked,
+        include_ended: includeEnded,
+        ...(account && account.id ? { account_id: account.id } : {}),
+      });
+      trackJob(job);
+      toast(confirm ? `已启动「${acctDisplay}」一键全清任务` : '已启动一键全清干跑预览', 'ok');
+      openJobLog(job);
+    } catch (e) {
+      toast((e && e.message) || '启动一键全清失败', 'danger');
+    }
+  }
+
+  const dryBtn = btn('先预览全清计划（干跑）', 'btn-soft btn-sm', async () => {
+    dryBtn.disabled = true;
+    dryBtn.textContent = '启动预览中…';
+    try { await fire(false); } finally { dryBtn.disabled = false; dryBtn.textContent = '先预览全清计划（干跑）'; }
+  });
+  const foot = el('div', 'row-between btn-block');
+  foot.appendChild(dryBtn);
+  foot.appendChild(safeActionBtn('一键全部完成', '确认一键全清', 'btn-primary btn-sm', () => fire(true)));
+
+  openDrawer({
+    eyebrow: `${platLabel} · 全账号未完成汇总`,
+    title: '一键统计未完成 & 一键全清',
+    sub: `目标账号：${acctDisplay} · 后台按序清完，切页或切号不中断`,
+    body,
+    foot,
+    onClose: () => {
+      closed = true;
+      if (loadCtrl) { try { loadCtrl.abort(); } catch { /* ignore */ } loadCtrl = null; }
+    },
+  });
+  loadSummary();
 }
 
 /* ================================================================ 一键全部提交 */

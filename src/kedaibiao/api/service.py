@@ -5197,6 +5197,9 @@ class ConsoleService:
         rooms: int = 6,
         mode: str = "",
         duration_strategy: str = "task",
+        until_target: bool = False,
+        target_hours: float | None = None,
+        round_minutes: float | None = None,
         viewer: Viewer | None = None,
         account_id: int | None = None,
     ) -> dict[str, Any]:
@@ -5206,6 +5209,11 @@ class ConsoleService:
         - ``"task"``（默认）：真实任务模式（``/unipusio/`` + ``start/stop`` + 真实 ``micro``），
           1× 实时**真正计入本教材必修时长**，结束后自动回读门户核验入账；
         - ``"pool"``：旧版房间池（``/unipusiopoint/`` + ``kick-v2``），账号级打点，不计入单本教材必修时长。
+
+        ``until_target=True``（自动刷满目标模式）：
+        - 自动读取门户考核方案中本教材（或班级）的目标小时数（亦可通过 ``target_hours`` 手动指定），
+          不受单次 240 分钟限制，按 ``round_minutes``（默认 60 分钟）分轮串行挂真实任务时长，
+          每轮结束回读门户学习记录并校验登录态，刷满目标自动停止，随时可人工中断。
 
         支持多账号并发：按 ``(平台, 账号)`` 隔离互斥锁，不同账号可同时挂时长/刷课；
         ``account_id`` 可显式指定目标账号，留空则使用当前活跃账号。
@@ -5221,18 +5229,6 @@ class ConsoleService:
                 f"{getattr(cls, 'display_name', scope)} 没有原生刷课链路",
                 kind="not_supported", status=501,
             )
-        try:
-            minutes = float(minutes)
-        except (TypeError, ValueError) as exc:
-            raise ConsoleError("minutes 必须是数字", kind="bad_request", status=400) from exc
-        if not (0.5 <= minutes <= 240):
-            raise ConsoleError("minutes 要在 0.5~240 之间", kind="bad_request", status=400)
-        interval = max(5.0, min(float(interval or 20.0), 120.0))
-        try:
-            max_groups = int(max_groups or 60)
-        except (TypeError, ValueError):
-            max_groups = 60
-        max_groups = max(1, min(max_groups, 500))
         mode = str(mode or "").strip().lower()
         if mode and mode not in ("submit", "duration", "both"):
             raise ConsoleError("mode 只能是 submit / duration / both", kind="bad_request", status=400)
@@ -5245,6 +5241,49 @@ class ConsoleService:
             )
         submit_pending = mode in ("submit", "both")
         do_duration = mode in ("duration", "both")
+        until_target = bool(until_target)
+        target_hours_val: float | None = None
+        if target_hours is not None and str(target_hours).strip() != "":
+            try:
+                target_hours_val = float(target_hours)
+            except (TypeError, ValueError) as exc:
+                raise ConsoleError("target_hours 必须是数字", kind="bad_request", status=400) from exc
+            if not (0.05 <= target_hours_val <= 48.0):
+                raise ConsoleError("target_hours 要在 0.05~48 小时之间", kind="bad_request", status=400)
+
+        round_min_val = 60.0
+        if round_minutes is not None and str(round_minutes).strip() != "":
+            try:
+                round_min_val = float(round_minutes)
+            except (TypeError, ValueError) as exc:
+                raise ConsoleError("round_minutes 必须是数字", kind="bad_request", status=400) from exc
+        round_min_val = max(0.5, min(round_min_val, 120.0))
+
+        if until_target:
+            if not do_duration:
+                raise ConsoleError(
+                    "自动刷满目标时长仅支持 duration / both 模式",
+                    kind="bad_request", status=400,
+                )
+            if duration_strategy != "task":
+                raise ConsoleError(
+                    "自动刷到目标时长必须使用真实任务模式（旧版房间池不计入本教材必修时长）",
+                    kind="bad_request", status=400,
+                )
+            minutes = round_min_val
+        else:
+            try:
+                minutes = float(minutes)
+            except (TypeError, ValueError) as exc:
+                raise ConsoleError("minutes 必须是数字", kind="bad_request", status=400) from exc
+            if not (0.5 <= minutes <= 240):
+                raise ConsoleError("minutes 要在 0.5~240 之间", kind="bad_request", status=400)
+        interval = max(5.0, min(float(interval or 20.0), 120.0))
+        try:
+            max_groups = int(max_groups or 60)
+        except (TypeError, ValueError):
+            max_groups = 60
+        max_groups = max(1, min(max_groups, 500))
         llm_enabled_now = bool(self.llm_status().get("enabled"))
         use_llm_subjective = (
             llm_enabled_now if llm_subjective is None else bool(llm_subjective)
@@ -5258,11 +5297,19 @@ class ConsoleService:
         with self._lock:
             self._seq += 1
             job_id = f"r-{self._seq}"
-            mode_title = {
-                "duration": f"U校园刷时长（{minutes:g} 分钟）",
-                "submit": "U校园刷课提交",
-                "both": f"U校园刷课与刷时长（{minutes:g} 分钟）",
-            }.get(mode, "U校园刷课")
+            target_tag = f"（目标 {target_hours_val:g} 小时）" if target_hours_val else ""
+            if until_target:
+                mode_title = (
+                    f"U校园刷课并自动刷满目标时长{target_tag}"
+                    if mode == "both"
+                    else f"U校园自动刷满目标时长{target_tag}"
+                )
+            else:
+                mode_title = {
+                    "duration": f"U校园刷时长（{minutes:g} 分钟）",
+                    "submit": "U校园刷课提交",
+                    "both": f"U校园刷课与刷时长（{minutes:g} 分钟）",
+                }.get(mode, "U校园刷课")
             if not confirm:
                 mode_title += " · 预览"
             is_pool = duration_strategy == "pool"
@@ -5272,6 +5319,8 @@ class ConsoleService:
                 "course": course, "minutes": minutes, "confirm": bool(confirm),
                 "submit_pending": bool(submit_pending), "only_required": bool(only_required),
                 "llm_subjective": use_llm_subjective,
+                "until_target": until_target,
+                "target_hours": target_hours_val,
                 "mode": mode, "duration_strategy": duration_strategy,
                 "max_groups": max_groups,
                 "status": "running", "progress": 0, "started_at": _now(), "finished_at": None,
@@ -5279,6 +5328,11 @@ class ConsoleService:
                 "counts": {
                     "submitted": 0, "skipped": 0, "failed": 0,
                     "duration_strategy": duration_strategy,
+                    "until_target": until_target,
+                    "round": 0, "rounds_total_est": 0,
+                    "baseline_seconds": 0, "current_seconds": 0,
+                    "target_seconds": int(round(target_hours_val * 3600)) if target_hours_val else 0,
+                    "remaining_seconds": 0,
                     "targets": int(max(2, min(int(rooms or 6), 60))) if (do_duration and is_pool) else 0,
                     "targets_done": 0,
                     "rooms": int(max(2, min(int(rooms or 6), 60))) if (do_duration and is_pool) else 0,
@@ -5286,7 +5340,7 @@ class ConsoleService:
                     "timed_seconds": 0, "verified_seconds": 0,
                     "credited_seconds": 0, "r_set": 0,
                     "elapsed_seconds": 0,
-                    "total_seconds": int(round(minutes * 60)) if do_duration else 0,
+                    "total_seconds": int(round(minutes * 60)) if (do_duration and not until_target) else 0,
                 },
                 "owner_id": owner_id,
                 **acct_meta,
@@ -5304,12 +5358,14 @@ class ConsoleService:
             job_id, "info",
             f"$ {mode_title}（{'真跑' if confirm else '干跑'}；课程 {course}；"
             + (f"主观题={subj_desc}；" if submit_pending else "")
+            + (f"自动续跑每轮≤{round_min_val:g}分钟；" if until_target else "")
             + f"计时模式={'真实任务模式' if duration_strategy == 'task' else '旧版房间池'}）",
         )
         self._plog(
             scope, "info",
-            f"$ 刷课 {job_id}（{'真跑' if confirm else '干跑'}；{minutes:g} 分钟；"
-            f"course={course}；提交未完成={submit_pending}；"
+            f"$ 刷课 {job_id}（{'真跑' if confirm else '干跑'}；"
+            + (f"自动刷满目标{target_tag}" if until_target else f"{minutes:g} 分钟")
+            + f"；course={course}；提交未完成={submit_pending}；"
             f"llm_subjective={use_llm_subjective}；strategy={duration_strategy}）",
         )
         threading.Thread(
@@ -5318,10 +5374,149 @@ class ConsoleService:
                   bool(only_required), interval, owner_id, cookie_file, creds,
                   do_duration, mode, max_groups, str(subjective_placeholder or ""),
                   use_llm_subjective, bool(resubmit_incomplete),
-                  max(2, min(int(rooms or 6), 60)), duration_strategy),
+                  max(2, min(int(rooms or 6), 60)), duration_strategy,
+                  until_target, target_hours_val, round_min_val),
             name=f"kedaibiao-brush-{job_id}", daemon=True,
         ).start()
         return _jsonable(job)
+
+    @classmethod
+    def _extract_unipus_duration_goal(
+        cls,
+        tree: dict[str, Any] | None,
+        *,
+        course_name: str = "",
+        target_hours_override: float | None = None,
+    ) -> dict[str, Any]:
+        """从教材树（``study_record`` + ``grade``）解析当前已累计必修时长与目标时长。
+
+        与前端 ``extractUnipusDuration`` 保持同一套口径：
+        - 当前时长优先取近实时 ``study_record.required_seconds`` → ``summary_seconds``
+          → 成绩账本 ``grade.items`` 匹配到的本教材时长 → 班级总时长；
+        - 目标时长优先取调用方显式 ``target_hours_override`` → 考核方案 ``detailConfig``
+          中本教材的 ``maxHours``（按完整 ``instance_id`` 或 ``+<slug>+<ver>`` 后缀匹配）
+          → 考核方案班级总 ``maxHours``。
+        """
+        tree = tree if isinstance(tree, dict) else {}
+        full_name = str(tree.get("course") or course_name or "").strip()
+        dot_idx = full_name.rfind("·")
+        book_title = (full_name[dot_idx + 1 :] if dot_idx >= 0 else full_name).strip()
+
+        grade = tree.get("grade") if isinstance(tree.get("grade"), dict) else {}
+        dur_item: dict[str, Any] | None = None
+        for item in grade.get("items") or []:
+            if isinstance(item, dict) and "时长" in str(item.get("name") or ""):
+                dur_item = item
+                break
+
+        class_total_sec: float | None = None
+        book_ledger_sec: float | None = None
+        if dur_item is not None:
+            parsed_cls = cls._parse_hms_seconds(dur_item.get("finish_process"))
+            if parsed_cls is not None:
+                class_total_sec = float(parsed_cls)
+            books = [b for b in (dur_item.get("books") or []) if isinstance(b, dict)]
+            matched = None
+            for b in books:
+                bname = str(b.get("name") or "").strip()
+                if bname and book_title and bname == book_title:
+                    matched = b
+                    break
+            if matched is None:
+                for b in books:
+                    bname = str(b.get("name") or "").strip()
+                    if bname and book_title and (book_title in bname or bname in book_title):
+                        matched = b
+                        break
+            if matched is None and len(books) == 1:
+                matched = books[0]
+            if matched is not None:
+                parsed_book = cls._parse_hms_seconds(matched.get("duration"))
+                if parsed_book is not None:
+                    book_ledger_sec = float(parsed_book)
+
+        def _find_plan_cfg(node: Any) -> dict[str, Any] | None:
+            if not isinstance(node, dict):
+                return None
+            name = str(node.get("name") or "")
+            if ("时长" in name or node.get("item") == 30) and isinstance(node.get("config"), dict):
+                return node["config"]
+            for child in node.get("children") or []:
+                found = _find_plan_cfg(child)
+                if found is not None:
+                    return found
+            return None
+
+        plan_cfg = _find_plan_cfg(grade.get("plan"))
+        class_max_hours: float | None = None
+        book_max_hours: float | None = None
+        if isinstance(plan_cfg, dict):
+            try:
+                cm = float(plan_cfg.get("maxHours") or 0)
+                if cm > 0:
+                    class_max_hours = cm
+            except (TypeError, ValueError):
+                pass
+            detail_cfg = plan_cfg.get("detailConfig")
+            inst = str(tree.get("instance_id") or "").strip()
+            if isinstance(detail_cfg, dict) and inst:
+                entry = detail_cfg.get(inst)
+                if entry is None and "+" in inst:
+                    suffix = inst[inst.index("+") :]
+                    for key, val in detail_cfg.items():
+                        if str(key).endswith(suffix):
+                            entry = val
+                            break
+                if isinstance(entry, dict):
+                    try:
+                        bm = float(entry.get("maxHours") or 0)
+                        if bm > 0:
+                            book_max_hours = bm
+                    except (TypeError, ValueError):
+                        pass
+
+        sr = tree.get("study_record") if isinstance(tree.get("study_record"), dict) else {}
+        current_sec = 0.0
+        source_label = "初始基线"
+        realtime = bool(sr.get("realtime"))
+        if isinstance(sr.get("required_seconds"), (int, float)):
+            current_sec = max(0.0, float(sr["required_seconds"]))
+            source_label = "学习记录（近实时）" if realtime else "学习记录汇总"
+        elif isinstance(sr.get("summary_seconds"), (int, float)):
+            current_sec = max(0.0, float(sr["summary_seconds"]))
+            source_label = "学习记录汇总"
+        elif book_ledger_sec is not None:
+            current_sec = max(0.0, book_ledger_sec)
+            source_label = "成绩账本"
+        elif class_total_sec is not None:
+            current_sec = max(0.0, class_total_sec)
+            source_label = "班级成绩账本"
+
+        target_hours: float | None = None
+        scope = ""
+        if target_hours_override is not None and target_hours_override > 0:
+            target_hours = float(target_hours_override)
+            scope = "custom"
+        elif book_max_hours is not None:
+            target_hours = book_max_hours
+            scope = "book"
+        elif class_max_hours is not None:
+            target_hours = class_max_hours
+            scope = "class"
+            if book_ledger_sec is None and not isinstance(sr.get("required_seconds"), (int, float)) and class_total_sec is not None:
+                current_sec = max(0.0, class_total_sec)
+
+        target_sec = float(target_hours * 3600.0) if target_hours is not None else None
+        remaining_sec = max(0.0, target_sec - current_sec) if target_sec is not None else None
+        return {
+            "current_seconds": current_sec,
+            "target_hours": target_hours,
+            "target_seconds": target_sec,
+            "remaining_seconds": remaining_sec,
+            "scope": scope,
+            "source_label": source_label,
+            "realtime": realtime,
+        }
 
     @staticmethod
     def _missing_subjective_rows(plan: dict[str, Any] | None) -> list[dict[str, Any]]:
@@ -5476,7 +5671,11 @@ class ConsoleService:
         resubmit_incomplete: bool = False,
         rooms: int = 6,
         duration_strategy: str = "task",
+        until_target: bool = False,
+        target_hours: float | None = None,
+        round_minutes: float = 60.0,
     ) -> None:
+        import math
         from kedaibiao.platforms.unipus import duration as duration_mod
 
         runtime = None
@@ -5485,6 +5684,11 @@ class ConsoleService:
         counts: dict[str, Any] = {
             "submitted": 0, "skipped": 0, "failed": 0,
             "duration_strategy": duration_strategy,
+            "until_target": bool(until_target),
+            "round": 0, "rounds_total_est": 0,
+            "baseline_seconds": 0, "current_seconds": 0,
+            "target_seconds": int(round(target_hours * 3600)) if target_hours else 0,
+            "remaining_seconds": 0,
             "targets": int(rooms) if (do_duration and is_pool) else 0,
             "targets_done": 0,
             "rooms": int(rooms) if (do_duration and is_pool) else 0,
@@ -5492,13 +5696,19 @@ class ConsoleService:
             "timed_seconds": 0, "verified_seconds": 0,
             "credited_seconds": 0, "r_set": 0,
             "elapsed_seconds": 0,
-            "total_seconds": int(round(minutes * 60)) if do_duration else 0,
+            "total_seconds": int(round(minutes * 60)) if (do_duration and not until_target) else 0,
         }
 
         def _fmt_mmss(sec: float) -> str:
             s = max(0, int(round(sec)))
             m, rem = divmod(s, 60)
             return f"{m:02d}:{rem:02d}"
+
+        def _fmt_hms(sec: float) -> str:
+            s = max(0, int(round(sec)))
+            h, rem = divmod(s, 3600)
+            m, rem_s = divmod(rem, 60)
+            return f"{h:02d}:{m:02d}:{rem_s:02d}"
 
         try:
             self._job_update(job_id, progress=3, summary="正在恢复登录会话…")
@@ -5525,11 +5735,19 @@ class ConsoleService:
                     break
             if course is None:
                 raise RuntimeError(f"找不到课程 {course_id}")
-            mode_prefix = {
-                "duration": f"U校园刷时长（{minutes:g} 分钟）",
-                "submit": "U校园刷课提交",
-                "both": f"U校园刷课与刷时长（{minutes:g} 分钟）",
-            }.get(mode, "U校园刷课")
+            if until_target:
+                t_tag = f"（目标 {target_hours:g} 小时）" if target_hours else ""
+                mode_prefix = (
+                    f"U校园刷课并自动刷满目标时长{t_tag}"
+                    if mode == "both"
+                    else f"U校园自动刷满目标时长{t_tag}"
+                )
+            else:
+                mode_prefix = {
+                    "duration": f"U校园刷时长（{minutes:g} 分钟）",
+                    "submit": "U校园刷课提交",
+                    "both": f"U校园刷课与刷时长（{minutes:g} 分钟）",
+                }.get(mode, "U校园刷课")
             if not confirm:
                 mode_prefix += " · 预览"
             self._job_update(job_id, title=f"{mode_prefix} · {course.name}")
@@ -5733,7 +5951,12 @@ class ConsoleService:
                         elif rate_limited >= 2:
                             aborted = True
             else:
-                if duration_strategy == "task":
+                if until_target:
+                    self._job_log(
+                        job_id, "info",
+                        f"· 自动刷满目标模式（真实任务模式）：正在读取门户考核目标与当前已累计时长，每轮≤{round_minutes:g} 分钟自动续跑直至达标",
+                    )
+                elif duration_strategy == "task":
                     self._job_log(
                         job_id, "info",
                         "· 纯刷时长（真实任务模式）：快速读取教材必修目录与 micro，将按 1× 实时计入本教材必修时长",
@@ -5764,7 +5987,449 @@ class ConsoleService:
             base_pct = 50 if submit_pending else 0
             span_pct = 46 if submit_pending else 96
 
-            if duration_strategy == "task":
+            if duration_strategy == "task" and until_target:
+                # 自动刷满目标时长模式：按真实门户目标时长分轮挂真实任务计时，
+                # 每轮回读门户 study_record 校准真实累计秒数，自动续跑直至达标。
+                from kedaibiao.api import actions as api_actions
+
+                self._job_update(
+                    job_id,
+                    progress=max(base_pct + 4, 6),
+                    summary="正在读取门户考核目标时长与当前已累计必修时长…",
+                )
+                if tree is None or not (tree.get("study_record") or tree.get("grade")):
+                    try:
+                        tree = asyncio.run(
+                            adapter.native_course_tree(
+                                course, with_state=False, with_study_record=True
+                            )
+                        )
+                    except TypeError:
+                        tree = asyncio.run(adapter.native_course_tree(course, with_state=False))
+
+                instance_id = str((tree or {}).get("instance_id") or "")
+                page_base = str((tree or {}).get("page_base") or "")
+                if not instance_id or not page_base:
+                    raise RuntimeError(
+                        "读不到本教材真实任务页地址（缺 instance_id / page_base），"
+                        "无法启动自动刷满目标时长；请确认教材已激活"
+                    )
+
+                goal = self._extract_unipus_duration_goal(
+                    tree, course_name=course.name, target_hours_override=target_hours
+                )
+                if goal["target_seconds"] is None or goal["target_seconds"] <= 0:
+                    raise RuntimeError(
+                        "未从门户考核方案读到该教材的目标时长，请在刷时长面板手动填写「目标总时长（小时）」后再启动"
+                    )
+
+                target_sec = float(goal["target_seconds"])
+                target_h_disp = float(goal["target_hours"])
+                baseline_sec = float(goal["current_seconds"])
+                current_sec = baseline_sec
+                remaining_sec = max(0.0, target_sec - current_sec)
+                scope_zh = {
+                    "custom": "自定义目标",
+                    "book": "本教材考核要求",
+                    "class": "班级考核要求",
+                }.get(goal["scope"], "考核目标")
+
+                round_cap_sec = max(30.0, float(round_minutes) * 60.0)
+                est_rounds = int(math.ceil(remaining_sec / round_cap_sec)) if remaining_sec > 0 else 0
+                counts["until_target"] = True
+                counts["baseline_seconds"] = int(round(baseline_sec))
+                counts["current_seconds"] = int(round(current_sec))
+                counts["target_seconds"] = int(round(target_sec))
+                counts["remaining_seconds"] = int(round(remaining_sec))
+                counts["rounds_total_est"] = est_rounds
+                counts["total_seconds"] = int(round(remaining_sec))
+
+                self._job_update(
+                    job_id,
+                    title=(
+                        f"{'U校园刷课并自动刷满目标时长' if mode == 'both' else 'U校园自动刷满目标时长'}"
+                        f"（目标 {target_h_disp:g} 小时）"
+                        + (" · 预览" if not confirm else "")
+                        + f" · {course.name}"
+                    ),
+                    counts=dict(counts),
+                )
+                self._job_log(
+                    job_id, "info",
+                    f"· 目标时长：{target_h_disp:g} 小时（{scope_zh}）；"
+                    f"当前已累计 {_fmt_hms(current_sec)}（来源：{goal['source_label']}），"
+                    f"还差 {_fmt_hms(remaining_sec)}（约 {int(math.ceil(remaining_sec / 60.0))} 分钟）",
+                )
+
+                if remaining_sec <= 0:
+                    summary = (
+                        f"已达到目标时长（已累计 {_fmt_hms(current_sec)} / 目标 {_fmt_hms(target_sec)}），无需继续刷取"
+                    )
+                    self._job_update(job_id, progress=100, counts=dict(counts))
+                    self._finish_batch_job(job_id, "done", summary=summary)
+                    self._job_log(job_id, "ok", f"✓ {summary}")
+                    self._plog(platform, "ok", f"■ 刷课 {job_id} {summary}")
+                    return
+
+                picked_groups, pick_warnings = api_actions._unipus_study_pick_groups(tree)
+                for line in pick_warnings:
+                    self._job_log(job_id, "info", f"· {line}")
+                if not picked_groups:
+                    raise RuntimeError("这门课没有可用的必修学习任务组，无法启动任务模式计时")
+
+                need_unique = min(12, len(picked_groups))
+
+                async def _resolve_goal_targets() -> tuple[list[Any], list[str]]:
+                    cache: dict[str, list[str]] = {}
+                    warns: list[str] = []
+                    resolved: list[Any] = []
+                    for grp in picked_groups:
+                        uid = str(grp.get("unit_id") or "")
+                        if not uid:
+                            continue
+                        micros = await api_actions._unipus_unit_micros(
+                            unipus_client, instance_id, uid, session.open_id, cache, warns
+                        )
+                        if not micros:
+                            continue
+                        resolved.append(
+                            duration_mod.TaskTarget(
+                                instance=instance_id,
+                                unit=uid,
+                                group=str(grp.get("id") or ""),
+                                micro=micros[0],
+                                name=str(grp.get("name") or ""),
+                            )
+                        )
+                        if len(resolved) >= need_unique:
+                            break
+                    return resolved, warns
+
+                base_targets, micro_warns = asyncio.run(_resolve_goal_targets())
+                for line in micro_warns[:4]:
+                    self._job_log(job_id, "warn", f"⚠️ {line}")
+                if not base_targets:
+                    raise RuntimeError(
+                        "本教材必修单元均未读到真实 micro（tag2 必须为真实 micro id），无法任务模式计时"
+                    )
+
+                if not confirm:
+                    first_run_sec = min(round_cap_sec, remaining_sec)
+                    first_segs = 1 if first_run_sec <= 360.0 else max(1, min(24, int(round(first_run_sec / 300.0))))
+                    first_per_seg = max(30.0, first_run_sec / first_segs)
+                    first_targets = [base_targets[i % len(base_targets)] for i in range(first_segs)]
+                    plan_preview = duration_mod.plan_task_duration(
+                        session.open_id,
+                        token,
+                        first_targets,
+                        seconds=first_per_seg,
+                        page_base=page_base,
+                    )
+                    counts["targets"] = len(first_targets)
+                    self._job_log(
+                        job_id, "info",
+                        f"· 预览计划：共需补刷约 {int(math.ceil(remaining_sec / 60.0))} 分钟，"
+                        f"预计分 {est_rounds} 轮（每轮最多 {round_minutes:g} 分钟，每轮结束后回读门户核验，达标即停）",
+                    )
+                    self._job_log(job_id, "info", f"· 首轮示例：{plan_preview.summary()}")
+                    summary = (
+                        f"预览完成：目标 {target_h_disp:g} 小时，当前 {_fmt_hms(current_sec)}，"
+                        f"还差约 {int(math.ceil(remaining_sec / 60.0))} 分钟（预计分 {est_rounds} 轮自动刷满）"
+                    )
+                else:
+                    def _read_fresh_required_seconds() -> float | None:
+                        try:
+                            if hasattr(adapter, "_fetch_study_record") and tree and tree.get("units"):
+                                sr_now = asyncio.run(adapter._fetch_study_record(course, tree["units"]))
+                                if isinstance(sr_now, dict):
+                                    if isinstance(sr_now.get("required_seconds"), (int, float)):
+                                        return max(0.0, float(sr_now["required_seconds"]))
+                                    if isinstance(sr_now.get("summary_seconds"), (int, float)):
+                                        return max(0.0, float(sr_now["summary_seconds"]))
+                            try:
+                                fresh_tree = asyncio.run(
+                                    adapter.native_course_tree(
+                                        course, with_state=False, with_study_record=True
+                                    )
+                                )
+                            except TypeError:
+                                fresh_tree = asyncio.run(
+                                    adapter.native_course_tree(course, with_state=False)
+                                )
+                            fresh_goal = self._extract_unipus_duration_goal(
+                                fresh_tree, course_name=course.name, target_hours_override=target_hours
+                            )
+                            return float(fresh_goal["current_seconds"])
+                        except Exception as exc:  # noqa: BLE001
+                            self._job_log(
+                                job_id, "warn",
+                                f"  · 回读门户学习记录失败（{type(exc).__name__}: {exc}），暂按已确认结算时长推算",
+                            )
+                            return None
+
+                    max_rounds = max(60, int(math.ceil((target_sec / max(30.0, round_cap_sec)) * 2)) + 5)
+                    consecutive_stalls = 0
+                    cumulative_timed = 0
+                    cumulative_elapsed = 0.0
+                    round_idx = 0
+                    prev_portal_sec: float | None = baseline_sec
+
+                    while current_sec < target_sec and round_idx < max_rounds:
+                        if self._cancelled(job_id):
+                            stopped_any = True
+                            break
+                        round_idx += 1
+                        if round_idx > 1:
+                            self._job_log(
+                                job_id, "info",
+                                f"· 准备第 {round_idx} 轮：校验登录会话并刷新计时令牌…",
+                            )
+                            self._restore_session(job_id, adapter, credentials)
+                            unipus_client = adapter.client()
+                            session = unipus_client.session
+                            token = unipus_client.auth_headers(
+                                unipus_endpoints.UnipusApp.UCONTENT
+                            )[unipus_endpoints.UCONTENT_AUTH_HEADER]
+
+                        rem_now = max(0.0, target_sec - current_sec)
+                        if rem_now <= 0:
+                            break
+                        cushion = 30.0 if (rem_now <= round_cap_sec and round_cap_sec >= 120.0) else 0.0
+                        run_sec = min(round_cap_sec, rem_now + cushion)
+                        if round_cap_sec >= 30.0:
+                            run_sec = max(30.0, run_sec)
+                        seg_count = 1 if run_sec <= 360.0 else max(1, min(24, int(round(run_sec / 300.0))))
+                        per_seg = run_sec / seg_count
+                        offset = (round_idx - 1) * seg_count
+                        round_targets = [
+                            base_targets[(offset + i) % len(base_targets)]
+                            for i in range(seg_count)
+                        ]
+                        rounds_left_est = int(math.ceil(rem_now / round_cap_sec))
+                        counts["round"] = round_idx
+                        counts["rounds_total_est"] = max(round_idx, round_idx - 1 + rounds_left_est)
+                        counts["targets"] = len(round_targets)
+                        counts["targets_done"] = 0
+                        counts["current_seconds"] = int(round(current_sec))
+                        counts["remaining_seconds"] = int(round(rem_now))
+
+                        self._job_log(
+                            job_id, "info",
+                            f"▶ 第 {round_idx} 轮（预计共 {counts['rounds_total_est']} 轮）：本轮计划 {run_sec / 60.0:.1f} 分钟"
+                            f"（{len(round_targets)} 段 × {per_seg:.0f}s），当前总进度 {_fmt_hms(current_sec)} / {_fmt_hms(target_sec)}",
+                        )
+                        round_tracker = {"last_hb_elapsed": 0.0, "round_timed": 0}
+                        round_start_current = current_sec
+
+                        def _goal_event(kind: str, payload: dict[str, Any]) -> None:
+                            elapsed_r = float(payload.get("elapsed") or 0.0)
+                            live_cur = min(target_sec, round_start_current + elapsed_r)
+                            live_rem = max(0.0, target_sec - live_cur)
+                            overall_ratio = max(0.0, min(1.0, live_cur / max(1.0, target_sec)))
+                            pct = min(99, max(base_pct + 2, int(round(overall_ratio * 100))))
+                            counts["elapsed_seconds"] = int(round(cumulative_elapsed + elapsed_r))
+                            counts["current_seconds"] = int(round(live_cur))
+                            counts["remaining_seconds"] = int(round(live_rem))
+                            if kind == "joined":
+                                ok_j = bool(payload.get("joined"))
+                                self._job_log(
+                                    job_id, "ok" if ok_j else "warn",
+                                    f"✓ 第 {round_idx} 轮已连入 U校园任务计时通道（/unipusio/）"
+                                    if ok_j
+                                    else f"⚠️ 第 {round_idx} 轮未收到入房回执，仍继续尝试计时",
+                                )
+                                return
+                            if kind == "target_start":
+                                idx_n = int(payload.get("index", 0)) + 1
+                                tot_n = int(payload.get("total", len(round_targets)))
+                                name_t = str(payload.get("name") or payload.get("group") or "")
+                                if payload.get("skipped"):
+                                    self._job_log(
+                                        job_id, "warn",
+                                        f"⚠️ [第 {round_idx} 轮 {idx_n}/{tot_n}] start 被拒（code={payload.get('code')!r}），跳过 {name_t}",
+                                    )
+                                else:
+                                    ack_note = f"ack={payload.get('code')}" if payload.get("ok") else "未回执"
+                                    self._job_log(
+                                        job_id, "info",
+                                        f"  ▶ [第 {round_idx} 轮 {idx_n}/{tot_n}] {name_t}（{int(round(per_seg))}s，{ack_note}）",
+                                    )
+                                    self._job_update(
+                                        job_id,
+                                        progress=pct,
+                                        summary=(
+                                            f"自动刷满目标 [第 {round_idx} 轮 · {idx_n}/{tot_n}] {name_t}："
+                                            f"总进度 {_fmt_hms(live_cur)} / {_fmt_hms(target_sec)}（{pct}%，还差 {_fmt_hms(live_rem)}）"
+                                        ),
+                                        counts=dict(counts),
+                                    )
+                                return
+                            if kind == "tick":
+                                idx_n = int(payload.get("target_index", 0)) + 1
+                                tot_n = int(payload.get("targets_total", len(round_targets)))
+                                name_t = str(payload.get("target_name") or "")
+                                counts["targets_done"] = int(payload.get("completed_targets") or counts["targets_done"])
+                                total_settled = cumulative_timed + round_tracker["round_timed"]
+                                self._job_update(
+                                    job_id,
+                                    progress=pct,
+                                    summary=(
+                                        f"自动刷满目标 [第 {round_idx} 轮 · {idx_n}/{tot_n}] {name_t}："
+                                        f"总进度 {_fmt_hms(live_cur)} / {_fmt_hms(target_sec)}（{pct}%，还差 {_fmt_hms(live_rem)}）"
+                                        f" · 本次已结算 {total_settled} 秒"
+                                    ),
+                                    counts=dict(counts),
+                                )
+                                if elapsed_r - round_tracker["last_hb_elapsed"] >= 30.0:
+                                    round_tracker["last_hb_elapsed"] = elapsed_r
+                                    self._job_log(
+                                        job_id, "info",
+                                        f"  …[第 {round_idx} 轮 {idx_n}/{tot_n}] {name_t}："
+                                        f"总进度 {_fmt_hms(live_cur)} / {_fmt_hms(target_sec)}（{pct}%，还差 {_fmt_hms(live_rem)}）"
+                                        f" · ping {payload.get('pings_sent', 0)}/{payload.get('pongs_received', 0)}",
+                                    )
+                                return
+                            if kind == "target_stop":
+                                idx_n = int(payload.get("index", 0)) + 1
+                                tot_n = int(payload.get("total", len(round_targets)))
+                                name_t = str(payload.get("name") or payload.get("group") or "")
+                                held_s = float(payload.get("held_seconds") or 0.0)
+                                round_cum = int(round(float(payload.get("cumulative_timed_seconds") or 0.0)))
+                                round_tracker["round_timed"] = round_cum
+                                counts["targets_done"] = int(payload.get("completed_targets") or idx_n)
+                                counts["timed_seconds"] = cumulative_timed + round_cum
+                                counts["credited_seconds"] = max(counts["verified_seconds"], counts["timed_seconds"])
+                                ack_txt = "stop ack=0" if payload.get("ok") else f"stop ack={payload.get('code')!r}"
+                                self._job_log(
+                                    job_id, "ok" if payload.get("ok") else "warn",
+                                    f"  ✓ [第 {round_idx} 轮 {idx_n}/{tot_n}] {name_t} 结算 {held_s:.0f}s（{ack_txt}；本次累计 {counts['timed_seconds']}s）",
+                                )
+
+                        round_report = duration_mod.run_task_duration(
+                            session.open_id,
+                            token,
+                            round_targets,
+                            seconds=per_seg,
+                            page_base=page_base,
+                            confirm=True,
+                            should_stop=lambda: self._cancelled(job_id),
+                            on_event=_goal_event,
+                            tick_interval=2.0,
+                        )
+                        round_timed = int(round(float(round_report.timed_seconds or 0.0)))
+                        cumulative_timed += round_timed
+                        cumulative_elapsed += float(sum(r.held_seconds for r in round_report.records) or round_timed)
+                        counts["timed_seconds"] = cumulative_timed
+                        counts["r_set"] = int(counts.get("r_set") or 0) + int(round_report.r_set_updates or 0)
+                        counts["elapsed_seconds"] = int(round(cumulative_elapsed))
+                        if round_report.error:
+                            self._job_log(job_id, "warn", f"⚠️ 第 {round_idx} 轮计时通道异常：{round_report.error}")
+
+                        if getattr(round_report, "stopped", "") == "cancelled" or self._cancelled(job_id):
+                            stopped_any = True
+                            current_sec = max(current_sec, baseline_sec + cumulative_timed)
+                            counts["current_seconds"] = int(round(current_sec))
+                            counts["remaining_seconds"] = int(round(max(0.0, target_sec - current_sec)))
+                            self._job_log(
+                                job_id, "warn",
+                                f"⚠️ 自动刷满目标已手动停止：已先发 stop 结算当前分段（本次累计结算 {cumulative_timed} 秒）",
+                            )
+                            break
+
+                        # 本轮结束，回读门户最新近实时必修学习记录，作为下一轮剩余时长真源
+                        fresh_sec: float | None = None
+                        if round_timed > 0:
+                            expected_floor = max(5.0, float(round_timed) * 0.5)
+                            poll_budget = 45.0 if round_cap_sec >= 120.0 else 0.0
+                            poll_step = 8.0
+                            waited_rb = 0.0
+                            while True:
+                                fresh_sec = _read_fresh_required_seconds()
+                                if (
+                                    fresh_sec is not None
+                                    and prev_portal_sec is not None
+                                    and (fresh_sec - prev_portal_sec) >= expected_floor
+                                ):
+                                    break
+                                if waited_rb >= poll_budget or self._cancelled(job_id):
+                                    break
+                                if self._sleep_interruptible(job_id, min(poll_step, poll_budget - waited_rb)):
+                                    stopped_any = True
+                                    break
+                                waited_rb += poll_step
+                        if stopped_any:
+                            break
+
+                        if fresh_sec is not None and (prev_portal_sec is None or fresh_sec > prev_portal_sec):
+                            prev_portal_sec = fresh_sec
+                            current_sec = fresh_sec
+                            counts["verified_seconds"] = int(round(max(0.0, fresh_sec - baseline_sec)))
+                            counts["credited_seconds"] = max(counts["verified_seconds"], cumulative_timed)
+                            consecutive_stalls = 0
+                        elif round_timed > 0 and (round_report.acks_ok > 0 or not round_report.error):
+                            current_sec += float(round_timed)
+                            counts["credited_seconds"] = max(counts["verified_seconds"], cumulative_timed)
+                            consecutive_stalls = 0
+                            self._job_log(
+                                job_id, "info",
+                                f"  · 第 {round_idx} 轮已确认结算 {round_timed}s（门户账本同步略有延迟，按确认结算推进）",
+                            )
+                        else:
+                            consecutive_stalls += 1
+                            self._job_log(
+                                job_id, "warn",
+                                f"⚠️ 第 {round_idx} 轮未能结算有效时长（连续异常 {consecutive_stalls}/3）",
+                            )
+                            if consecutive_stalls >= 3:
+                                raise RuntimeError(
+                                    "连续 3 轮未能结算有效时长，已自动停止，请检查网络或重新登录后再试"
+                                )
+                            if self._sleep_interruptible(job_id, 15.0 * consecutive_stalls):
+                                stopped_any = True
+                                break
+                            continue
+
+                        rem_after = max(0.0, target_sec - current_sec)
+                        pct_after = min(100, int(round((current_sec / max(1.0, target_sec)) * 100)))
+                        counts["current_seconds"] = int(round(current_sec))
+                        counts["remaining_seconds"] = int(round(rem_after))
+                        self._job_log(
+                            job_id, "ok",
+                            f"✓ 第 {round_idx} 轮完成：本轮结算 {round_timed}s · "
+                            f"当前总进度 {_fmt_hms(current_sec)} / {_fmt_hms(target_sec)}（{pct_after}%，还差 {_fmt_hms(rem_after)}）",
+                        )
+                        self._job_update(
+                            job_id,
+                            progress=min(99, pct_after) if rem_after > 0 else 100,
+                            counts=dict(counts),
+                            summary=(
+                                f"已完成第 {round_idx} 轮：总进度 {_fmt_hms(current_sec)} / {_fmt_hms(target_sec)}"
+                                f"（{pct_after}%，还差 {_fmt_hms(rem_after)}）"
+                            ),
+                        )
+
+                    if stopped_any:
+                        summary = (
+                            f"已停止：共执行 {round_idx} 轮，本次结算 {cumulative_timed} 秒，"
+                            f"当前进度 {_fmt_hms(current_sec)} / {_fmt_hms(target_sec)}"
+                        )
+                    elif current_sec >= target_sec:
+                        summary = (
+                            f"已刷满目标：共 {round_idx} 轮，累计 {_fmt_hms(current_sec)} / 目标 {_fmt_hms(target_sec)}"
+                            f"（本次结算 {cumulative_timed} 秒"
+                            + (f"，门户实增 +{counts['verified_seconds']} 秒" if counts["verified_seconds"] > 0 else "")
+                            + "）"
+                        )
+                    else:
+                        summary = (
+                            f"已达到最大轮次保护（{round_idx} 轮）：当前 {_fmt_hms(current_sec)} / 目标 {_fmt_hms(target_sec)}"
+                            f"（本次结算 {cumulative_timed} 秒）"
+                        )
+                    if submit_pending:
+                        summary = (
+                            f"提交 {counts['submitted']} / 失败 {counts['failed']}；" + summary
+                        )
+            elif duration_strategy == "task":
                 # 真实任务模式（/unipusio/ + start/stop + 真实 micro）：
                 # 2026-12-02 实测 1× 实时真正计入「本教材必修时长」与逐组 duration。
                 from kedaibiao.api import actions as api_actions
@@ -6262,6 +6927,1074 @@ class ConsoleService:
             self._job_log(job_id, "error", f"✗ {message}")
             self._plog(platform, "error", f"✗ 刷课 {job_id}：{message}")
             log.exception("刷课失败: %s", job_id)
+        finally:
+            if adapter is not None:
+                with contextlib.suppress(Exception):
+                    asyncio.run(adapter.close())
+            if runtime is not None:
+                with contextlib.suppress(Exception):
+                    runtime.close()
+            self._release_job_slot(job_id)
+
+    # -- U校园全账号未完成汇总 & 一键自动全部完成 --------------------------
+
+    async def _collect_unipus_pending(
+        self,
+        adapter: Any,
+        *,
+        include_ended: bool = False,
+        include_exams: bool = True,
+    ) -> dict[str, Any]:
+        """汇总当前 U校园账号下全部课程的未完成任务点、待补学习时长与待办门户考试。
+
+        - ``list_courses()`` 拿全部班级×教材与门户 ``finish_point_num / total_point_num``；
+        - 按 ``(class_name, class_id)`` 去重调用 ``native_grade_ledger``（每学期班级 1 次），
+          获取 ``archived / cycleEnd`` 与各教材考核 ``maxHours`` / 成绩账本时长；
+        - 对未结课教材并发读取近实时 ``read_study_summary``，拿到最新累计学习秒数；
+        - 附带 ``list_portal_exams()`` 门户待办考试列表（本体在 iTEST）。
+        """
+        from kedaibiao.platforms.unipus import duration as duration_mod
+
+        now_ms = int(time.time() * 1000)
+        courses = await adapter.list_courses()
+
+        # 按班级去重拉一次成绩方案与账本（同班 4 本教材共用同一份）
+        ledger_by_class: dict[tuple[str, str], dict[str, Any]] = {}
+        class_reps: list[tuple[tuple[str, str], Any]] = []
+        for c in courses:
+            raw = c.raw if isinstance(c.raw, dict) else {}
+            ckey = (
+                str(raw.get("class_name") or ""),
+                str(raw.get("class_numeric_id") or raw.get("class_id") or ""),
+            )
+            if ckey not in ledger_by_class:
+                ledger_by_class[ckey] = {}
+                class_reps.append((ckey, c))
+
+        async def _load_ledger(ckey: tuple[str, str], course_obj: Any) -> None:
+            if not hasattr(adapter, "native_grade_ledger"):
+                return
+            try:
+                res = await adapter.native_grade_ledger(course_obj)
+                if isinstance(res, dict):
+                    ledger_by_class[ckey] = res
+            except Exception as exc:  # noqa: BLE001
+                log.debug("汇总读取成绩账本失败(%s): %s", ckey, exc)
+
+        async def _load_exams() -> list[dict[str, Any]]:
+            if not include_exams or not hasattr(adapter, "list_portal_exams"):
+                return []
+            try:
+                rows = await adapter.list_portal_exams()
+                return list(rows or [])
+            except Exception as exc:  # noqa: BLE001
+                log.debug("汇总读取门户考试失败: %s", exc)
+                return []
+
+        _, portal_exams = await asyncio.gather(
+            asyncio.gather(*(_load_ledger(ck, co) for ck, co in class_reps)),
+            _load_exams(),
+        )
+
+        # 读取未结课教材的近实时学习汇总秒数（每门 1 次轻量 GET）
+        client_obj = adapter.client() if hasattr(adapter, "client") else None
+        session_obj = getattr(client_obj, "session", None) if client_obj is not None else None
+        app_user_id = str(getattr(session_obj, "app_user_id", "") or "")
+        open_id = str(getattr(session_obj, "open_id", "") or "")
+
+        summary_sec_by_cid: dict[str, float | None] = {}
+        summary_tasks: list[Any] = []
+
+        def _is_class_ended(ledger: dict[str, Any]) -> bool:
+            plan = ledger.get("plan") if isinstance(ledger.get("plan"), dict) else {}
+            if plan.get("archived") is True:
+                return True
+            raw_end = plan.get("cycleEnd")
+            if raw_end not in (None, ""):
+                try:
+                    end_ms = int(float(raw_end))
+                    if end_ms > 0 and end_ms < now_ms:
+                        return True
+                except (TypeError, ValueError):
+                    pass
+            return False
+
+        async def _load_sr_summary(course_obj: Any, rid: str) -> None:
+            if not (client_obj and rid and app_user_id):
+                return
+            try:
+                info = await duration_mod.read_study_total(
+                    client_obj, rid, app_user_id
+                )
+                sec = info.get("duration") if isinstance(info, dict) else None
+                if isinstance(sec, (int, float)):
+                    summary_sec_by_cid[str(course_obj.remote_id)] = max(0.0, float(sec))
+            except Exception as exc:  # noqa: BLE001
+                log.debug("汇总读取学习记录失败(%s): %s", course_obj.remote_id, exc)
+
+        for c in courses:
+            raw = c.raw if isinstance(c.raw, dict) else {}
+            ckey = (
+                str(raw.get("class_name") or ""),
+                str(raw.get("class_numeric_id") or raw.get("class_id") or ""),
+            )
+            ledger = ledger_by_class.get(ckey) or {}
+            ended = _is_class_ended(ledger)
+            rid = str(raw.get("course_resource_id") or "").strip()
+            if (not ended or include_ended) and rid and app_user_id:
+                summary_tasks.append(_load_sr_summary(c, rid))
+
+        if summary_tasks:
+            await asyncio.gather(*summary_tasks)
+
+        course_rows: list[dict[str, Any]] = []
+        active_courses = 0
+        ended_courses = 0
+        courses_with_pending_tasks = 0
+        courses_with_pending_duration = 0
+        total_pending_tasks = 0
+        total_done_tasks = 0
+        total_all_tasks = 0
+        total_current_sec = 0.0
+        total_target_sec = 0.0
+        total_remaining_sec = 0.0
+
+        for c in courses:
+            raw = c.raw if isinstance(c.raw, dict) else {}
+            cid = str(c.remote_id)
+            ckey = (
+                str(raw.get("class_name") or ""),
+                str(raw.get("class_numeric_id") or raw.get("class_id") or ""),
+            )
+            ledger = ledger_by_class.get(ckey) or {}
+            ended = _is_class_ended(ledger)
+            activated = raw.get("activated") is not False
+            finish_pts = max(0, int(raw.get("finish_point_num") or 0))
+            total_pts = max(0, int(raw.get("total_point_num") or 0))
+            pending_pts = max(0, total_pts - finish_pts)
+
+            instance_id = str(
+                raw.get("course_instance_id")
+                or raw.get("instance_id")
+                or raw.get("course_id_v2")
+                or ""
+            )
+            sr_val = summary_sec_by_cid.get(cid)
+            sr_dict = {"summary_seconds": sr_val, "realtime": sr_val is not None} if sr_val is not None else {}
+            goal = self._extract_unipus_duration_goal(
+                {
+                    "course": c.name,
+                    "instance_id": instance_id,
+                    "grade": ledger,
+                    "study_record": sr_dict,
+                },
+                course_name=c.name,
+            )
+            # 若账本也有值，取账本与学习记录汇总中较大值，避免短时同步差导致低估已学时长
+            ledger_goal = self._extract_unipus_duration_goal(
+                {"course": c.name, "instance_id": instance_id, "grade": ledger, "study_record": {}},
+                course_name=c.name,
+            )
+            cur_sec = max(float(goal["current_seconds"] or 0.0), float(ledger_goal["current_seconds"] or 0.0))
+            target_sec = goal["target_seconds"]
+            target_h = goal["target_hours"]
+            rem_sec = max(0.0, float(target_sec) - cur_sec) if target_sec is not None else None
+
+            needs_tasks = pending_pts > 0
+            needs_duration = rem_sec is not None and rem_sec > 0
+            in_scope = (not ended) or include_ended
+            needs_action = bool(in_scope and activated and (needs_tasks or needs_duration))
+
+            if ended:
+                ended_courses += 1
+            else:
+                active_courses += 1
+
+            if in_scope:
+                total_done_tasks += finish_pts
+                total_all_tasks += total_pts
+                total_pending_tasks += pending_pts
+                if needs_tasks and activated:
+                    courses_with_pending_tasks += 1
+                if target_sec is not None:
+                    total_current_sec += min(cur_sec, float(target_sec))
+                    total_target_sec += float(target_sec)
+                    total_remaining_sec += float(rem_sec or 0.0)
+                    if needs_duration and activated:
+                        courses_with_pending_duration += 1
+
+            course_rows.append({
+                "course_id": cid,
+                "name": c.name,
+                "class_name": str(raw.get("class_name") or ""),
+                "instance_id": instance_id,
+                "activated": activated,
+                "ended": ended,
+                "finish_points": finish_pts,
+                "total_points": total_pts,
+                "pending_tasks": pending_pts,
+                "current_seconds": int(round(cur_sec)),
+                "target_hours": target_h,
+                "target_seconds": int(round(target_sec)) if target_sec is not None else None,
+                "remaining_seconds": int(round(rem_sec)) if rem_sec is not None else None,
+                "duration_scope": goal["scope"],
+                "needs_tasks": needs_tasks,
+                "needs_duration": needs_duration,
+                "needs_action": needs_action,
+            })
+
+        # 按「需处理优先 → 未结课优先」排序
+        course_rows.sort(
+            key=lambda r: (
+                0 if r["needs_action"] else 1,
+                0 if not r["ended"] else 1,
+                -(r["pending_tasks"] > 0),
+                -(r["remaining_seconds"] or 0),
+            )
+        )
+
+        # 过滤未结束的门户考试（status != 3/已结束，或全部列出便于核对）
+        active_exams = [
+            ex for ex in portal_exams
+            if isinstance(ex, dict) and str(ex.get("status")) not in ("3", "4", "finished", "ended")
+        ]
+
+        return {
+            "scanned_at": _now(),
+            "include_ended": bool(include_ended),
+            "totals": {
+                "courses_total": len(course_rows),
+                "active_courses": active_courses,
+                "ended_courses": ended_courses,
+                "courses_with_pending_tasks": courses_with_pending_tasks,
+                "courses_with_pending_duration": courses_with_pending_duration,
+                "pending_tasks": total_pending_tasks,
+                "done_tasks": total_done_tasks,
+                "total_tasks": total_all_tasks,
+                "current_duration_seconds": int(round(total_current_sec)),
+                "target_duration_seconds": int(round(total_target_sec)),
+                "remaining_duration_seconds": int(round(total_remaining_sec)),
+                "pending_exams": len(active_exams),
+            },
+            "courses": course_rows,
+            "exams": active_exams,
+        }
+
+    def _find_matching_itest_account(
+        self,
+        viewer: Viewer | None,
+        username: str,
+    ) -> Any | None:
+        """查找与当前 U校园账号用户名一致的 iTEST 账号；不是同一个账号返回 None。"""
+        want = str(username or "").strip().lower()
+        if not want:
+            return None
+        owner = viewer.user_id if (viewer and viewer.authenticated) else None
+        try:
+            def _pick(st: AccountStore) -> Any | None:
+                rows = st.list_for(owner, "itest")
+                if not rows and viewer and viewer.is_superadmin:
+                    rows = st.list_for(None, "itest")
+                matched = [
+                    a for a in rows
+                    if str(a.username or "").strip().lower() == want
+                ]
+                if not matched:
+                    return None
+                for a in matched:
+                    if a.is_active:
+                        return a
+                return matched[0]
+
+            return self._with_accounts(_pick)
+        except Exception:  # noqa: BLE001
+            return None
+
+    def unipus_pending_summary(
+        self,
+        platform: str = "unipus",
+        *,
+        viewer: Viewer | None = None,
+        account_id: int | None = None,
+        include_ended: bool = False,
+    ) -> dict[str, Any]:
+        """只读：一键统计该 U校园账号下所有未完成任务（课程任务点 + 考核学习时长 + 同账号门户考试）。"""
+        scope = self._check_platform(platform)
+        assert scope is not None
+        cls: Any = adapters.get(scope)
+        if not getattr(cls, "native_submit_flow", False):
+            raise ConsoleError(
+                f"{getattr(cls, 'display_name', scope)} 暂不支持一键未完成汇总",
+                kind="not_supported", status=501,
+            )
+        creds, cookie_file = self._resolve_login(scope, viewer, account_id=account_id)
+        acct_meta = self._active_account_meta(scope, viewer, account_id=account_id)
+        owner_id = viewer.user_id if (viewer and viewer.authenticated) else 0
+        unipus_user = str(
+            acct_meta.get("account_username") or getattr(creds, "username", "") or ""
+        ).strip()
+        matched_itest = self._find_matching_itest_account(viewer, unipus_user)
+
+        runtime = build_runtime(
+            root=self.root, environ=self._llm_environ(),
+            cookie_file=cookie_file, owner_id=owner_id,
+        )
+        adapter: Any = None
+        try:
+            adapter = runtime.make_adapter(scope)
+            restore_adapter_session(adapter, cookie_file)
+            if not asyncio.run(adapter.refresh_session(creds)):
+                raise ConsoleError(
+                    f"{scope} 登录失败（会话可能已失效，请到「账号」页重新登录）",
+                    kind=PLATFORM_ERROR, status=502,
+                )
+            summary = asyncio.run(
+                self._collect_unipus_pending(
+                    adapter,
+                    include_ended=bool(include_ended),
+                    include_exams=bool(matched_itest),
+                )
+            )
+            return _jsonable({
+                "platform": scope,
+                **acct_meta,
+                "itest_account_matched": bool(matched_itest),
+                "itest_account_id": matched_itest.id if matched_itest else None,
+                "itest_account_username": matched_itest.username if matched_itest else "",
+                **summary,
+            })
+        finally:
+            if adapter is not None:
+                with contextlib.suppress(Exception):
+                    asyncio.run(adapter.close())
+            runtime.close()
+
+    def start_unipus_auto_complete_all(
+        self,
+        platform: str = "unipus",
+        *,
+        courses: list[str] | None = None,
+        do_tasks: bool = True,
+        do_duration: bool = True,
+        confirm: bool = False,
+        only_required: bool = True,
+        llm_subjective: bool | None = None,
+        subjective_placeholder: str = "",
+        interval: float = 20.0,
+        max_groups_per_course: int = 200,
+        round_minutes: float | None = None,
+        include_ended: bool = False,
+        viewer: Viewer | None = None,
+        account_id: int | None = None,
+    ) -> dict[str, Any]:
+        """一键完成当前账号下所有未完成教材：先按序清完各教材未完成必修任务点，再逐本刷满考核目标时长。
+
+        同一账号按序排队执行（避免同账号并发触发限流或被服务端平摊 1× 时长）；
+        不同账号之间彼此隔离，可同时并发运行各自的「一键全清」队列。
+        """
+        scope = self._check_platform(platform)
+        assert scope is not None
+        cls: Any = adapters.get(scope)
+        if not getattr(cls, "native_submit_flow", False):
+            raise ConsoleError(
+                f"{getattr(cls, 'display_name', scope)} 暂不支持一键自动全清",
+                kind="not_supported", status=501,
+            )
+        do_tasks = bool(do_tasks)
+        do_duration = bool(do_duration)
+        if not (do_tasks or do_duration):
+            raise ConsoleError(
+                "至少需要勾选「完成课程任务点」或「刷满目标学习时长」之一",
+                kind="bad_request", status=400,
+            )
+        interval = max(5.0, min(float(interval or 20.0), 120.0))
+        try:
+            max_groups_per_course = int(max_groups_per_course or 200)
+        except (TypeError, ValueError):
+            max_groups_per_course = 200
+        max_groups_per_course = max(1, min(max_groups_per_course, 500))
+
+        round_min_val = 60.0
+        if round_minutes is not None and str(round_minutes).strip() != "":
+            try:
+                round_min_val = float(round_minutes)
+            except (TypeError, ValueError) as exc:
+                raise ConsoleError("round_minutes 必须是数字", kind="bad_request", status=400) from exc
+        round_min_val = max(0.5, min(round_min_val, 120.0))
+
+        selected_ids = [
+            str(cid).strip() for cid in (courses or []) if str(cid).strip()
+        ]
+        use_llm_subjective = (
+            bool(self.llm_status().get("enabled"))
+            if llm_subjective is None
+            else bool(llm_subjective)
+        )
+
+        creds, cookie_file = self._resolve_login(scope, viewer, account_id=account_id)
+        acct_meta = self._active_account_meta(scope, viewer, account_id=account_id)
+        owner_id = viewer.user_id if (viewer and viewer.authenticated) else 0
+        slot_key = self._job_slot_for(scope, acct_meta, cookie_file, owner_id)
+
+        parts: list[str] = []
+        if do_tasks:
+            parts.append("课程任务")
+        if do_duration:
+            parts.append("目标时长")
+        title = f"U校园一键全清（{' + '.join(parts)}）"
+        if not confirm:
+            title += " · 预览"
+
+        with self._lock:
+            self._seq += 1
+            job_id = f"a-{self._seq}"
+            job: dict[str, Any] = {
+                "job_id": job_id,
+                "kind": "auto-all",
+                "platform": scope,
+                "title": title,
+                "confirm": bool(confirm),
+                "do_tasks": do_tasks,
+                "do_duration": do_duration,
+                "only_required": bool(only_required),
+                "llm_subjective": use_llm_subjective,
+                "courses": selected_ids,
+                "status": "running",
+                "progress": 0,
+                "started_at": _now(),
+                "finished_at": None,
+                "summary": "正在扫描该账号下所有未完成教材与目标时长…",
+                "error": "",
+                "logs": [],
+                "counts": {
+                    "phase": "scan",
+                    "submitted": 0, "skipped": 0, "failed": 0,
+                    "courses_tasks_total": 0, "courses_tasks_done": 0,
+                    "courses_duration_total": 0, "courses_duration_done": 0,
+                    "timed_seconds": 0, "verified_seconds": 0,
+                    "credited_seconds": 0, "elapsed_seconds": 0,
+                    "remaining_duration_seconds": 0,
+                },
+                "owner_id": owner_id,
+                **acct_meta,
+            }
+            self._register_job_locked(
+                job, slot_key, acct_label=str(acct_meta.get("account_label") or "")
+            )
+
+        self._job_log(
+            job_id, "info",
+            f"$ {title}（{'真跑' if confirm else '干跑'}；"
+            f"范围={'指定 ' + str(len(selected_ids)) + ' 门' if selected_ids else '全部未结课教材'}；"
+            f"主观题={'大模型作答' if use_llm_subjective else ('占位文本' if subjective_placeholder else '未开启大模型')}）",
+        )
+        self._plog(
+            scope, "info",
+            f"$ 一键全清 {job_id}（{'真跑' if confirm else '干跑'}；tasks={do_tasks}；duration={do_duration}；"
+            f"courses={len(selected_ids) or 'auto'}）",
+        )
+        threading.Thread(
+            target=self._run_unipus_auto_complete_all,
+            args=(
+                job_id, scope, selected_ids, do_tasks, do_duration, bool(confirm),
+                bool(only_required), use_llm_subjective, str(subjective_placeholder or ""),
+                interval, max_groups_per_course, round_min_val, bool(include_ended),
+                owner_id, cookie_file, creds,
+            ),
+            name=f"kedaibiao-auto-all-{job_id}",
+            daemon=True,
+        ).start()
+        return _jsonable(job)
+
+    def _run_unipus_auto_complete_all(
+        self,
+        job_id: str,
+        platform: str,
+        selected_ids: list[str],
+        do_tasks: bool,
+        do_duration: bool,
+        confirm: bool,
+        only_required: bool,
+        llm_subjective: bool,
+        subjective_placeholder: str,
+        interval: float,
+        max_groups_per_course: int,
+        round_minutes: float,
+        include_ended: bool,
+        owner_id: int,
+        cookie_file: str | None,
+        credentials: Any,
+    ) -> None:
+        """后台顺序清完当前账号下全部未完成教材的任务点与目标学习时长。"""
+        import math
+        from kedaibiao.api import actions as api_actions
+        from kedaibiao.platforms.unipus import duration as duration_mod
+        from kedaibiao.platforms.unipus import endpoints as unipus_endpoints
+
+        def _fmt_hms(sec: float) -> str:
+            s = max(0, int(round(sec)))
+            h, rem = divmod(s, 3600)
+            m, rem_s = divmod(rem, 60)
+            return f"{h:02d}:{m:02d}:{rem_s:02d}"
+
+        runtime = None
+        adapter: Any = None
+        counts: dict[str, Any] = {
+            "phase": "scan",
+            "submitted": 0, "skipped": 0, "failed": 0,
+            "courses_tasks_total": 0, "courses_tasks_done": 0,
+            "courses_duration_total": 0, "courses_duration_done": 0,
+            "timed_seconds": 0, "verified_seconds": 0,
+            "credited_seconds": 0, "elapsed_seconds": 0,
+            "remaining_duration_seconds": 0,
+        }
+        try:
+            self._job_update(job_id, progress=3, summary="正在恢复登录会话…")
+            runtime = build_runtime(
+                root=self.root, environ=self._llm_environ(),
+                cookie_file=cookie_file, owner_id=owner_id,
+            )
+            adapter = runtime.make_adapter(platform)
+            if subjective_placeholder and hasattr(adapter, "subjective_placeholder"):
+                adapter.subjective_placeholder = str(subjective_placeholder)
+            restore_adapter_session(adapter, cookie_file)
+            self._restore_session(job_id, adapter, credentials)
+
+            self._job_update(job_id, progress=6, summary="正在汇总该账号下所有未完成教材与目标时长…")
+            pending_info = asyncio.run(
+                self._collect_unipus_pending(
+                    adapter, include_ended=include_ended, include_exams=False
+                )
+            )
+            all_course_objs = {
+                str(c.remote_id): c for c in asyncio.run(adapter.list_courses())
+            }
+            all_rows = pending_info.get("courses") or []
+            if selected_ids:
+                want_set = set(selected_ids)
+                candidate_rows = [r for r in all_rows if str(r["course_id"]) in want_set]
+            else:
+                candidate_rows = [r for r in all_rows if r.get("needs_action")]
+
+            skipped_unactivated = [r for r in candidate_rows if not r.get("activated")]
+            for urow in skipped_unactivated:
+                self._job_log(
+                    job_id, "warn",
+                    f"⚠️ 跳过未激活教材：{urow['name']}（需先在网页端输入激活码）",
+                )
+            active_rows = [r for r in candidate_rows if r.get("activated")]
+
+            task_queue = [
+                r for r in active_rows
+                if do_tasks and int(r.get("pending_tasks") or 0) > 0
+            ]
+            dur_queue = [
+                r for r in active_rows
+                if do_duration and int(r.get("remaining_seconds") or 0) > 0
+            ]
+            counts["courses_tasks_total"] = len(task_queue)
+            counts["courses_duration_total"] = len(dur_queue)
+            total_dur_rem = sum(int(r.get("remaining_seconds") or 0) for r in dur_queue)
+            counts["remaining_duration_seconds"] = total_dur_rem
+
+            total_pending_pts = sum(int(r.get("pending_tasks") or 0) for r in task_queue)
+            self._job_log(
+                job_id, "info",
+                f"· 账号扫描完成：待清课程任务 {len(task_queue)} 门（约 {total_pending_pts} 组），"
+                f"待刷目标时长 {len(dur_queue)} 门（共缺 {_fmt_hms(total_dur_rem)}）",
+            )
+            for ex in (pending_info.get("exams") or [])[:5]:
+                self._job_log(
+                    job_id, "warn",
+                    f"· 检测到门户考试《{ex.get('name')}》（截止 {ex.get('end_at') or '—'}）：考试本体在 iTEST，请到 iTEST 单独一键自动化并人工确认交卷",
+                )
+
+            if not task_queue and not dur_queue:
+                summary = "该账号所选考核教材的任务点与目标学习时长均已完成，无需操作"
+                self._job_update(job_id, progress=100, counts=dict(counts))
+                self._finish_batch_job(job_id, "done", summary=summary)
+                self._job_log(job_id, "ok", f"✓ {summary}")
+                self._plog(platform, "ok", f"■ 一键全清 {job_id} {summary}")
+                return
+
+            if not confirm:
+                if task_queue:
+                    self._job_log(job_id, "info", "【阶段 1 · 课程必修任务点（按序执行）】")
+                    for idx_q, r in enumerate(task_queue, start=1):
+                        self._job_log(
+                            job_id, "info",
+                            f"  [{idx_q}/{len(task_queue)}] {r['name']}：当前 {r['finish_points']}/{r['total_points']}，待补 {r['pending_tasks']} 组",
+                        )
+                if dur_queue:
+                    self._job_log(job_id, "info", "【阶段 2 · 考核目标学习时长（按序 1× 实时刷满，不平摊）】")
+                    for idx_q, r in enumerate(dur_queue, start=1):
+                        self._job_log(
+                            job_id, "info",
+                            f"  [{idx_q}/{len(dur_queue)}] {r['name']}：已学 {_fmt_hms(r['current_seconds'])} / 目标 {r['target_hours']:g}h，还差 {_fmt_hms(r['remaining_seconds'])}",
+                        )
+                summary = (
+                    f"预览完成：待清任务 {len(task_queue)} 门（{total_pending_pts} 组）"
+                    f" + 待刷时长 {len(dur_queue)} 门（共 {_fmt_hms(total_dur_rem)}），将自动按序清完"
+                )
+                self._job_update(job_id, progress=100, counts=dict(counts))
+                self._finish_batch_job(job_id, "done", summary=summary)
+                self._job_log(job_id, "ok", f"■ {summary}")
+                return
+
+            stopped_any = False
+            task_weight = 40 if (task_queue and dur_queue) else (90 if task_queue else 0)
+            dur_base = 8 + task_weight
+            dur_span = max(10, 96 - dur_base)
+
+            # -------- 阶段 1：逐本顺序清完未完成必修任务点 --------
+            if task_queue:
+                counts["phase"] = "tasks"
+                self._job_log(
+                    job_id, "info",
+                    f"=== 阶段 1：按序提交 {len(task_queue)} 门教材的未完成必修任务点 ===",
+                )
+                for c_idx, crow in enumerate(task_queue, start=1):
+                    if self._cancelled(job_id):
+                        stopped_any = True
+                        break
+                    cid = str(crow["course_id"])
+                    cobj = all_course_objs.get(cid)
+                    if cobj is None:
+                        self._job_log(job_id, "warn", f"⚠️ 找不到课程对象 {cid}，跳过")
+                        continue
+                    self._job_log(
+                        job_id, "info",
+                        f"→ [任务 {c_idx}/{len(task_queue)}] {crow['name']}（预计待补 {crow['pending_tasks']} 组）",
+                    )
+                    self._job_update(
+                        job_id,
+                        progress=min(dur_base - 1, 8 + int(round(((c_idx - 1) / max(1, len(task_queue))) * task_weight))),
+                        counts=dict(counts),
+                        summary=f"一键全清 [阶段 1 · 任务 {c_idx}/{len(task_queue)}] 正在读取《{crow['name']}》教材树…",
+                    )
+                    try:
+                        tree = asyncio.run(adapter.native_course_tree(cobj, with_state=True))
+                    except Exception as exc:  # noqa: BLE001
+                        self._job_log(
+                            job_id, "error",
+                            f"✗ 读取《{crow['name']}》教材树失败：{type(exc).__name__}: {exc}（跳过该门继续下一门）",
+                        )
+                        continue
+                    groups = [g for unit in tree.get("units") or [] for g in unit.get("groups") or []]
+                    scope_groups = [g for g in groups if (g.get("required") or not only_required)]
+                    pending = [g for g in scope_groups if not g.get("finished")]
+                    if len(pending) > max_groups_per_course:
+                        self._job_log(
+                            job_id, "warn",
+                            f"  · 单门上限 {max_groups_per_course} 组，剩余 {len(pending) - max_groups_per_course} 组可下一轮再补",
+                        )
+                        pending = pending[:max_groups_per_course]
+                    self._job_log(job_id, "info", f"  · 本门实测待提交 {len(pending)} 组")
+
+                    course_aborted = False
+                    for g_idx, group in enumerate(pending):
+                        if self._cancelled(job_id):
+                            stopped_any = True
+                            break
+                        if course_aborted:
+                            counts["skipped"] += 1
+                            continue
+                        overrides: dict[str, list[str]] = {}
+                        plan_for_group: dict[str, Any] | None = None
+                        missing_rows: list[dict[str, Any]] = []
+                        if group.get("needs_answer") and hasattr(adapter, "native_plan"):
+                            try:
+                                plan_for_group = asyncio.run(adapter.native_plan(group["assignment_id"]))
+                                missing_rows = self._missing_subjective_rows(plan_for_group)
+                            except Exception as exc:  # noqa: BLE001
+                                self._job_log(
+                                    job_id, "warn",
+                                    f"  · 读取 {group['name']} 题目详情失败（{type(exc).__name__}: {exc}）",
+                                )
+                                missing_rows = [{"needs_answer": True}]
+                        elif group.get("needs_answer"):
+                            missing_rows = [{"needs_answer": True}]
+
+                        if missing_rows and llm_subjective:
+                            try:
+                                overrides = asyncio.run(
+                                    self._llm_fill_group(job_id, adapter, group, plan=plan_for_group)
+                                )
+                            except Exception as exc:  # noqa: BLE001
+                                self._job_log(
+                                    job_id, "warn",
+                                    f"  · 大模型作答失败（{type(exc).__name__}: {exc}）",
+                                )
+                        if missing_rows and not overrides and not subjective_placeholder:
+                            counts["failed"] += 1
+                            self._job_log(
+                                job_id, "error",
+                                f"  ✗ {group['name']} 跳过：服务端无标准答案，且"
+                                + ("大模型未生成有效内容" if llm_subjective else "未开启大模型作答"),
+                            )
+                            self._job_update(job_id, counts=dict(counts))
+                            continue
+                        try:
+                            if overrides:
+                                res = asyncio.run(
+                                    adapter.native_submit(
+                                        group["assignment_id"], answer_overrides=overrides
+                                    )
+                                )
+                            else:
+                                res = asyncio.run(adapter.native_submit(group["assignment_id"]))
+                            counts["submitted"] += 1
+                            self._job_log(
+                                job_id, "ok",
+                                f"  ✓ 已提交 {group['name']}：code={res.get('code')!r}",
+                            )
+                            frac = ((c_idx - 1) + (g_idx + 1) / max(1, len(pending))) / max(1, len(task_queue))
+                            self._job_update(
+                                job_id,
+                                progress=min(dur_base - 1, 8 + int(round(frac * task_weight))),
+                                counts=dict(counts),
+                                summary=(
+                                    f"一键全清 [阶段 1 · 任务 {c_idx}/{len(task_queue)}] {crow['name']}："
+                                    f"{g_idx + 1}/{len(pending)} 组（累计提交 {counts['submitted']} / 失败 {counts['failed']}）"
+                                ),
+                            )
+                            if g_idx < len(pending) - 1:
+                                if self._sleep_interruptible(job_id, interval):
+                                    stopped_any = True
+                                    break
+                        except Exception as exc:  # noqa: BLE001
+                            counts["failed"] += 1
+                            self._job_log(
+                                job_id, "error",
+                                f"  ✗ {group['name']} 提交失败：{type(exc).__name__}: {exc}",
+                            )
+                            self._job_update(job_id, counts=dict(counts))
+                            if type(exc).__name__ == "UnipusRateLimited":
+                                wait = max(60.0, min(float(getattr(exc, "retry_after", 0) or 120.0), 180.0))
+                                self._job_log(
+                                    job_id, "warn",
+                                    f"  ⚠️ 触发平台限流，冷却 {wait:.0f}s 后继续下一门教材",
+                                )
+                                course_aborted = True
+                                if self._sleep_interruptible(job_id, wait):
+                                    stopped_any = True
+                                    break
+                    if not stopped_any:
+                        counts["courses_tasks_done"] += 1
+                        self._job_update(job_id, counts=dict(counts))
+
+            # -------- 阶段 2：逐本顺序刷满各教材目标学习时长 --------
+            if dur_queue and not stopped_any:
+                counts["phase"] = "duration"
+                round_cap_sec = max(30.0, float(round_minutes) * 60.0)
+                initial_queue_rem = max(1.0, float(total_dur_rem))
+                queue_elapsed_total = 0.0
+                self._job_log(
+                    job_id, "info",
+                    f"=== 阶段 2：按序 1× 实时刷满 {len(dur_queue)} 门教材的目标学习时长（共约 {_fmt_hms(total_dur_rem)}）===",
+                )
+                for d_idx, drow in enumerate(dur_queue, start=1):
+                    if self._cancelled(job_id):
+                        stopped_any = True
+                        break
+                    cid = str(drow["course_id"])
+                    cobj = all_course_objs.get(cid)
+                    if cobj is None:
+                        continue
+                    self._restore_session(job_id, adapter, credentials)
+                    unipus_client = adapter.client()
+                    session = unipus_client.session
+                    token = unipus_client.auth_headers(
+                        unipus_endpoints.UnipusApp.UCONTENT
+                    )[unipus_endpoints.UCONTENT_AUTH_HEADER]
+
+                    try:
+                        try:
+                            tree = asyncio.run(
+                                adapter.native_course_tree(
+                                    cobj, with_state=False, with_study_record=True
+                                )
+                            )
+                        except TypeError:
+                            tree = asyncio.run(adapter.native_course_tree(cobj, with_state=False))
+                    except Exception as exc:  # noqa: BLE001
+                        self._job_log(
+                            job_id, "error",
+                            f"✗ 读取《{drow['name']}》时长目录失败：{type(exc).__name__}: {exc}（跳过该门继续下一门）",
+                        )
+                        continue
+
+                    instance_id = str((tree or {}).get("instance_id") or "")
+                    page_base = str((tree or {}).get("page_base") or "")
+                    if not instance_id or not page_base:
+                        self._job_log(job_id, "warn", f"⚠️ 《{drow['name']}》缺少任务页地址，跳过时长刷取")
+                        continue
+
+                    goal = self._extract_unipus_duration_goal(tree, course_name=cobj.name)
+                    if goal["target_seconds"] is None or goal["target_seconds"] <= 0:
+                        self._job_log(job_id, "warn", f"⚠️ 《{drow['name']}》未读取到目标时长，跳过")
+                        continue
+
+                    target_sec = float(goal["target_seconds"])
+                    baseline_sec = float(goal["current_seconds"])
+                    current_sec = baseline_sec
+                    if current_sec >= target_sec:
+                        counts["courses_duration_done"] += 1
+                        self._job_log(
+                            job_id, "ok",
+                            f"✓ [时长 {d_idx}/{len(dur_queue)}]《{drow['name']}》已达标（{_fmt_hms(current_sec)} / {_fmt_hms(target_sec)}），自动切换下一本",
+                        )
+                        continue
+
+                    picked_groups, _ = api_actions._unipus_study_pick_groups(tree)
+                    if not picked_groups:
+                        self._job_log(job_id, "warn", f"⚠️ 《{drow['name']}》无可用必修学习组，跳过")
+                        continue
+
+                    async def _resolve_book_targets() -> list[Any]:
+                        cache: dict[str, list[str]] = {}
+                        warns: list[str] = []
+                        resolved: list[Any] = []
+                        for grp in picked_groups:
+                            uid = str(grp.get("unit_id") or "")
+                            if not uid:
+                                continue
+                            micros = await api_actions._unipus_unit_micros(
+                                unipus_client, instance_id, uid, session.open_id, cache, warns
+                            )
+                            if not micros:
+                                continue
+                            resolved.append(
+                                duration_mod.TaskTarget(
+                                    instance=instance_id,
+                                    unit=uid,
+                                    group=str(grp.get("id") or ""),
+                                    micro=micros[0],
+                                    name=str(grp.get("name") or ""),
+                                )
+                            )
+                            if len(resolved) >= min(12, len(picked_groups)):
+                                break
+                        return resolved
+
+                    base_targets = asyncio.run(_resolve_book_targets())
+                    if not base_targets:
+                        self._job_log(job_id, "warn", f"⚠️ 《{drow['name']}》未读到真实 micro，跳过")
+                        continue
+
+                    self._job_log(
+                        job_id, "info",
+                        f"→ [时长 {d_idx}/{len(dur_queue)}]《{drow['name']}》：当前 {_fmt_hms(current_sec)} / 目标 {_fmt_hms(target_sec)}（还差 {_fmt_hms(target_sec - current_sec)}）",
+                    )
+
+                    def _read_book_sr() -> float | None:
+                        try:
+                            if hasattr(adapter, "_fetch_study_record") and tree and tree.get("units"):
+                                sr_now = asyncio.run(adapter._fetch_study_record(cobj, tree["units"]))
+                                if isinstance(sr_now, dict):
+                                    if isinstance(sr_now.get("required_seconds"), (int, float)):
+                                        return max(0.0, float(sr_now["required_seconds"]))
+                                    if isinstance(sr_now.get("summary_seconds"), (int, float)):
+                                        return max(0.0, float(sr_now["summary_seconds"]))
+                            try:
+                                ft = asyncio.run(
+                                    adapter.native_course_tree(
+                                        cobj, with_state=False, with_study_record=True
+                                    )
+                                )
+                            except TypeError:
+                                ft = asyncio.run(adapter.native_course_tree(cobj, with_state=False))
+                            return float(
+                                self._extract_unipus_duration_goal(ft, course_name=cobj.name)["current_seconds"]
+                            )
+                        except Exception:  # noqa: BLE001
+                            return None
+
+                    book_round = 0
+                    book_stalls = 0
+                    prev_portal_sec: float | None = baseline_sec
+                    max_book_rounds = max(60, int(math.ceil((target_sec / max(30.0, round_cap_sec)) * 2)) + 5)
+
+                    while current_sec < target_sec and book_round < max_book_rounds:
+                        if self._cancelled(job_id):
+                            stopped_any = True
+                            break
+                        book_round += 1
+                        if book_round > 1:
+                            self._restore_session(job_id, adapter, credentials)
+                            unipus_client = adapter.client()
+                            session = unipus_client.session
+                            token = unipus_client.auth_headers(
+                                unipus_endpoints.UnipusApp.UCONTENT
+                            )[unipus_endpoints.UCONTENT_AUTH_HEADER]
+
+                        rem_book = max(0.0, target_sec - current_sec)
+                        if rem_book <= 0:
+                            break
+                        cushion = 30.0 if (rem_book <= round_cap_sec and round_cap_sec >= 120.0) else 0.0
+                        run_sec = min(round_cap_sec, rem_book + cushion)
+                        if round_cap_sec >= 30.0:
+                            run_sec = max(30.0, run_sec)
+                        seg_count = 1 if run_sec <= 360.0 else max(1, min(24, int(round(run_sec / 300.0))))
+                        per_seg = run_sec / seg_count
+                        offset = (book_round - 1) * seg_count
+                        round_targets = [
+                            base_targets[(offset + i) % len(base_targets)]
+                            for i in range(seg_count)
+                        ]
+                        book_round_start = current_sec
+                        r_tracker = {"last_hb": 0.0}
+
+                        def _all_dur_event(kind: str, payload: dict[str, Any]) -> None:
+                            el_r = float(payload.get("elapsed") or 0.0)
+                            live_book_cur = min(target_sec, book_round_start + el_r)
+                            live_book_pct = int(round((live_book_cur / max(1.0, target_sec)) * 100))
+                            live_queue_el = queue_elapsed_total + el_r
+                            q_ratio = max(0.0, min(1.0, live_queue_el / initial_queue_rem))
+                            overall_pct = min(99, dur_base + int(round(q_ratio * dur_span)))
+                            counts["elapsed_seconds"] = int(round(live_queue_el))
+                            counts["remaining_duration_seconds"] = int(round(max(0.0, initial_queue_rem - live_queue_el)))
+                            if kind == "tick":
+                                name_t = str(payload.get("target_name") or "")
+                                self._job_update(
+                                    job_id,
+                                    progress=overall_pct,
+                                    counts=dict(counts),
+                                    summary=(
+                                        f"一键全清 [阶段 2 · 时长 {d_idx}/{len(dur_queue)} · 第 {book_round} 轮] "
+                                        f"{drow['name']} ({name_t})：本课 {_fmt_hms(live_book_cur)} / {_fmt_hms(target_sec)}（{live_book_pct}%）"
+                                        f" · 已达标 {counts['courses_duration_done']}/{len(dur_queue)} 门"
+                                    ),
+                                )
+                                if el_r - r_tracker["last_hb"] >= 30.0:
+                                    r_tracker["last_hb"] = el_r
+                                    self._job_log(
+                                        job_id, "info",
+                                        f"  …[时长 {d_idx}/{len(dur_queue)} 第 {book_round} 轮] {name_t}："
+                                        f"本课 {_fmt_hms(live_book_cur)} / {_fmt_hms(target_sec)}（{live_book_pct}%）",
+                                    )
+                            elif kind == "target_stop":
+                                held_s = float(payload.get("held_seconds") or 0.0)
+                                name_t = str(payload.get("name") or payload.get("group") or "")
+                                self._job_log(
+                                    job_id, "ok" if payload.get("ok") else "warn",
+                                    f"  ✓ [时长 {d_idx}/{len(dur_queue)} 第 {book_round} 轮] {name_t} 结算 {held_s:.0f}s",
+                                )
+
+                        rep = duration_mod.run_task_duration(
+                            session.open_id,
+                            token,
+                            round_targets,
+                            seconds=per_seg,
+                            page_base=page_base,
+                            confirm=True,
+                            should_stop=lambda: self._cancelled(job_id),
+                            on_event=_all_dur_event,
+                            tick_interval=2.0,
+                        )
+                        r_timed = int(round(float(rep.timed_seconds or 0.0)))
+                        counts["timed_seconds"] += r_timed
+                        queue_elapsed_total += float(sum(r.held_seconds for r in rep.records) or r_timed)
+                        counts["elapsed_seconds"] = int(round(queue_elapsed_total))
+
+                        if getattr(rep, "stopped", "") == "cancelled" or self._cancelled(job_id):
+                            stopped_any = True
+                            self._job_log(
+                                job_id, "warn",
+                                f"⚠️ 一键全清已手动停止（已结算当前分段，本次累计结算 {counts['timed_seconds']} 秒）",
+                            )
+                            break
+
+                        fresh_sec: float | None = None
+                        if r_timed > 0:
+                            expected_floor = max(5.0, float(r_timed) * 0.5)
+                            poll_budget = 45.0 if round_cap_sec >= 120.0 else 0.0
+                            waited_rb = 0.0
+                            while True:
+                                fresh_sec = _read_book_sr()
+                                if (
+                                    fresh_sec is not None
+                                    and prev_portal_sec is not None
+                                    and (fresh_sec - prev_portal_sec) >= expected_floor
+                                ):
+                                    break
+                                if waited_rb >= poll_budget or self._cancelled(job_id):
+                                    break
+                                if self._sleep_interruptible(job_id, min(8.0, poll_budget - waited_rb)):
+                                    stopped_any = True
+                                    break
+                                waited_rb += 8.0
+                        if stopped_any:
+                            break
+
+                        if fresh_sec is not None and (prev_portal_sec is None or fresh_sec > prev_portal_sec):
+                            delta_v = max(0.0, fresh_sec - (prev_portal_sec or baseline_sec))
+                            prev_portal_sec = fresh_sec
+                            current_sec = fresh_sec
+                            counts["verified_seconds"] += int(round(delta_v))
+                            counts["credited_seconds"] = max(counts["verified_seconds"], counts["timed_seconds"])
+                            book_stalls = 0
+                        elif r_timed > 0 and (rep.acks_ok > 0 or not rep.error):
+                            current_sec += float(r_timed)
+                            counts["credited_seconds"] = max(counts["verified_seconds"], counts["timed_seconds"])
+                            book_stalls = 0
+                        else:
+                            book_stalls += 1
+                            self._job_log(
+                                job_id, "warn",
+                                f"  ⚠️ 《{drow['name']}》第 {book_round} 轮未能结算有效时长（{book_stalls}/3）",
+                            )
+                            if book_stalls >= 3:
+                                self._job_log(
+                                    job_id, "error",
+                                    f"  ✗ 《{drow['name']}》连续 3 轮无有效结算，跳过该门继续下一门教材",
+                                )
+                                break
+                            if self._sleep_interruptible(job_id, 15.0 * book_stalls):
+                                stopped_any = True
+                                break
+                            continue
+
+                        self._job_log(
+                            job_id, "ok",
+                            f"  ✓ 《{drow['name']}》第 {book_round} 轮完成：本课 {_fmt_hms(current_sec)} / {_fmt_hms(target_sec)}",
+                        )
+
+                    if stopped_any:
+                        break
+                    if current_sec >= target_sec:
+                        counts["courses_duration_done"] += 1
+                        self._job_update(job_id, counts=dict(counts))
+                        self._job_log(
+                            job_id, "ok",
+                            f"✓ [时长 {d_idx}/{len(dur_queue)}]《{drow['name']}》已刷满目标（{_fmt_hms(current_sec)} / {_fmt_hms(target_sec)}）！",
+                        )
+
+            final_status = "cancelled" if stopped_any else "done"
+            prefix = "已停止" if stopped_any else "完成"
+            parts_sum: list[str] = []
+            if task_queue:
+                parts_sum.append(
+                    f"课程任务 {counts['courses_tasks_done']}/{len(task_queue)} 门（提交 {counts['submitted']} / 失败 {counts['failed']}）"
+                )
+            if dur_queue:
+                parts_sum.append(
+                    f"目标时长达标 {counts['courses_duration_done']}/{len(dur_queue)} 门（本次结算 {counts['timed_seconds']} 秒）"
+                )
+            summary = f"{prefix}：" + "；".join(parts_sum)
+            if final_status == "done":
+                self._job_update(job_id, counts=dict(counts), progress=100)
+            else:
+                self._job_update(job_id, counts=dict(counts))
+            self._finish_batch_job(job_id, final_status, summary=summary)
+            self._job_log(job_id, "ok" if final_status == "done" else "warn", f"■ {summary}")
+            self._plog(platform, "ok" if final_status == "done" else "warn", f"■ 一键全清 {job_id} {summary}")
+        except Exception as exc:  # noqa: BLE001
+            message = f"{type(exc).__name__}: {exc}"
+            self._finish_batch_job(job_id, "failed", error=message)
+            self._job_log(job_id, "error", f"✗ {message}")
+            self._plog(platform, "error", f"✗ 一键全清 {job_id}：{message}")
+            log.exception("一键全清失败: %s", job_id)
         finally:
             if adapter is not None:
                 with contextlib.suppress(Exception):

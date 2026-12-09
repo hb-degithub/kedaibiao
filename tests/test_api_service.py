@@ -2296,3 +2296,584 @@ class TestBrushAndBatchLlmSubjective(ServiceTestBase):
             submitted_calls[0][1],
             {"9001": ["People travel to explore new cultures and broaden their horizons."]},
         )
+
+
+class TestBrushUntilTarget(ServiceTestBase):
+    """验证 U校园「自动刷时长到完成目标为止」多轮续跑、达标即停与异常处理。"""
+
+    def _make_fake_client(self) -> Any:
+        from kedaibiao.platforms.unipus import endpoints as unipus_endpoints
+
+        class FakeSession:
+            open_id = "open-target-1"
+            app_user_id = "10000001"
+
+        class FakeClient:
+            session = FakeSession()
+
+            def auth_headers(self, app: Any) -> dict[str, str]:
+                return {unipus_endpoints.UCONTENT_AUTH_HEADER: "tok-target"}
+
+        return FakeClient()
+
+    def _make_tree(self, *, required_seconds: float, max_hours: float = 10.0) -> dict[str, Any]:
+        return {
+            "course": "测试班 · 视听说教程3",
+            "instance_id": "course-v2:demo+nsce_3_vls_3+20240227",
+            "page_base": "https://uai.unipus.cn/course/demo",
+            "group_count": 2,
+            "required_count": 2,
+            "study_record": {
+                "realtime": True,
+                "required_seconds": required_seconds,
+                "total_seconds": required_seconds,
+                "summary_seconds": required_seconds,
+            },
+            "grade": {
+                "items": [],
+                "plan": {
+                    "name": "系统默认方案",
+                    "children": [{
+                        "name": "必修学习时长",
+                        "item": 30,
+                        "config": {
+                            "maxHours": 20,
+                            "detailConfig": {
+                                "course-v2:Unipus+nsce_3_vls_3+20240227": {
+                                    "minHours": 0,
+                                    "maxHours": max_hours,
+                                    "percent": 20,
+                                },
+                            },
+                        },
+                    }],
+                },
+            },
+            "units": [{
+                "id": "u1",
+                "name": "Unit 1",
+                "groups": [
+                    {"id": "g1", "unit_id": "u1", "name": "Learning objectives", "required": True, "is_study": True, "type": "text-learn"},
+                    {"id": "g2", "unit_id": "u1", "name": "Exercise 1", "required": True, "is_study": True, "type": "video-point-read"},
+                ],
+            }],
+        }
+
+    def test_until_target_validation_guards(self) -> None:
+        with self.assertRaises(ConsoleError) as ctx_pool:
+            self.service.start_brush(
+                NATIVE, course="c1", mode="duration", duration_strategy="pool", until_target=True
+            )
+        self.assertEqual(ctx_pool.exception.status, 400)
+        self.assertIn("真实任务模式", str(ctx_pool.exception))
+
+        with self.assertRaises(ConsoleError) as ctx_sub:
+            self.service.start_brush(
+                NATIVE, course="c1", mode="submit", until_target=True
+            )
+        self.assertEqual(ctx_sub.exception.status, 400)
+
+        with self.assertRaises(ConsoleError) as ctx_hours:
+            self.service.start_brush(
+                NATIVE, course="c1", mode="duration", until_target=True, target_hours=99
+            )
+        self.assertEqual(ctx_hours.exception.status, 400)
+
+    def test_until_target_multi_round_runs_until_portal_reaches_goal(self) -> None:
+        from kedaibiao.api import actions as api_actions
+        from kedaibiao.platforms.unipus import duration as duration_mod
+
+        self.addCleanup(self.service.wait_for_idle, 5.0)
+        portal_state = {"seconds": 30000.0}  # 距 10 小时 (36000s) 还差 6000s (100 分钟)
+        round_calls: list[dict[str, Any]] = []
+        fake_client = self._make_fake_client()
+
+        async def fake_tree(adapter_self: Any, course: Any, **kwargs: Any) -> dict[str, Any]:
+            return self._make_tree(required_seconds=portal_state["seconds"], max_hours=10.0)
+
+        async def fake_fetch_sr(adapter_self: Any, course: Any, units: Any) -> dict[str, Any]:
+            return {"realtime": True, "required_seconds": portal_state["seconds"], "summary_seconds": portal_state["seconds"]}
+
+        async def fake_micros(client: Any, inst: str, uid: str, oid: str, cache: dict[str, Any], warns: list[str]) -> list[str]:
+            return ["micro-1"]
+
+        def fake_run_task(
+            open_id: str, token: str, targets: Any, *, seconds: float, page_base: str,
+            confirm: bool = False, should_stop: Any = None, on_event: Any = None, **kwargs: Any
+        ) -> Any:
+            planned_total = int(round(seconds * len(targets)))
+            round_calls.append({"targets": len(targets), "seconds": seconds, "planned_total": planned_total})
+            if on_event:
+                on_event("joined", {"joined": True})
+                on_event("target_start", {"index": 0, "total": len(targets), "name": targets[0].name, "ok": True, "code": 0})
+                on_event("tick", {"target_index": 0, "targets_total": len(targets), "target_name": targets[0].name, "elapsed": planned_total / 2, "pings_sent": 1, "pongs_received": 1})
+                on_event("target_stop", {"index": len(targets) - 1, "total": len(targets), "name": targets[-1].name, "held_seconds": planned_total, "cumulative_timed_seconds": planned_total, "completed_targets": len(targets), "ok": True, "code": 0})
+            portal_state["seconds"] += planned_total
+            rec = duration_mod.TaskTargetRecord(
+                index=0,
+                target=targets[0],
+                held_seconds=float(planned_total),
+                start_timer_ms=1000,
+                stop_timer_ms=1000 + planned_total * 1000,
+                start_ack=duration_mod.TaskAck(index=1, code=0, ok=True),
+                stop_ack=duration_mod.TaskAck(index=2, code=0, ok=True),
+            )
+            return duration_mod.TaskDurationReport(
+                plan=duration_mod.plan_task_duration(open_id, token, targets, seconds=seconds, page_base=page_base),
+                dry_run=False,
+                connected=True,
+                joined=True,
+                records=[rec],
+            )
+
+        with (
+            mock.patch.object(NativeBatchAdapter, "client", return_value=fake_client, create=True),
+            mock.patch.object(NativeBatchAdapter, "native_course_tree", fake_tree, create=True),
+            mock.patch.object(NativeBatchAdapter, "_fetch_study_record", fake_fetch_sr, create=True),
+            mock.patch.object(api_actions, "_unipus_unit_micros", fake_micros),
+            mock.patch.object(duration_mod, "run_task_duration", fake_run_task),
+        ):
+            job = self.service.start_brush(
+                NATIVE, course="c1", mode="duration", confirm=True,
+                until_target=True, round_minutes=60.0,
+            )
+            self.assertTrue(job["until_target"])
+            self.assertTrue(self.service.wait_for_idle(timeout=5.0))
+
+        done = self.service.job(job["job_id"])
+        self.assertEqual(done["status"], "done", done)
+        self.assertEqual(done["progress"], 100)
+        self.assertEqual(len(round_calls), 2, f"100 分钟按 60 分钟/轮应跑 2 轮，实际 {round_calls}")
+        self.assertEqual(round_calls[0]["planned_total"], 3600)
+        self.assertEqual(round_calls[1]["planned_total"], 2430)  # 余 2400s + 30s 安全缓冲
+        self.assertEqual(done["counts"]["round"], 2)
+        self.assertGreaterEqual(done["counts"]["current_seconds"], 36000)
+        self.assertEqual(done["counts"]["remaining_seconds"], 0)
+        self.assertIn("已刷满目标", done["summary"])
+
+    def test_until_target_already_reached_finishes_immediately(self) -> None:
+        from kedaibiao.platforms.unipus import duration as duration_mod
+
+        self.addCleanup(self.service.wait_for_idle, 5.0)
+        fake_client = self._make_fake_client()
+
+        async def fake_tree(adapter_self: Any, course: Any, **kwargs: Any) -> dict[str, Any]:
+            return self._make_tree(required_seconds=36500.0, max_hours=10.0)
+
+        with (
+            mock.patch.object(NativeBatchAdapter, "client", return_value=fake_client, create=True),
+            mock.patch.object(NativeBatchAdapter, "native_course_tree", fake_tree, create=True),
+            mock.patch.object(duration_mod, "run_task_duration", side_effect=AssertionError("已达标不应建立计时连接")),
+        ):
+            job = self.service.start_brush(
+                NATIVE, course="c1", mode="duration", confirm=True, until_target=True,
+            )
+            self.assertTrue(self.service.wait_for_idle(timeout=5.0))
+
+        done = self.service.job(job["job_id"])
+        self.assertEqual(done["status"], "done", done)
+        self.assertEqual(done["progress"], 100)
+        self.assertIn("已达到目标时长", done["summary"])
+
+    def test_until_target_dry_run_previews_rounds(self) -> None:
+        from kedaibiao.api import actions as api_actions
+        from kedaibiao.platforms.unipus import duration as duration_mod
+
+        self.addCleanup(self.service.wait_for_idle, 5.0)
+        fake_client = self._make_fake_client()
+
+        async def fake_tree(adapter_self: Any, course: Any, **kwargs: Any) -> dict[str, Any]:
+            return self._make_tree(required_seconds=30000.0, max_hours=10.0)
+
+        async def fake_micros(client: Any, inst: str, uid: str, oid: str, cache: dict[str, Any], warns: list[str]) -> list[str]:
+            return ["micro-1"]
+
+        with (
+            mock.patch.object(NativeBatchAdapter, "client", return_value=fake_client, create=True),
+            mock.patch.object(NativeBatchAdapter, "native_course_tree", fake_tree, create=True),
+            mock.patch.object(api_actions, "_unipus_unit_micros", fake_micros),
+            mock.patch.object(duration_mod, "run_task_duration", side_effect=AssertionError("干跑不应连 WS")),
+        ):
+            job = self.service.start_brush(
+                NATIVE, course="c1", mode="duration", confirm=False, until_target=True, round_minutes=60.0,
+            )
+            self.assertTrue(self.service.wait_for_idle(timeout=5.0))
+
+        done = self.service.job(job["job_id"])
+        self.assertEqual(done["status"], "done", done)
+        self.assertIn("预计分 2 轮", done["summary"])
+
+    def test_until_target_aborts_after_three_consecutive_stalls(self) -> None:
+        from kedaibiao.api import actions as api_actions
+        from kedaibiao.platforms.unipus import duration as duration_mod
+
+        self.addCleanup(self.service.wait_for_idle, 5.0)
+        fake_client = self._make_fake_client()
+
+        async def fake_tree(adapter_self: Any, course: Any, **kwargs: Any) -> dict[str, Any]:
+            return self._make_tree(required_seconds=1000.0, max_hours=10.0)
+
+        async def fake_micros(client: Any, inst: str, uid: str, oid: str, cache: dict[str, Any], warns: list[str]) -> list[str]:
+            return ["micro-1"]
+
+        def fake_fail_task(open_id: str, token: str, targets: Any, *, seconds: float, page_base: str, **kwargs: Any) -> Any:
+            return duration_mod.TaskDurationReport(
+                plan=duration_mod.plan_task_duration(open_id, token, targets, seconds=seconds, page_base=page_base),
+                dry_run=False,
+                records=[],
+                error="ws disconnected",
+            )
+
+        with (
+            mock.patch.object(NativeBatchAdapter, "client", return_value=fake_client, create=True),
+            mock.patch.object(NativeBatchAdapter, "native_course_tree", fake_tree, create=True),
+            mock.patch.object(api_actions, "_unipus_unit_micros", fake_micros),
+            mock.patch.object(duration_mod, "run_task_duration", fake_fail_task),
+            mock.patch.object(self.service, "_sleep_interruptible", return_value=False),
+        ):
+            job = self.service.start_brush(
+                NATIVE, course="c1", mode="duration", confirm=True, until_target=True, round_minutes=60.0,
+            )
+            self.assertTrue(self.service.wait_for_idle(timeout=5.0))
+
+        done = self.service.job(job["job_id"])
+        self.assertEqual(done["status"], "failed", done)
+        self.assertIn("连续 3 轮未能结算有效时长", done["error"])
+
+
+class TestAccountPendingAndAutoCompleteAll(ServiceTestBase):
+    """验证 U校园账号级一键统计未完成（任务 + 时长 + 考试）与一键按序全清。"""
+
+    def _setup_mock_courses(self) -> tuple[list[Course], dict[str, dict[str, Any]], dict[str, float]]:
+        import time as _t
+        now_ms = int(_t.time() * 1000)
+        future_ms = now_ms + 30 * 86400 * 1000
+        past_ms = now_ms - 30 * 86400 * 1000
+
+        courses = [
+            Course(
+                remote_id="c-book-a",
+                name="测试班 · 视听说教程2",
+                raw={
+                    "class_name": "测试班", "class_id": "cls-1",
+                    "course_instance_id": "course-v2:demo+nsce_3_vls_2+20240227",
+                    "course_resource_id": "res-a", "activated": True,
+                    "finish_point_num": 1, "total_point_num": 3,
+                },
+            ),
+            Course(
+                remote_id="c-book-b",
+                name="测试班 · 视听说教程3",
+                raw={
+                    "class_name": "测试班", "class_id": "cls-1",
+                    "course_instance_id": "course-v2:demo+nsce_3_vls_3+20240227",
+                    "course_resource_id": "res-b", "activated": True,
+                    "finish_point_num": 20, "total_point_num": 20,
+                },
+            ),
+            Course(
+                remote_id="c-old",
+                name="上学期班 · 视听说教程1",
+                raw={
+                    "class_name": "上学期班", "class_id": "cls-0",
+                    "course_instance_id": "course-v2:demo+nsce_3_vls_1+20240130",
+                    "course_resource_id": "res-old", "activated": True,
+                    "finish_point_num": 18, "total_point_num": 18,
+                },
+            ),
+        ]
+        ledgers = {
+            "测试班": {
+                "items": [{
+                    "name": "必修学习时长",
+                    "finish_process": "17:00:00",
+                    "books": [
+                        {"name": "视听说教程2", "duration": "09:00:00", "score": 90.0},
+                        {"name": "视听说教程3", "duration": "09:30:00", "score": 95.0},
+                    ],
+                }],
+                "plan": {
+                    "archived": False, "cycleEnd": future_ms,
+                    "children": [{
+                        "name": "必修学习时长", "item": 30,
+                        "config": {
+                            "maxHours": 20,
+                            "detailConfig": {
+                                "course-v2:Unipus+nsce_3_vls_2+20240227": {"maxHours": 10},
+                                "course-v2:Unipus+nsce_3_vls_3+20240227": {"maxHours": 10},
+                            },
+                        },
+                    }],
+                },
+            },
+            "上学期班": {
+                "items": [],
+                "plan": {"archived": False, "cycleEnd": past_ms, "children": []},
+            },
+        }
+        portal_sec = {
+            "c-book-a": 9 * 3600.0,       # 差 1 小时 (3600s)
+            "c-book-b": 9.5 * 3600.0,     # 差 0.5 小时 (1800s)
+            "c-old": 20 * 3600.0,
+        }
+        return courses, ledgers, portal_sec
+
+    def _make_fake_client(self) -> Any:
+        from kedaibiao.platforms.unipus import endpoints as unipus_endpoints
+
+        class FakeSession:
+            open_id = "open-all-1"
+            app_user_id = "10000001"
+
+        class FakeClient:
+            session = FakeSession()
+
+            def auth_headers(self, app: Any) -> dict[str, str]:
+                return {unipus_endpoints.UCONTENT_AUTH_HEADER: "tok-all"}
+
+        return FakeClient()
+
+    def test_pending_summary_aggregates_active_courses_and_exams(self) -> None:
+        from kedaibiao.platforms.unipus import duration as duration_mod
+
+        itest_id = self.bind_account("itest", username="stu")
+        courses, ledgers, portal_sec = self._setup_mock_courses()
+        fake_client = self._make_fake_client()
+
+        async def fake_list_courses(adapter_self: Any) -> list[Course]:
+            return courses
+
+        async def fake_ledger(adapter_self: Any, c: Course) -> dict[str, Any]:
+            return ledgers[(c.raw or {})["class_name"]]
+
+        async def fake_exams(adapter_self: Any) -> list[dict[str, Any]]:
+            return [{"exam_id": "ex-1", "name": "单元测验 B3U2", "status": 2, "end_at": "2026-12-20 23:55"}]
+
+        async def fake_sr_summary(client: Any, resource_id: str, app_user_id: str) -> dict[str, Any]:
+            mapping = {"res-a": portal_sec["c-book-a"], "res-b": portal_sec["c-book-b"]}
+            return {"duration": mapping.get(resource_id)}
+
+        with (
+            mock.patch.object(NativeBatchAdapter, "client", return_value=fake_client, create=True),
+            mock.patch.object(NativeBatchAdapter, "list_courses", fake_list_courses),
+            mock.patch.object(NativeBatchAdapter, "native_grade_ledger", fake_ledger, create=True),
+            mock.patch.object(NativeBatchAdapter, "list_portal_exams", fake_exams, create=True),
+            mock.patch.object(duration_mod, "read_study_total", fake_sr_summary),
+        ):
+            res = self.service.unipus_pending_summary(NATIVE)
+
+        tot = res["totals"]
+        self.assertEqual(tot["courses_total"], 3)
+        self.assertEqual(tot["active_courses"], 2)
+        self.assertEqual(tot["ended_courses"], 1)
+        self.assertEqual(tot["pending_tasks"], 2)
+        self.assertEqual(tot["courses_with_pending_tasks"], 1)
+        self.assertEqual(tot["courses_with_pending_duration"], 2)
+        self.assertEqual(tot["remaining_duration_seconds"], 5400)
+        self.assertTrue(res["itest_account_matched"])
+        self.assertEqual(res["itest_account_id"], itest_id)
+        self.assertEqual(tot["pending_exams"], 1)
+        self.assertEqual(len(res["exams"]), 1)
+        by_id = {c["course_id"]: c for c in res["courses"]}
+        self.assertTrue(by_id["c-book-a"]["needs_action"])
+        self.assertTrue(by_id["c-book-b"]["needs_action"])
+        self.assertFalse(by_id["c-old"]["needs_action"])
+
+    def test_pending_summary_hides_portal_exams_when_itest_account_differs(self) -> None:
+        from kedaibiao.platforms.unipus import duration as duration_mod
+
+        courses, ledgers, portal_sec = self._setup_mock_courses()
+        fake_client = self._make_fake_client()
+        exam_calls: list[int] = []
+
+        async def fake_list_courses(adapter_self: Any) -> list[Course]:
+            return courses
+
+        async def fake_ledger(adapter_self: Any, c: Course) -> dict[str, Any]:
+            return ledgers[(c.raw or {})["class_name"]]
+
+        async def fake_exams(adapter_self: Any) -> list[dict[str, Any]]:
+            exam_calls.append(1)
+            return [{"exam_id": "ex-1", "name": "单元测验 B3U2", "status": 2, "end_at": "2026-12-20 23:55"}]
+
+        async def fake_sr_summary(client: Any, resource_id: str, app_user_id: str) -> dict[str, Any]:
+            mapping = {"res-a": portal_sec["c-book-a"], "res-b": portal_sec["c-book-b"]}
+            return {"duration": mapping.get(resource_id)}
+
+        # 场景 1：未配置任何 iTEST 账号；场景 2：iTEST 配置的是另一个账号（other_stu != stu）
+        for setup_other in (False, True):
+            if setup_other:
+                self.bind_account("itest", username="other_stu")
+            with (
+                mock.patch.object(NativeBatchAdapter, "client", return_value=fake_client, create=True),
+                mock.patch.object(NativeBatchAdapter, "list_courses", fake_list_courses),
+                mock.patch.object(NativeBatchAdapter, "native_grade_ledger", fake_ledger, create=True),
+                mock.patch.object(NativeBatchAdapter, "list_portal_exams", fake_exams, create=True),
+                mock.patch.object(duration_mod, "read_study_total", fake_sr_summary),
+            ):
+                res = self.service.unipus_pending_summary(NATIVE)
+            self.assertFalse(res["itest_account_matched"])
+            self.assertIsNone(res["itest_account_id"])
+            self.assertEqual(res["totals"]["pending_exams"], 0)
+            self.assertEqual(res["exams"], [])
+        self.assertEqual(exam_calls, [])
+
+    def test_auto_complete_all_validation(self) -> None:
+        with self.assertRaises(ConsoleError) as ctx:
+            self.service.start_unipus_auto_complete_all(
+                NATIVE, do_tasks=False, do_duration=False
+            )
+        self.assertEqual(ctx.exception.status, 400)
+
+    def test_auto_complete_all_dry_run_makes_zero_writes(self) -> None:
+        from kedaibiao.platforms.unipus import duration as duration_mod
+
+        self.addCleanup(self.service.wait_for_idle, 5.0)
+        courses, ledgers, portal_sec = self._setup_mock_courses()
+        fake_client = self._make_fake_client()
+
+        async def fake_list_courses(adapter_self: Any) -> list[Course]:
+            return courses
+
+        async def fake_ledger(adapter_self: Any, c: Course) -> dict[str, Any]:
+            return ledgers[(c.raw or {})["class_name"]]
+
+        async def fake_sr_summary(client: Any, resource_id: str, app_user_id: str) -> dict[str, Any]:
+            return {"duration": {"res-a": portal_sec["c-book-a"], "res-b": portal_sec["c-book-b"]}.get(resource_id)}
+
+        with (
+            mock.patch.object(NativeBatchAdapter, "client", return_value=fake_client, create=True),
+            mock.patch.object(NativeBatchAdapter, "list_courses", fake_list_courses),
+            mock.patch.object(NativeBatchAdapter, "native_grade_ledger", fake_ledger, create=True),
+            mock.patch.object(duration_mod, "read_study_total", fake_sr_summary),
+            mock.patch.object(NativeBatchAdapter, "native_submit", side_effect=AssertionError("干跑不得提交")),
+            mock.patch.object(duration_mod, "run_task_duration", side_effect=AssertionError("干跑不得计时")),
+        ):
+            job = self.service.start_unipus_auto_complete_all(NATIVE, confirm=False)
+            self.assertTrue(self.service.wait_for_idle(timeout=5.0))
+
+        done = self.service.job(job["job_id"])
+        self.assertEqual(done["status"], "done", done)
+        self.assertIn("待清任务 1 门（2 组）", done["summary"])
+        self.assertIn("待刷时长 2 门", done["summary"])
+
+    def test_auto_complete_all_live_runs_tasks_then_duration_across_books(self) -> None:
+        from kedaibiao.api import actions as api_actions
+        from kedaibiao.api.service import Viewer
+        from kedaibiao.platforms.unipus import duration as duration_mod
+        from kedaibiao.tasks.llm import LLMAnswerer
+
+        self.addCleanup(self.service.wait_for_idle, 5.0)
+        self.service.update_llm_config(
+            Viewer(user_id=1, is_superadmin=True, username="admin"),
+            {"base_url": "https://example.invalid/v1", "model": "demo-llm", "api_key": "sk-test"},
+        )
+        courses, ledgers, portal_sec = self._setup_mock_courses()
+        fake_client = self._make_fake_client()
+        events_order: list[str] = []
+
+        async def fake_list_courses(adapter_self: Any) -> list[Course]:
+            return courses
+
+        async def fake_ledger(adapter_self: Any, c: Course) -> dict[str, Any]:
+            return ledgers[(c.raw or {})["class_name"]]
+
+        async def fake_sr_summary(client: Any, resource_id: str, app_user_id: str) -> dict[str, Any]:
+            return {"duration": {"res-a": portal_sec["c-book-a"], "res-b": portal_sec["c-book-b"]}.get(resource_id)}
+
+        async def fake_tree(adapter_self: Any, c: Course, **kwargs: Any) -> dict[str, Any]:
+            cid = str(c.remote_id)
+            inst = (c.raw or {})["course_instance_id"]
+            groups = [
+                {"id": "g-obj", "unit_id": "u1", "name": "Exercise 1", "required": True, "finished": False, "is_study": True, "type": "text-learn", "needs_answer": False, "assignment_id": f"{cid}/g-obj"},
+                {"id": "g-subj", "unit_id": "u1", "name": "Exercise 2", "required": True, "finished": False, "is_study": False, "type": "short_answer", "needs_answer": True, "assignment_id": f"{cid}/g-subj"},
+            ] if cid == "c-book-a" else [
+                {"id": "g-study", "unit_id": "u1", "name": "Learning objectives", "required": True, "finished": True, "is_study": True, "type": "text-learn", "needs_answer": False, "assignment_id": f"{cid}/g-study"},
+            ]
+            return {
+                "course": c.name, "instance_id": inst, "page_base": f"https://uai.unipus.cn/course/{cid}",
+                "group_count": len(groups), "required_count": len(groups),
+                "study_record": {"realtime": True, "required_seconds": portal_sec[cid], "summary_seconds": portal_sec[cid]},
+                "grade": ledgers["测试班"],
+                "units": [{"id": "u1", "name": "Unit 1", "groups": groups}],
+            }
+
+        async def fake_fetch_sr(adapter_self: Any, c: Course, units: Any) -> dict[str, Any]:
+            sec = portal_sec[str(c.remote_id)]
+            return {"realtime": True, "required_seconds": sec, "summary_seconds": sec}
+
+        async def fake_plan(adapter_self: Any, aid: str) -> dict[str, Any]:
+            return {
+                "can_submit": True, "blockers": [],
+                "questions": [{
+                    "instanceId": "5501", "kind": "subjective", "child_count": 1,
+                    "has_standard_answer": False, "needs_answer": True, "wants_text": True,
+                    "stem": "Explain why.", "full_stem": "Explain why.",
+                }],
+            }
+
+        async def fake_submit(adapter_self: Any, aid: str, *, answer_overrides: Any = None) -> dict[str, Any]:
+            events_order.append(f"submit:{aid}:{'llm' if answer_overrides else 'std'}")
+            return {"code": 0, "ok": True}
+
+        async def fake_complete(llm_self: Any, system: str, user: str, *, max_tokens: int = 1200) -> str:
+            return "Because it improves comprehension."
+
+        async def fake_micros(client: Any, inst: str, uid: str, oid: str, cache: dict[str, Any], warns: list[str]) -> list[str]:
+            return ["micro-all"]
+
+        def fake_run_task(open_id: str, token: str, targets: Any, *, seconds: float, page_base: str, on_event: Any = None, **kwargs: Any) -> Any:
+            cid = page_base.rsplit("/", 1)[-1]
+            planned = int(round(seconds * len(targets)))
+            events_order.append(f"dur:{cid}:{planned}")
+            portal_sec[cid] += planned
+            if on_event:
+                on_event("tick", {"target_name": targets[0].name, "elapsed": planned / 2})
+                on_event("target_stop", {"name": targets[-1].name, "held_seconds": planned, "ok": True, "code": 0})
+            rec = duration_mod.TaskTargetRecord(
+                index=0, target=targets[0], held_seconds=float(planned),
+                start_timer_ms=1000, stop_timer_ms=1000 + planned * 1000,
+                start_ack=duration_mod.TaskAck(index=1, code=0, ok=True),
+                stop_ack=duration_mod.TaskAck(index=2, code=0, ok=True),
+            )
+            return duration_mod.TaskDurationReport(
+                plan=duration_mod.plan_task_duration(open_id, token, targets, seconds=seconds, page_base=page_base),
+                dry_run=False, connected=True, joined=True, records=[rec],
+            )
+
+        with (
+            mock.patch.object(NativeBatchAdapter, "client", return_value=fake_client, create=True),
+            mock.patch.object(NativeBatchAdapter, "list_courses", fake_list_courses),
+            mock.patch.object(NativeBatchAdapter, "native_grade_ledger", fake_ledger, create=True),
+            mock.patch.object(NativeBatchAdapter, "native_course_tree", fake_tree, create=True),
+            mock.patch.object(NativeBatchAdapter, "_fetch_study_record", fake_fetch_sr, create=True),
+            mock.patch.object(NativeBatchAdapter, "native_plan", fake_plan),
+            mock.patch.object(NativeBatchAdapter, "native_submit", fake_submit),
+            mock.patch.object(LLMAnswerer, "complete", fake_complete),
+            mock.patch.object(api_actions, "_unipus_unit_micros", fake_micros),
+            mock.patch.object(duration_mod, "read_study_total", fake_sr_summary),
+            mock.patch.object(duration_mod, "run_task_duration", fake_run_task),
+            mock.patch.object(self.service, "_sleep_interruptible", return_value=False),
+        ):
+            job = self.service.start_unipus_auto_complete_all(
+                NATIVE, confirm=True, round_minutes=60.0
+            )
+            self.assertTrue(self.service.wait_for_idle(timeout=5.0))
+
+        done = self.service.job(job["job_id"])
+        self.assertEqual(done["status"], "done", done)
+        self.assertEqual(done["progress"], 100)
+        self.assertEqual(done["counts"]["submitted"], 2)
+        self.assertEqual(done["counts"]["failed"], 0)
+        self.assertEqual(done["counts"]["courses_tasks_done"], 1)
+        self.assertEqual(done["counts"]["courses_duration_done"], 2)
+        # 严格先清任务点，再逐本顺序刷满目标时长
+        self.assertEqual(
+            events_order,
+            [
+                "submit:c-book-a/g-obj:std",
+                "submit:c-book-a/g-subj:llm",
+                "dur:c-book-a:3600",
+                "dur:c-book-b:1830",
+            ],
+        )

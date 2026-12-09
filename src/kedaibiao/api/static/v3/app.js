@@ -8,19 +8,20 @@
  *   5. 账号与设置 (settings) —— 平台账号（智能向导）| 大模型配置 | 系统与定时任务 | 用户管理(超管)
  */
 
-import { ConsoleClient } from './api.js?v=19';
+import { ConsoleClient } from './api.js?v=23';
 import {
   $, el, clear, append, btn, safeActionBtn, pill, statusDot,
   progressBar, widthClass, renderBars, card, emptyState, skeleton, field,
   kvList, renderTable, renderEnvelope, logView, renderLogsInto, toast,
   openDrawer, closeDrawer, initDrawerEvents, openAccountWizard,
-} from './components.js?v=19';
+} from './components.js?v=23';
 import {
-  openSubmitFlowDrawer, openUnipusBrushDrawer, openBatchSubmitDrawer,
+  openSubmitFlowDrawer, openUnipusBrushDrawer, openUnipusAccountPendingDrawer,
+  openBatchSubmitDrawer,
   openNeusoftStudyDrawer, openChaoxingDrawer, openItestAutoDrawer,
   openPigaiDrawer, openPincoPlanDrawer, openPlatformLogsDrawer,
   openExtraActionsDrawer,
-} from './workspaces.js?v=19';
+} from './workspaces.js?v=23';
 
 const client = new ConsoleClient();
 
@@ -985,6 +986,24 @@ async function renderPlatformView(root, seq) {
     rightActs.appendChild(sel);
   }
   if (plat.has_credentials && !expired) {
+    if (platName === 'unipus') {
+      rightActs.appendChild(btn('一键统计 / 全清', 'btn-primary btn-sm', () => {
+        openUnipusAccountPendingDrawer({
+          client, platLabel, account: acct,
+          itestAccounts: state.accounts.filter((a) => a.platform === 'itest'),
+          llm: state.overview?.llm || null,
+          trackJob, openJobLog: openJobLogDrawer,
+          onOpenItest: (itestAcctId) => {
+            const nav = { view: 'platform', opts: { platform: 'itest', tab: 'assignments' } };
+            if (itestAcctId && activeAccountOf('itest')?.id !== Number(itestAcctId)) {
+              switchPlatformAccount(Number(itestAcctId), { navigateTo: nav });
+            } else {
+              navigate('platform', nav.opts);
+            }
+          },
+        });
+      }));
+    }
     if (plat.native_submit_flow) {
       rightActs.appendChild(btn('一键全部提交', 'btn-soft btn-sm', () => {
         openBatchSubmitDrawer({
@@ -1513,6 +1532,33 @@ async function renderCoursesTab(host, platName, seq) {
     if (!courses.length) {
       host.appendChild(card(null, emptyState('📚', '暂无课程数据', '该平台未返回课程列表。')));
       return;
+    }
+
+    if (platName === 'unipus') {
+      const curAcct = activeAccountOf('unipus');
+      const banner = el('div', 'alert row-between');
+      banner.appendChild(el(
+        'span',
+        'small',
+        '需要清完当前账号下所有未完成教材的任务点与考核学习时长？点右侧按钮一键汇总并按序自动全清（同账号按序防限流与时长摊薄，多账号可独立并发）。',
+      ));
+      banner.appendChild(btn('一键统计未完成 / 一键全清', 'btn-primary btn-sm', () => {
+        openUnipusAccountPendingDrawer({
+          client, platLabel, account: curAcct,
+          itestAccounts: state.accounts.filter((a) => a.platform === 'itest'),
+          llm: state.overview?.llm || null,
+          trackJob, openJobLog: openJobLogDrawer,
+          onOpenItest: (itestAcctId) => {
+            const nav = { view: 'platform', opts: { platform: 'itest', tab: 'assignments' } };
+            if (itestAcctId && activeAccountOf('itest')?.id !== Number(itestAcctId)) {
+              switchPlatformAccount(Number(itestAcctId), { navigateTo: nav });
+            } else {
+              navigate('platform', nav.opts);
+            }
+          },
+        });
+      }));
+      host.appendChild(banner);
     }
 
     const grid = el('div', 'course-grid');
