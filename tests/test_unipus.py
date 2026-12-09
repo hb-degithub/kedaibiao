@@ -2289,3 +2289,107 @@ class TestScoreV2(unittest.IsolatedAsyncioTestCase):
         out = await adapter.native_plan_v2(course)
         self.assertEqual(out["value"]["planName"], "系统默认方案")
         self.assertEqual(json.loads(fake.calls[-1]["body"] or "{}")["courseInstanceId"], 342051)
+
+
+class TestStudyRecordInCourseTree(unittest.IsolatedAsyncioTestCase):
+    """教材树里的学习时长记录：必修与全部口径分离，失败优雅降级。"""
+
+    async def test_merges_realtime_unit_and_summary(self) -> None:
+        total_resp = json_response({
+            "code": 1, "msg": "SUCCESS",
+            "value": {
+                "totalDetail": {"duration": 127, "finishProgress": 9.0},
+                "unitList": [
+                    {"nodeId": "u1", "name": "Unit 1", "duration": 0},
+                    {"nodeId": "u2", "name": "Unit 2", "duration": 127},
+                ],
+            },
+        })
+        u1_resp = json_response({
+            "code": 1, "msg": "SUCCESS",
+            "value": {"list": [
+                {"nodeId": "g1_opt", "name": "Opt", "role": "group", "duration": 600},
+                {"nodeId": "g1_req", "name": "Req", "role": "group", "duration": None},
+            ]},
+        })
+        u2_resp = json_response({
+            "code": 1, "msg": "SUCCESS",
+            "value": {"list": [
+                {"nodeId": "g2_req", "name": "Req2", "role": "group", "duration": 127},
+            ]},
+        })
+        adapter, _ = make_adapter(total_resp, u1_resp, u2_resp)
+        adapter.client().session.app_user_id = "u-123"
+        adapter.client().session.open_id = "oid-456"
+        course = Course(
+            remote_id="20001188271", name="视听说教程2",
+            raw={"course_resource_id": "20001188271"},
+        )
+        units = [
+            {"id": "u1", "name": "Unit 1", "groups": [
+                {"id": "g1_opt", "required": False},
+                {"id": "g1_req", "required": True},
+            ]},
+            {"id": "u2", "name": "Unit 2", "groups": [
+                {"id": "g2_req", "required": True},
+            ]},
+        ]
+        rec = await adapter._fetch_study_record(course, units)
+        self.assertTrue(rec["realtime"])
+        self.assertEqual(rec["required_seconds"], 127.0)
+        self.assertEqual(rec["total_seconds"], 727.0)
+        self.assertEqual(rec["summary_seconds"], 127.0)
+        self.assertEqual(units[0]["duration_seconds"], 0.0)
+        self.assertEqual(units[0]["total_duration_seconds"], 600.0)
+        self.assertEqual(units[0]["groups"][0]["duration_seconds"], 600.0)
+        self.assertNotIn("duration_seconds", units[0]["groups"][1])
+        self.assertEqual(units[1]["duration_seconds"], 127.0)
+        self.assertEqual(units[1]["groups"][0]["duration_seconds"], 127.0)
+
+    async def test_missing_app_user_id_returns_empty(self) -> None:
+        adapter, fake = make_adapter()
+        adapter.client().session.app_user_id = ""
+        course = Course(remote_id="1", name="x", raw={"course_resource_id": "20001"})
+        self.assertEqual(await adapter._fetch_study_record(course, []), {})
+        self.assertEqual(len(fake.calls), 0)
+
+    async def test_reconciles_cross_semester_history_against_portal_finish_progress(self) -> None:
+        """跨学期共用教材时：ucontent 返旧 finished=True 但本班门户 finishProgress=None → 标 history_finished 并按本班未完成算。"""
+        total_resp = json_response({
+            "code": 1, "msg": "SUCCESS",
+            "value": {
+                "totalDetail": {"duration": 62, "finishProgress": 50.0},
+                "unitList": [{"nodeId": "u1", "name": "Unit 1", "duration": 62}],
+            },
+        })
+        u1_resp = json_response({
+            "code": 1, "msg": "SUCCESS",
+            "value": {"list": [
+                {"nodeId": "g_done", "name": "DoneInClass", "role": "group", "duration": 62, "finishProgress": 100.0},
+                {"nodeId": "g_hist", "name": "OldHistoryOnly", "role": "group", "duration": None, "finishProgress": None},
+            ]},
+        })
+        adapter, _ = make_adapter(total_resp, u1_resp)
+        adapter.client().session.app_user_id = "u-123"
+        adapter.client().session.open_id = "oid-456"
+        course = Course(
+            remote_id="20001188271", name="视听说教程2",
+            raw={"course_resource_id": "20001188271"},
+        )
+        units = [
+            {"id": "u1", "name": "Unit 1", "groups": [
+                {"id": "g_done", "required": True, "finished": True, "full_marks": True},
+                {"id": "g_hist", "required": True, "finished": True, "full_marks": True},
+            ]},
+        ]
+        await adapter._fetch_study_record(course, units)
+        g_done, g_hist = units[0]["groups"]
+        self.assertTrue(g_done["finished"])
+        self.assertTrue(g_done["portal_finished"])
+        self.assertFalse(g_done.get("history_finished", False))
+
+        self.assertFalse(g_hist["finished"], "本班门户未计入完成时不应显示为已完成")
+        self.assertFalse(g_hist["portal_finished"])
+        self.assertTrue(g_hist["engine_finished"])
+        self.assertTrue(g_hist["history_finished"])
+        self.assertFalse(g_hist["full_marks"])

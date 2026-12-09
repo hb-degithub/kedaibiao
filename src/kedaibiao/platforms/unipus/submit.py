@@ -657,8 +657,10 @@ def build_submit_plan(
                 "child_count": child_count,
                 "item_count": contributed,
                 "media_indexes": list(_media_indexes(question)),
-                # 给控制台干跑视图用的可读题面（表格里显示「这题是什么」）
+                # 给控制台干跑视图用的可读题面（表格里显示「这题是什么」）；
+                # full_stem 保留完整题面供大模型逐小题作答，避免多小题被 200 字截断。
                 "stem": (getattr(question, "stem", "") or "")[:200],
+                "full_stem": getattr(question, "stem", "") or "",
                 "answer": _comma_join(_all_answers(standard) if standard else ()),
                 "has_standard_answer": bool(standard and _all_answers(standard)),
                 "needs_answer": kind in SUBJECTIVE_KINDS,

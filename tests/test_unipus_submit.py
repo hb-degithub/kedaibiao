@@ -1080,3 +1080,23 @@ class TestAnswerOverrides(unittest.TestCase):
             standard_answers=None,
         )
         self.assertTrue(plan.rows[0]["needs_answer"])
+
+    def test_plan_rows_expose_full_stem_without_200_truncation(self) -> None:
+        import dataclasses
+        from kedaibiao.platforms.unipus import submit as S
+
+        long_stem = (
+            "1. First question about London? "
+            "2. Second question about shadowing? "
+            "3. Third question about New York and Andy's response? "
+            "4. Fourth question that lies well beyond 200 characters so LLM must not lose it!"
+            + (" extra context" * 15)
+        )
+        q = dataclasses.replace(self._question(child_count=4), stem=long_stem)
+        plan = S.build_submit_plan(
+            course_id="course-v2:x", group_id="g1", open_id="o1",
+            questions=[q],
+            standard_answers=None,
+        )
+        self.assertEqual(len(plan.rows[0]["stem"]), 200)
+        self.assertEqual(plan.rows[0]["full_stem"], long_stem)

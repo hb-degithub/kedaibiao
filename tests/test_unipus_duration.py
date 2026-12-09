@@ -1808,6 +1808,136 @@ class TestPoolProgressAndStop(unittest.TestCase):
         )
         self.assertEqual(report.stopped, "", "默认不是被停止的")
 
+    def test_reporter_on_event_emits_connected_kicked_r_set(self) -> None:
+        clock = VirtualClock()
+        events: list[tuple[str, dict]] = []
+        r_set_frame = '42/userActivities,["r_set",{"delta":35,"msUpdate":20261209}]'
+        transport = ScriptedTransport([OPEN_FRAME, JOIN_FRAME, r_set_frame, "3"])
+        report = report_duration(
+            "oid",
+            "tok",
+            30,
+            confirm=True,
+            enable_kick=True,
+            module="cmgt",
+            module_group="h5",
+            transport_factory=lambda: transport,
+            clock=clock,
+            sleeper=clock.sleep,
+            wall_clock_ms=lambda: 1700000000000,
+            on_event=lambda kind, payload: events.append((kind, payload)),
+        )
+        self.assertEqual(report.credited_seconds, 35.0)
+        kinds = [k for k, _ in events]
+        self.assertIn("connected", kinds)
+        self.assertIn("kicked", kinds)
+        self.assertIn("r_set", kinds)
+        r_set_payload = dict(events)["r_set"]
+        self.assertEqual(r_set_payload["delta"], 35.0)
+        self.assertEqual(r_set_payload["credited"], 35.0)
+
+    def test_pool_on_snapshot_reports_live_events_and_errors(self) -> None:
+        import threading
+
+        snapshots: list[dict] = []
+        lock = threading.Lock()
+        call_idx = {"n": 0}
+
+        def make_transport():
+            with lock:
+                idx = call_idx["n"]
+                call_idx["n"] += 1
+            if idx == 1:
+                # 第二个房间握手异常，确认 error 事件实时上报且不影响首个房间
+                return ScriptedTransport(["bad-frame"])
+            r_set_frame = '42/userActivities,["r_set",{"delta":42,"msUpdate":9901}]'
+            return ScriptedTransport([OPEN_FRAME, JOIN_FRAME, r_set_frame, "3"])
+
+        def fast_report(open_id, token, seconds, **kwargs):
+            clock = VirtualClock()
+            return report_duration(
+                open_id,
+                token,
+                30,
+                confirm=True,
+                enable_kick=kwargs.get("enable_kick", True),
+                module=kwargs.get("module", ""),
+                module_group=kwargs.get("module_group", ""),
+                transport_factory=make_transport,
+                clock=clock,
+                sleeper=clock.sleep,
+                wall_clock_ms=lambda: 1700000000000,
+                on_event=kwargs.get("on_event"),
+            )
+
+        from unittest import mock
+
+        with mock.patch.object(duration, "report_duration", side_effect=fast_report):
+            pool_report = duration.run_duration_pool(
+                "oid",
+                "tok",
+                seconds=30,
+                rooms=2,
+                confirm=True,
+                on_snapshot=lambda snap: snapshots.append(snap),
+                snapshot_interval=0.5,
+            )
+
+        self.assertEqual(pool_report.rooms_connected, 2)
+        self.assertEqual(pool_report.rooms_kicked, 1)
+        self.assertEqual(pool_report.credited_seconds, 42.0)
+        self.assertEqual(pool_report.r_set_updates, 1)
+        self.assertTrue(pool_report.errors)
+
+        events = [s["event"] for s in snapshots]
+        self.assertIn("started", events)
+        self.assertIn("connected", events)
+        self.assertIn("kicked", events)
+        self.assertIn("r_set", events)
+        self.assertIn("error", events)
+        r_set_snaps = [s for s in snapshots if s["event"] == "r_set"]
+        self.assertEqual(r_set_snaps[-1]["credited_seconds"], 42.0)
+        self.assertEqual(r_set_snaps[-1]["r_set_updates"], 1)
+
+    def test_task_duration_on_event_emits_lifecycle_and_stop(self) -> None:
+        clock = VirtualClock()
+        events: list[tuple[str, dict]] = []
+        target = duration.TaskTarget(
+            instance="inst-1",
+            unit="u1",
+            group="g1",
+            micro="m1",
+            name="Unit 1 Listening",
+        )
+        ack0 = '43/userActivities,0[{"code":0,"msg":"ok","concurrent":1}]'
+        ack1 = '43/userActivities,1[{"code":0,"msg":"ok"}]'
+        transport = ScriptedTransport([JOIN_FRAME, ack0, "3", ack1])
+        report = duration.run_task_duration(
+            "oid",
+            "tok",
+            [target],
+            seconds=40,
+            page_base="https://ucontent.unipus.cn/_explorationpc_default/pc.html?cid=1&cloudCurriculaId=2&courseResourceId=3",
+            confirm=True,
+            transport_factory=lambda: transport,
+            clock=clock,
+            sleeper=clock.sleep,
+            wall_clock_ms=lambda: int(1700000000000 + clock.now * 1000),
+            on_event=lambda kind, payload: events.append((kind, payload)),
+            tick_interval=2.0,
+        )
+        self.assertTrue(report.joined)
+        self.assertEqual(report.starts_sent, 1)
+        self.assertEqual(report.stops_sent, 1)
+        kinds = [k for k, _ in events]
+        self.assertIn("joined", kinds)
+        self.assertIn("target_start", kinds)
+        self.assertIn("target_stop", kinds)
+        stop_ev = [p for k, p in events if k == "target_stop"][-1]
+        self.assertTrue(stop_ev["ok"])
+        self.assertEqual(stop_ev["completed_targets"], 1)
+        self.assertGreaterEqual(stop_ev["cumulative_timed_seconds"], 39.0)
+
 
 if __name__ == "__main__":
     unittest.main()

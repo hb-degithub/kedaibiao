@@ -603,6 +603,13 @@ class UnipusAdapter(PlatformAdapter):
                 base = (group.raw or {}).get("base")
                 tab_type = (group.raw or {}).get("tab_type")
                 type_key, type_label = parsing.task_type_of(base, tab_type)
+                base_parts = [
+                    part.strip() for part in str(base or "").split(",") if part.strip()
+                ]
+                has_subjective_hint = (
+                    type_key in parsing.SUBJECTIVE_TYPES
+                    or any(part in parsing.SUBJECTIVE_TYPES for part in base_parts)
+                )
                 entry: dict[str, Any] = {
                     "id": group.group_id,
                     "name": group.name or group.group_id,
@@ -614,7 +621,7 @@ class UnipusAdapter(PlatformAdapter):
                     "tab_type": tab_type,
                     "type": type_key,
                     "type_label": type_label,
-                    "needs_answer": type_key in parsing.SUBJECTIVE_TYPES,
+                    "needs_answer": has_subjective_hint,
                     "is_study": type_key in parsing.STUDY_TYPES,
                 }
                 want_state = with_state and (
@@ -651,18 +658,44 @@ class UnipusAdapter(PlatformAdapter):
                                 "full_marks": state["full_marks"],
                             }
                         )
-                    except UnipusError as exc:
+                    except (UnipusError, OSError) as exc:
                         entry["state_error"] = f"{type(exc).__name__}: {exc}"
 
             await asyncio.gather(*(_load(entry, coro) for entry, coro in waiting))
         grade: dict[str, Any] = {}
-        try:
-            grade = await self.native_grade_ledger(course)
-        except UnipusError as exc:
-            self.log.info("读取成绩账本失败（不影响教材树）：%s", exc)
+        study_record: dict[str, Any] = {}
+
+        async def _load_grade() -> dict[str, Any]:
+            try:
+                return await self.native_grade_ledger(course)
+            except (UnipusError, OSError) as exc:
+                self.log.info("读取成绩账本失败（不影响教材树）：%s", exc)
+                return {}
+
+        async def _load_study_record() -> dict[str, Any]:
+            if not with_state:
+                return {}
+            try:
+                return await self._fetch_study_record(course, units)
+            except (UnipusError, OSError) as exc:
+                self.log.info("读取学习时长记录失败（不影响教材树）：%s", exc)
+                return {}
+
+        import asyncio
+
+        grade, study_record = await asyncio.gather(_load_grade(), _load_study_record())
+
+        req_groups = [g for u in units for g in u["groups"] if g.get("required")]
+        history_only_count = sum(
+            1 for g in req_groups if g.get("history_finished") and not g.get("finished")
+        )
+        portal_done_count = sum(
+            1 for g in req_groups if g.get("portal_finished") is True
+        )
 
         return {
             "grade": grade,
+            "study_record": study_record,
             "course": course.name,
             "course_remote_id": course.remote_id,
             "instance_id": instance_id,
@@ -676,11 +709,163 @@ class UnipusAdapter(PlatformAdapter):
             "in_bookshelf": raw.get("in_bookshelf"),
             "finish_points": raw.get("finish_point_num"),
             "total_points": raw.get("total_point_num"),
+            "portal_synced": bool(study_record.get("realtime")),
+            "portal_done_count": portal_done_count,
+            "history_only_count": history_only_count,
             "units": units,
             "group_count": sum(len(unit["groups"]) for unit in units),
-            "required_count": sum(
-                1 for unit in units for group in unit["groups"] if group["required"]
-            ),
+            "required_count": len(req_groups),
+        }
+
+    async def _fetch_study_record(
+        self, course: Course, units: list[dict[str, Any]]
+    ) -> dict[str, Any]:
+        """读门户「学习记录」的已累计时长（只读，近实时逐组 + 汇总兜底）。
+
+        - ``unitTaskSituation`` 按单元并发读取，拿到每个分组的近实时 ``duration``（秒）；
+          只对 ``required=True`` 的分组求和，实测与门户「必修学习时长」精确到秒一致，
+          同时保留全部组之和 ``total_seconds``，让界面能解释「非必修时长不计入考核」。
+        - ``totalAndUnitSituation`` 一次请求给汇总值，单单元失败时可作兜底。
+        """
+        import asyncio
+        from kedaibiao.platforms.unipus import duration as duration_mod
+
+        raw = course.raw if isinstance(course.raw, dict) else {}
+        resource_id = str(raw.get("course_resource_id") or "").strip()
+        client = self.client()
+        session = getattr(client, "session", None)
+        app_user_id = str(getattr(session, "app_user_id", "") or "").strip()
+        open_id = str(getattr(session, "open_id", "") or "").strip()
+        if not resource_id or not app_user_id:
+            return {}
+
+        summary_info: dict[str, Any] = {}
+        unit_summary_map: dict[str, float | None] = {}
+        try:
+            summary_info = await duration_mod.read_study_total(
+                client, resource_id, app_user_id
+            )
+            for item in summary_info.get("units") or []:
+                uid = str(item.get("id") or "").strip()
+                if uid:
+                    unit_summary_map[uid] = item.get("duration")
+        except (UnipusError, OSError) as exc:
+            self.log.info("读取学习记录汇总失败（继续读逐单元）：%s", exc)
+
+        unit_rows_map: dict[str, list[dict[str, Any]]] = {}
+        if open_id and units:
+            semaphore = asyncio.Semaphore(6)
+
+            async def _read_unit(unit_id: str) -> None:
+                async with semaphore:
+                    try:
+                        unit_rows_map[unit_id] = await duration_mod.read_study_unit(
+                            client, resource_id, unit_id, app_user_id, open_id
+                        )
+                    except (UnipusError, OSError) as exc:
+                        self.log.info("读取单元 %s 学习记录失败：%s", unit_id, exc)
+
+            await asyncio.gather(
+                *(_read_unit(str(u["id"])) for u in units if u.get("id"))
+            )
+
+        summary_sec = summary_info.get("duration")
+        if not summary_info and not unit_rows_map:
+            return {}
+
+        req_total_sec = 0.0
+        all_total_sec = 0.0
+        unit_records: list[dict[str, Any]] = []
+        succeeded_units = 0
+
+        for unit in units:
+            uid = str(unit.get("id") or "")
+            u_summary = unit_summary_map.get(uid)
+            rows = unit_rows_map.get(uid)
+            if rows is not None:
+                succeeded_units += 1
+                dur_by_gid: dict[str, float] = {}
+                fp_by_gid: dict[str, float | None] = {}
+                u_all = 0.0
+                for row in rows:
+                    gid = str(row.get("id") or "")
+                    if gid:
+                        fp_raw = row.get("finish_progress")
+                        fp_by_gid[gid] = float(fp_raw) if fp_raw is not None else None
+                    dur = row.get("duration")
+                    if dur is None:
+                        continue
+                    val = float(dur)
+                    u_all += val
+                    if gid:
+                        dur_by_gid[gid] = val
+                u_req = 0.0
+                for group in unit.get("groups") or []:
+                    gid = str(group.get("id") or "")
+                    if gid in dur_by_gid:
+                        group["duration_seconds"] = dur_by_gid[gid]
+                        if group.get("required"):
+                            u_req += dur_by_gid[gid]
+                    if gid in fp_by_gid:
+                        fp_val = fp_by_gid[gid]
+                        portal_done = fp_val is not None and fp_val >= 100.0
+                        group["portal_finish_progress"] = fp_val if fp_val is not None else 0.0
+                        group["portal_finished"] = portal_done
+                        engine_done = group.get("finished")
+                        if engine_done is not None:
+                            group["engine_finished"] = bool(engine_done)
+                        # 跨学期共用同一本教材时，ucontent 引擎会返回上学期的 finished=True，
+                        # 但本学期门户 unitTaskSituation.finish_progress 仍为 null/未满 100。
+                        # 以本学期门户真实考核口径为准，避免外层 0% 而教材树里误显 100%。
+                        if engine_done and not portal_done:
+                            group["history_finished"] = True
+                            group["finished"] = False
+                            group["full_marks"] = False
+                        elif portal_done and engine_done is not None:
+                            group["finished"] = True
+                req_total_sec += u_req
+                all_total_sec += u_all
+                unit["duration_seconds"] = u_req
+                unit["total_duration_seconds"] = u_all
+                unit_records.append(
+                    {
+                        "id": uid,
+                        "name": unit.get("name") or uid,
+                        "required_seconds": u_req,
+                        "total_seconds": u_all,
+                        "summary_seconds": u_summary,
+                    }
+                )
+            else:
+                if u_summary is not None:
+                    unit["duration_seconds"] = float(u_summary)
+                unit_records.append(
+                    {
+                        "id": uid,
+                        "name": unit.get("name") or uid,
+                        "required_seconds": u_summary,
+                        "total_seconds": u_summary,
+                        "summary_seconds": u_summary,
+                    }
+                )
+
+        if units and succeeded_units == len(units):
+            best_req: float | None = req_total_sec
+            best_all: float | None = all_total_sec
+        elif succeeded_units > 0:
+            best_req = max(req_total_sec, float(summary_sec or 0.0))
+            best_all = max(all_total_sec, float(summary_sec or 0.0))
+        else:
+            best_req = summary_sec
+            best_all = summary_sec
+
+        return {
+            "required_seconds": best_req,
+            "total_seconds": best_all,
+            "summary_seconds": summary_sec,
+            "finish_progress": summary_info.get("finish_progress"),
+            "realtime": succeeded_units > 0,
+            "units": unit_records,
         }
 
     # -- AI 版首页的两块：我的考试 / 我的作业（2026-11-30 抓包实测） -------

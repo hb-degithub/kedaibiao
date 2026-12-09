@@ -947,6 +947,7 @@ class SessionDurationReporter:
         sleeper: Sleeper | None = None,
         wall_clock_ms: Callable[[], int] | None = None,
         should_stop: Callable[[], bool] | None = None,
+        on_event: Callable[[str, dict[str, Any]], None] | None = None,
     ) -> None:
         if not isinstance(ping_interval, (int, float)) or isinstance(ping_interval, bool):
             raise DurationConfigError(f"ping_interval 必须是数字: {ping_interval!r}")
@@ -992,8 +993,16 @@ class SessionDurationReporter:
         #: 外部取消钩子：返回 True 就提前结束心跳（用户点「停止」时用）。
         #: 提前结束会少记账 —— 这是用户自己的选择，不是 bug。
         self._should_stop: Callable[[], bool] | None = should_stop
+        #: 实时事件回调（connected / kicked / r_set / error），供上层边跑边报进度
+        self._on_event: Callable[[str, dict[str, Any]], None] | None = on_event
         #: 本轮已计入的 r_set 时间戳（去重用），每次 run 重置
         self._seen_r_set: set[int] = set()
+
+    def _emit(self, kind: str, **payload: Any) -> None:
+        if self._on_event is None:
+            return
+        with contextlib.suppress(Exception):
+            self._on_event(kind, payload)
 
     # -- 计划 -------------------------------------------------------------
 
@@ -1074,12 +1083,14 @@ class SessionDurationReporter:
             transport = factory()
             transport.connect(self._url)
             report.connected = True
+            self._emit("connected", room=f"{self.module}/{self.module_group}")
             self._expect_open(transport, report)
             self._send_business_frames(transport, report)
             self._join_and_maybe_kick(transport, report)
             self._heartbeat_loop(transport, report)
         except (DurationError, OSError) as exc:
             report.error = str(exc) or exc.__class__.__name__
+            self._emit("error", room=f"{self.module}/{self.module_group}", error=report.error)
             if raise_on_error:
                 raise
             log.warning("学习时长上报失败（已软着陆）：%s", report.error)
@@ -1152,6 +1163,7 @@ class SessionDurationReporter:
         transport.send(frame)
         report.kick_sent = True
         report.kick_frame_sent = _preview(frame)
+        self._emit("kicked", room=f"{self.module}/{self.module_group}")
 
     def _await_namespace_ack(
         self, transport: DurationTransport, report: DurationReport
@@ -1195,6 +1207,13 @@ class SessionDurationReporter:
         self._seen_r_set.add(update.ms_update)
         report.r_set_updates += 1
         report.credited_seconds += update.delta
+        self._emit(
+            "r_set",
+            room=f"{self.module}/{self.module_group}",
+            delta=float(update.delta),
+            credited=float(report.credited_seconds),
+            r_set_updates=int(report.r_set_updates),
+        )
 
     def _heartbeat_loop(
         self, transport: DurationTransport, report: DurationReport
@@ -1214,7 +1233,19 @@ class SessionDurationReporter:
                     break
                 wait = min(next_ping, deadline) - now
                 if wait > 0:
-                    self._sleeper(wait)
+                    if self._sleeper is time.sleep and self._should_stop is not None:
+                        rem = wait
+                        while rem > 0:
+                            if self._should_stop():
+                                report.stopped = "cancelled"
+                                break
+                            step = min(1.0, rem)
+                            self._sleeper(step)
+                            rem -= step
+                        if report.stopped == "cancelled":
+                            break
+                    else:
+                        self._sleeper(wait)
                 now = self._clock()
                 if now >= deadline:
                     break
@@ -1292,6 +1323,7 @@ def report_duration(
     wall_clock_ms: Callable[[], int] | None = None,
     raise_on_error: bool = False,
     should_stop: Callable[[], bool] | None = None,
+    on_event: Callable[[str, dict[str, Any]], None] | None = None,
 ) -> DurationReport:
     """一次学习时长上报（默认干跑）。
 
@@ -1322,6 +1354,7 @@ def report_duration(
         sleeper=sleeper,
         wall_clock_ms=wall_clock_ms,
         should_stop=should_stop,
+        on_event=on_event,
     )
     return reporter.run(
         seconds, confirm=confirm, frames_verified=frames_verified, raise_on_error=raise_on_error
@@ -1585,20 +1618,70 @@ def run_duration_pool(
     on_progress: Callable[[float, float, int], None] | None = None,
     progress_interval: float = PROGRESS_INTERVAL_SECONDS,
     should_stop: Callable[[], bool] | None = None,
+    on_snapshot: Callable[[dict[str, Any]], None] | None = None,
+    snapshot_interval: float = 2.0,
 ) -> DurationPoolReport:
     """多房间刷时长：每个房间一条连接（各自 kick 一次 + 心跳），汇总记账。
 
     ``confirm=False``（默认）只出计划，**不建任何连接**。
     实测：单房间 0 记账；6 房间 150 秒合计 509 秒。
 
-    ``on_progress(elapsed, total, alive_rooms)``：**边等边回报进度**。没有它的话
-    这个函数会一口气阻塞 ``seconds`` 秒（默认 10 分钟），调用方的日志界面看起来
-    就像卡死了 —— 2026-11-16 用户就是这么以为的。
+    ``on_progress(elapsed, total, alive_rooms)``：**边等边回报进度**。
+    ``on_snapshot(snapshot)``：高频结构化快照回调（含实时连接数、kick 数、
+    实时累计记账秒数、r_set 条数与增量事件），供控制台进度条与日志实时刷新。
     """
     plan = plan_duration_pool(open_id, token, seconds=seconds, rooms=rooms)
     report = DurationPoolReport(plan=plan, dry_run=not confirm, warnings=list(plan.warnings))
     if not confirm:
         return report
+
+    import threading
+    import time as _time
+
+    live_lock = threading.Lock()
+    started = _time.monotonic()
+    total = max(0.0, float(seconds))
+    rooms_total = len(plan.rooms)
+    live_state: dict[str, Any] = {
+        "rooms_total": rooms_total,
+        "rooms_connected": 0,
+        "rooms_kicked": 0,
+        "rooms_failed": 0,
+        "credited_seconds": 0.0,
+        "r_set_updates": 0,
+    }
+
+    def _emit_snapshot(
+        alive_count: int, *, event: str = "tick", detail: dict[str, Any] | None = None
+    ) -> None:
+        if on_snapshot is None:
+            return
+        now_s = _time.monotonic()
+        with live_lock:
+            snap = {
+                **live_state,
+                "elapsed": min(max(0.0, now_s - started), total),
+                "total": total,
+                "alive_rooms": alive_count,
+                "event": event,
+                "detail": dict(detail or {}),
+            }
+        with contextlib.suppress(Exception):
+            on_snapshot(snap)
+
+    def _handle_room_event(kind: str, payload: dict[str, Any]) -> None:
+        with live_lock:
+            if kind == "connected":
+                live_state["rooms_connected"] += 1
+            elif kind == "kicked":
+                live_state["rooms_kicked"] += 1
+            elif kind == "r_set":
+                live_state["credited_seconds"] += float(payload.get("delta") or 0.0)
+                live_state["r_set_updates"] += 1
+            elif kind == "error":
+                live_state["rooms_failed"] += 1
+        alive_now = sum(1 for t in threads if t.is_alive())
+        _emit_snapshot(alive_now, event=kind, detail=payload)
 
     run_one = reporter or (
         lambda module, group: report_duration(
@@ -1606,9 +1689,9 @@ def run_duration_pool(
             enable_kick=True, module=module, module_group=group,
             transport_factory=transport_factory,
             should_stop=should_stop,
+            on_event=_handle_room_event,
         )
     )
-    import threading
 
     results: dict[str, Any] = {}
 
@@ -1616,7 +1699,9 @@ def run_duration_pool(
         try:
             results[f"{module}/{group}"] = run_one(module, group)
         except Exception as exc:  # noqa: BLE001 - 单房间失败不影响其它
-            report.errors.append(f"{module}/{group}: {type(exc).__name__}: {exc}")
+            err_msg = f"{module}/{group}: {type(exc).__name__}: {exc}"
+            report.errors.append(err_msg)
+            _handle_room_event("error", {"room": f"{module}/{group}", "error": err_msg})
 
     threads = [
         threading.Thread(target=worker, args=(module, group), daemon=True)
@@ -1625,13 +1710,13 @@ def run_duration_pool(
     for thread in threads:
         thread.start()
 
-    # 边等边回报：workers 要跑满 seconds 秒，这段时间调用方必须有东西可看。
-    import time as _time
+    _emit_snapshot(len(threads), event="started")
 
-    started = _time.monotonic()
-    total = max(0.0, float(seconds))
+    # 边等边回报：workers 要跑满 seconds 秒，这段时间调用方必须有实时进度与日志可看。
     interval = max(1.0, float(progress_interval))
+    snap_interval = max(0.5, float(snapshot_interval))
     next_at = started + interval
+    next_snap_at = started + snap_interval
     while True:
         for thread in threads:
             thread.join(timeout=0.5)
@@ -1639,13 +1724,16 @@ def run_duration_pool(
         if not alive:
             break
         if should_stop is not None and should_stop():
-            # 用户点了「停止」：workers 自己会在下一次心跳发现并退出，
+            # 用户点了「停止」：workers 自己会在 1 秒内感知并退出，
             # 这里只负责不再空等 —— 记账按已经收到的算。
             report.stopped = "cancelled"
             for thread in threads:
                 thread.join(timeout=3.0)
             break
         now = _time.monotonic()
+        if on_snapshot is not None and now >= next_snap_at:
+            next_snap_at = now + snap_interval
+            _emit_snapshot(len(alive), event="tick")
         if on_progress is not None and now >= next_at:
             next_at = now + interval
             with contextlib.suppress(Exception):
@@ -2418,6 +2506,8 @@ def _task_session(
     sleeper: Sleeper,
     now_ms: Callable[[], int],
     should_stop: Callable[[], bool] | None,
+    on_event: Callable[[str, dict[str, Any]], None] | None = None,
+    tick_interval: float = 2.0,
 ) -> None:
     """一条连接上的完整任务模式会话：入房 → 逐目标 ``start → 保持 → stop``。
 
@@ -2425,6 +2515,17 @@ def _task_session(
     ``stop.timer - start.timer`` 就是服务端记下的那段时长。
     """
     seen_updates: set[int] = set()
+    targets_total = len(plan.targets)
+    planned_total = max(1.0, float(plan.requested_seconds) * max(1, targets_total))
+    completed_held = 0.0
+    completed_targets = 0
+    tick_step = max(0.5, float(tick_interval))
+
+    def emit(kind: str, **payload: Any) -> None:
+        if on_event is None:
+            return
+        with contextlib.suppress(Exception):
+            on_event(kind, payload)
 
     def record_frame(text: str) -> None:
         if len(report.received_frames) < MAX_RECORDED_FRAMES:
@@ -2458,6 +2559,12 @@ def _task_session(
             seen_updates.add(int(update.ms_update))
             report.r_set_updates += 1
             report.credited_seconds += float(update.delta)
+            emit(
+                "r_set",
+                delta=float(update.delta),
+                credited=float(report.credited_seconds),
+                r_set_updates=int(report.r_set_updates),
+            )
 
     def wait_frame(match: Callable[[str], bool], budget: float) -> bool:
         """在 ``budget`` 秒内等一帧满足 ``match``；其它帧照常处理。"""
@@ -2493,11 +2600,12 @@ def _task_session(
             handle_control(text)
         return None
 
-    def hold(seconds: float) -> float:
+    def hold(seconds: float, *, target_index: int, target: TaskTarget) -> float:
         """保持 ``seconds`` 秒：每 ``ping_interval`` 发一次 ``2``，收到 ``2`` 回 ``3``。"""
         began = clock()
         deadline = began + seconds
         next_ping = began + plan.ping_interval
+        next_tick = began + tick_step
         for _ in range(MAX_HOLD_ITERATIONS):
             now = clock()
             if now >= deadline:
@@ -2507,7 +2615,40 @@ def _task_session(
                 break
             wait = min(next_ping, deadline) - now
             if wait > 0:
-                sleeper(wait)
+                if sleeper is time.sleep and (should_stop is not None or on_event is not None):
+                    slice_deadline = clock() + wait
+                    while True:
+                        cur = clock()
+                        if cur >= slice_deadline:
+                            break
+                        if should_stop is not None and should_stop():
+                            report.stopped = "cancelled"
+                            break
+                        if on_event is not None and cur >= next_tick:
+                            next_tick = cur + tick_step
+                            t_elapsed = min(max(0.0, cur - began), seconds)
+                            emit(
+                                "tick",
+                                target_index=target_index,
+                                targets_total=targets_total,
+                                target_name=target.name or target.group,
+                                unit=target.unit,
+                                group=target.group,
+                                target_elapsed=t_elapsed,
+                                target_seconds=seconds,
+                                elapsed=min(completed_held + t_elapsed, planned_total),
+                                total=planned_total,
+                                completed_targets=completed_targets,
+                                pings_sent=report.pings_sent,
+                                pongs_received=report.pongs_received,
+                            )
+                        step = min(1.0, slice_deadline - cur)
+                        if step > 0:
+                            sleeper(step)
+                    if report.stopped == "cancelled":
+                        break
+                else:
+                    sleeper(wait)
             now = clock()
             if now >= deadline:
                 break
@@ -2525,6 +2666,25 @@ def _task_session(
                         report.pongs_received += 1
                         break
                     handle_control(text)
+            if on_event is not None and clock() >= next_tick:
+                cur = clock()
+                next_tick = cur + tick_step
+                t_elapsed = min(max(0.0, cur - began), seconds)
+                emit(
+                    "tick",
+                    target_index=target_index,
+                    targets_total=targets_total,
+                    target_name=target.name or target.group,
+                    unit=target.unit,
+                    group=target.group,
+                    target_elapsed=t_elapsed,
+                    target_seconds=seconds,
+                    elapsed=min(completed_held + t_elapsed, planned_total),
+                    total=planned_total,
+                    completed_targets=completed_targets,
+                    pings_sent=report.pings_sent,
+                    pongs_received=report.pongs_received,
+                )
         return max(0.0, clock() - began)
 
     # -- 入房 -------------------------------------------------------------
@@ -2537,6 +2697,7 @@ def _task_session(
             "未等到入房回执（40/userActivities），仍按计划发 start —— "
             "实测回执与 start ack 都会到，缺回执多半是连接已断"
         )
+    emit("joined", joined=report.joined, targets_total=targets_total, total=planned_total)
 
     # -- 逐目标：start → 保持 → stop（各一次，不重发）-----------------------
     for index, target in enumerate(plan.targets):
@@ -2564,13 +2725,44 @@ def _task_session(
                 f"start 被拒，跳过该目标（index={index}，code={record.start_ack.code!r}，"
                 f"msg={record.start_ack.msg or '-'}）"
             )
+            emit(
+                "target_start",
+                index=index,
+                total=targets_total,
+                name=target.name or target.group,
+                unit=target.unit,
+                group=target.group,
+                ok=False,
+                skipped=record.skipped,
+                code=record.start_ack.code,
+                msg=record.start_ack.msg,
+                elapsed=completed_held,
+                total_seconds=planned_total,
+            )
         else:
             if record.start_ack is None:
                 report.warnings.append(
                     f"未收到 start 回执（index={index}），继续按计划保持 "
                     f"{plan.requested_seconds:g}s"
                 )
-            record.held_seconds = hold(plan.requested_seconds)
+            emit(
+                "target_start",
+                index=index,
+                total=targets_total,
+                name=target.name or target.group,
+                unit=target.unit,
+                group=target.group,
+                ok=bool(record.start_ack and record.start_ack.ok),
+                skipped="",
+                code=record.start_ack.code if record.start_ack else None,
+                msg=record.start_ack.msg if record.start_ack else "",
+                target_seconds=float(plan.requested_seconds),
+                elapsed=completed_held,
+                total_seconds=planned_total,
+            )
+            record.held_seconds = hold(
+                plan.requested_seconds, target_index=index, target=target
+            )
             record.stop_timer_ms = int(now_ms())
             transport.send(
                 build_task_stop_frame(
@@ -2591,6 +2783,30 @@ def _task_session(
                     f"stop 被拒（index={index}，code={record.stop_ack.code!r}，"
                     f"msg={record.stop_ack.msg or '-'}）"
                 )
+            completed_held += float(record.held_seconds)
+            completed_targets += 1
+            rec_timed = (
+                max(0.0, (record.stop_timer_ms - record.start_timer_ms) / 1000.0)
+                if record.start_timer_ms is not None and record.stop_timer_ms is not None
+                else float(record.held_seconds)
+            )
+            emit(
+                "target_stop",
+                index=index,
+                total=targets_total,
+                name=target.name or target.group,
+                unit=target.unit,
+                group=target.group,
+                held_seconds=float(record.held_seconds),
+                timed_seconds=float(rec_timed),
+                cumulative_timed_seconds=float(report.timed_seconds),
+                ok=bool(record.stop_ack and record.stop_ack.ok),
+                code=record.stop_ack.code if record.stop_ack else None,
+                msg=record.stop_ack.msg if record.stop_ack else "",
+                completed_targets=completed_targets,
+                elapsed=min(completed_held, planned_total),
+                total_seconds=planned_total,
+            )
         if report.stopped:
             break
 
@@ -2611,6 +2827,8 @@ def run_task_duration(
     sleeper: Sleeper = time.sleep,
     wall_clock_ms: Callable[[], int] | None = None,
     should_stop: Callable[[], bool] | None = None,
+    on_event: Callable[[str, dict[str, Any]], None] | None = None,
+    tick_interval: float = 2.0,
     raise_on_error: bool = False,
 ) -> TaskDurationReport:
     """真实任务模式：**一条连接**，逐目标 ``start → 保持 seconds 秒 → stop``。
@@ -2661,6 +2879,8 @@ def run_task_duration(
             sleeper=sleeper,
             now_ms=now_ms,
             should_stop=should_stop,
+            on_event=on_event,
+            tick_interval=tick_interval,
         )
     except DurationError as exc:
         report.error = str(exc) or exc.__class__.__name__
