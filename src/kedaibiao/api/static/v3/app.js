@@ -8,20 +8,21 @@
  *   5. 账号与设置 (settings) —— 平台账号（智能向导）| 大模型配置 | 系统与定时任务 | 用户管理(超管)
  */
 
-import { ConsoleClient } from './api.js?v=23';
+import { ConsoleClient } from './api.js?v=26';
 import {
   $, el, clear, append, btn, safeActionBtn, pill, statusDot,
   progressBar, widthClass, renderBars, card, emptyState, skeleton, field,
   kvList, renderTable, renderEnvelope, logView, renderLogsInto, toast,
   openDrawer, closeDrawer, initDrawerEvents, openAccountWizard,
-} from './components.js?v=23';
+} from './components.js?v=25';
+import { renderModulesPanel } from './modules_panel.js?v=26';
 import {
-  openSubmitFlowDrawer, openUnipusBrushDrawer, openUnipusAccountPendingDrawer,
+  openSubmitFlowDrawer,
   openBatchSubmitDrawer,
-  openNeusoftStudyDrawer, openChaoxingDrawer, openItestAutoDrawer,
-  openPigaiDrawer, openPincoPlanDrawer, openPlatformLogsDrawer,
+  openPlatformLogsDrawer,
   openExtraActionsDrawer,
-} from './workspaces.js?v=23';
+} from './workspaces.js?v=29';
+import { syncModuleMeta, loadWorkspace, isModuleDisabled } from './workspaces/registry.js?v=29';
 
 const client = new ConsoleClient();
 
@@ -987,8 +988,10 @@ async function renderPlatformView(root, seq) {
   }
   if (plat.has_credentials && !expired) {
     if (platName === 'unipus') {
-      rightActs.appendChild(btn('一键统计 / 全清', 'btn-primary btn-sm', () => {
-        openUnipusAccountPendingDrawer({
+      rightActs.appendChild(btn('一键统计 / 全清', 'btn-primary btn-sm', async () => {
+        if (isModuleDisabled('unipus')) { toast('U校园模块当前已禁用或正在排水', 'danger'); return; }
+        const mod = await loadWorkspace('unipus');
+        mod.openUnipusAccountPendingDrawer({
           client, platLabel, account: acct,
           itestAccounts: state.accounts.filter((a) => a.platform === 'itest'),
           llm: state.overview?.llm || null,
@@ -1012,9 +1015,23 @@ async function renderPlatformView(root, seq) {
         });
       }));
     }
+    if (platName === 'pigai') {
+      rightActs.appendChild(btn('按作文号搜题', 'btn-primary btn-sm', async () => {
+        if (isModuleDisabled('pigai')) { toast('批改网模块当前已禁用或正在排水', 'danger'); return; }
+        const mod = await loadWorkspace('pigai');
+        mod.openPigaiLookupDrawer({
+          client,
+          account: acct,
+          trackJob,
+          onRefresh: () => { client.clearCache('pigai'); renderCurrentView(); },
+        });
+      }));
+    }
     if (platName === 'pinco') {
-      rightActs.appendChild(btn('生成提交计划', 'btn-soft btn-sm', () => {
-        openPincoPlanDrawer({
+      rightActs.appendChild(btn('生成提交计划', 'btn-soft btn-sm', async () => {
+        if (isModuleDisabled('pinco')) { toast('希沃品课模块当前已禁用或正在排水', 'danger'); return; }
+        const mod = await loadWorkspace('pinco');
+        mod.openPincoPlanDrawer({
           client, course: state.route.courseFilter,
           onRefresh: () => { client.clearCache('pinco'); renderCurrentView(); },
         });
@@ -1183,6 +1200,74 @@ async function renderAssignmentsTab(host, platName, seq) {
 
   append(toolbar, searchInput, courseSel, sortSel, pendingChip, stateChip, reloadBtn);
   host.appendChild(toolbar);
+
+  // 批改网：支持直接输入尚未添加到列表的新作文号，只读搜出题目要求后立刻作答
+  if (platName === 'pigai') {
+    const ridBarHost = el('div', 'stack-sm');
+    const ridInp = el('input', 'input input-sm mono toolbar-search');
+    ridInp.placeholder = '输入还没添加的批改网作文号（如 3475878）或粘贴作文链接…';
+    const lookupOut = el('div', 'stack-sm');
+    const runLookup = async () => {
+      const raw = ridInp.value.trim();
+      if (!raw) { toast('请先输入批改网作文号', 'danger'); return; }
+      lookupBtn.disabled = true;
+      lookupBtn.textContent = '搜索中…';
+      clear(lookupOut);
+      lookupOut.appendChild(skeleton(2));
+      try {
+        const curAcct = activeAccountOf('pigai');
+        const info = await client.lookupPigaiEssay(raw, curAcct ? curAcct.id : null);
+        clear(lookupOut);
+        const pills = el('div', 'row');
+        pills.appendChild(pill(`作文号 ${info.rid}`));
+        if (info.in_list === 'unadded') {
+          pills.appendChild(pill('未在列表 · 按作文号搜出', 'accent'));
+        } else if (info.in_list === 'pending') {
+          pills.appendChild(pill('已在待办列表', 'warn'));
+        } else {
+          pills.appendChild(pill(info.submit_count ? `已提交 ${info.submit_count} 次` : '已提交', 'ok'));
+        }
+        if (info.word_range) { pills.appendChild(pill(`字数 ${info.word_range}`)); }
+        if (info.full_marks != null) { pills.appendChild(pill(`满分 ${info.full_marks}`)); }
+        if (info.deadline) { pills.appendChild(pill(`截止 ${info.deadline}`)); }
+
+        const detailWrap = el('div', 'stack-xs');
+        detailWrap.appendChild(pills);
+        if (info.requirement) {
+          detailWrap.appendChild(el('pre', 'code-block', info.requirement));
+        }
+        const answerBtn = btn(info.done ? '打开作答 / 继续提分' : '立即作答 / 开始提分', 'btn-primary btn-sm', async () => {
+          if (isModuleDisabled('pigai')) { toast('批改网模块当前已禁用或正在排水', 'danger'); return; }
+          const mod = await loadWorkspace('pigai');
+          mod.openPigaiDrawer({
+            client,
+            item: info,
+            account: activeAccountOf('pigai'),
+            trackJob,
+            onRefresh: () => { client.clearCache('pigai'); loadData(true); },
+          });
+        });
+        const closeResBtn = btn('收起', 'btn-ghost btn-sm', () => clear(lookupOut));
+        lookupOut.appendChild(card(
+          `搜到作文：${info.title || info.rid}`,
+          detailWrap,
+          { aside: append(el('div', 'row'), answerBtn, closeResBtn) },
+        ));
+      } catch (e) {
+        clear(lookupOut);
+        lookupOut.appendChild(el('div', 'alert alert-danger', (e && e.message) || '搜索作文号失败'));
+      } finally {
+        lookupBtn.disabled = false;
+        lookupBtn.textContent = '搜索作文号';
+      }
+    };
+    const lookupBtn = btn('搜索作文号', 'btn-primary btn-sm', runLookup);
+    ridInp.addEventListener('keydown', (ev) => { if (ev.key === 'Enter') { ev.preventDefault(); runLookup(); } });
+    const bar = el('div', 'toolbar');
+    append(bar, ridInp, lookupBtn);
+    ridBarHost.appendChild(card('按作文号搜索新作文（支持未添加到列表的作文号）', append(el('div', 'stack-sm'), bar, lookupOut)));
+    host.appendChild(ridBarHost);
+  }
 
   const listCardHost = el('div', '');
   host.appendChild(listCardHost);
@@ -1431,24 +1516,42 @@ function handleAssignmentAction(platName, platLabel, item, list, index, onRefres
     return;
   }
   if (act.kind === 'pinco') {
-    openPincoPlanDrawer({
-      client, course: state.route.courseFilter || item.course_id || item.course || '',
-      onRefresh: () => { client.clearCache('pinco'); if (onRefresh) { onRefresh(); } },
+    if (isModuleDisabled('pinco')) { toast('希沃品课模块当前已禁用或正在排水', 'danger'); return; }
+    loadWorkspace('pinco').then((mod) => {
+      mod.openPincoPlanDrawer({
+        client, course: state.route.courseFilter || item.course_id || item.course || '',
+        onRefresh: () => { client.clearCache('pinco'); if (onRefresh) { onRefresh(); } },
+      });
     });
     return;
   }
   if (act.kind === 'itest') {
-    openItestAutoDrawer({ client, item, account: activeAccountOf('itest'), trackJob, onRefresh });
+    if (isModuleDisabled('itest')) { toast('iTEST 模块当前已禁用或正在排水', 'danger'); return; }
+    loadWorkspace('itest').then((mod) => {
+      mod.openItestAutoDrawer({ client, item, account: activeAccountOf('itest'), trackJob, onRefresh });
+    });
     return;
   }
   if (act.kind === 'pigai') {
-    openPigaiDrawer({ client, item });
+    if (isModuleDisabled('pigai')) { toast('批改网模块当前已禁用或正在排水', 'danger'); return; }
+    loadWorkspace('pigai').then((mod) => {
+      mod.openPigaiDrawer({
+        client,
+        item,
+        account: activeAccountOf('pigai'),
+        trackJob,
+        onRefresh: () => { client.clearCache('pigai'); if (onRefresh) { onRefresh(); } },
+      });
+    });
     return;
   }
   if (act.kind === 'chaoxing') {
-    openChaoxingDrawer({
-      client, item, courseHint: state.route.courseFilter || item.course || '',
-      account: activeAccountOf('chaoxing'), trackJob, onRefresh,
+    if (isModuleDisabled('chaoxing')) { toast('超星学习通模块当前已禁用或正在排水', 'danger'); return; }
+    loadWorkspace('chaoxing').then((mod) => {
+      mod.openChaoxingDrawer({
+        client, item, courseHint: state.route.courseFilter || item.course || '',
+        account: activeAccountOf('chaoxing'), trackJob, onRefresh,
+      });
     });
   }
 }
@@ -1542,8 +1645,10 @@ async function renderCoursesTab(host, platName, seq) {
         'small',
         '需要清完当前账号下所有未完成教材的任务点与考核学习时长？点右侧按钮一键汇总并按序自动全清（同账号按序防限流与时长摊薄，多账号可独立并发）。',
       ));
-      banner.appendChild(btn('一键统计未完成 / 一键全清', 'btn-primary btn-sm', () => {
-        openUnipusAccountPendingDrawer({
+      banner.appendChild(btn('一键统计未完成 / 一键全清', 'btn-primary btn-sm', async () => {
+        if (isModuleDisabled('unipus')) { toast('U校园模块当前已禁用或正在排水', 'danger'); return; }
+        const mod = await loadWorkspace('unipus');
+        mod.openUnipusAccountPendingDrawer({
           client, platLabel, account: curAcct,
           itestAccounts: state.accounts.filter((a) => a.platform === 'itest'),
           llm: state.overview?.llm || null,
@@ -1607,16 +1712,20 @@ async function renderCoursesTab(host, platName, seq) {
           (j) => j.status === 'running'
             && (!curAcct || j.account_id !== curAcct.id),
         );
-        acts.appendChild(btn('教材树 / 刷课', 'btn-primary btn-sm', () => {
-          openUnipusBrushDrawer({
+        acts.appendChild(btn('教材树 / 刷课', 'btn-primary btn-sm', async () => {
+          if (isModuleDisabled('unipus')) { toast('U校园模块当前已禁用或正在排水', 'danger'); return; }
+          const mod = await loadWorkspace('unipus');
+          mod.openUnipusBrushDrawer({
             client, platLabel, course: c, account: curAcct, llm: state.overview?.llm || null,
             trackJob, openJobLog: openJobLogDrawer,
             initialMode: 'submit', getRunningJob: runningBrush, getOtherRunningJobs: otherRunning,
             onViewAllJobs: () => navigate('jobs', { tab: 'active' }),
           });
         }));
-        acts.appendChild(btn('刷时长', 'btn-soft btn-sm', () => {
-          openUnipusBrushDrawer({
+        acts.appendChild(btn('刷时长', 'btn-soft btn-sm', async () => {
+          if (isModuleDisabled('unipus')) { toast('U校园模块当前已禁用或正在排水', 'danger'); return; }
+          const mod = await loadWorkspace('unipus');
+          mod.openUnipusBrushDrawer({
             client, platLabel, course: c, account: curAcct, llm: state.overview?.llm || null,
             trackJob, openJobLog: openJobLogDrawer,
             initialMode: 'duration', getRunningJob: runningBrush, getOtherRunningJobs: otherRunning,
@@ -1624,8 +1733,10 @@ async function renderCoursesTab(host, platName, seq) {
           });
         }));
       } else if (platName === 'neusoft') {
-        acts.appendChild(btn('刷课程资源', 'btn-primary btn-sm', () => {
-          openNeusoftStudyDrawer({ client, platLabel, course: c });
+        acts.appendChild(btn('刷课程资源', 'btn-primary btn-sm', async () => {
+          if (isModuleDisabled('neusoft')) { toast('东软智慧教育模块当前已禁用或正在排水', 'danger'); return; }
+          const mod = await loadWorkspace('neusoft');
+          mod.openNeusoftStudyDrawer({ client, platLabel, course: c });
         }));
       }
       box.appendChild(acts);
@@ -2586,6 +2697,7 @@ async function renderSettingsView(root, seq) {
   const tabs = [
     ['accounts', '平台账号'],
     ['llm', '大模型 (LLM)'],
+    ['modules', '模块管理'],
     ['system', '系统与定时任务'],
   ];
   if (state.isSuper) { tabs.push(['users', '用户管理']); }
@@ -2609,6 +2721,16 @@ async function renderSettingsView(root, seq) {
   root.appendChild(host);
 
   try {
+    if (currentTab === 'modules') {
+      await renderModulesPanel({
+        host,
+        client,
+        isSuper: state.isSuper,
+        onRefresh: () => renderSettingsView(root, seq),
+      });
+      return;
+    }
+
     if (currentTab === 'users') {
       const res = await client.getUsers();
       if (seq !== state.seq) { return; }
@@ -2861,6 +2983,7 @@ function renderPaletteItems(query) {
     { label: '题库检索与分布', tag: '页面', run: () => navigate('bank') },
     { label: '账号管理 / 绑定新账号', tag: '设置', run: () => navigate('settings', { tab: 'accounts' }) },
     { label: '大模型 (LLM) 配置', tag: '设置', run: () => navigate('settings', { tab: 'llm' }) },
+    { label: '模块热插拔与热重载管理', tag: '设置', run: () => navigate('settings', { tab: 'modules' }) },
     ...state.platforms.flatMap((p) => [
       { label: `${p.display_name || p.name} · 待办与作业`, tag: p.name, run: () => navigate('platform', { platform: p.name, tab: 'assignments' }) },
       { label: `${p.display_name || p.name} · 课程与刷课`, tag: p.name, run: () => navigate('platform', { platform: p.name, tab: 'courses' }) },
@@ -2890,7 +3013,16 @@ function closeMobileSidebar() {
 }
 
 async function reloadBootstrap() {
-  const data = await client.loadBootstrap();
+  const [data, modData] = await Promise.all([
+    client.loadBootstrap(),
+    client.getModules().catch(() => null),
+  ]);
+  if (modData && Array.isArray(modData.modules)) {
+    const changed = syncModuleMeta(modData.modules);
+    for (const item of changed) {
+      toast(`模块「${item.display_name}」工作区已热更新，下次打开即用新版`, 'ok');
+    }
+  }
   state.platforms = data.platforms || [];
   state.accounts = data.accounts || [];
   state.jobs = data.jobs || [];

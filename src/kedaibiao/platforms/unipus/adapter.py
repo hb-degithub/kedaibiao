@@ -29,6 +29,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import http.cookiejar
 from collections.abc import Sequence
 from dataclasses import replace
@@ -166,8 +167,12 @@ class UnipusAdapter(PlatformAdapter):
         """
         if not credentials.username:
             raise UnipusProtocolError("U校园登录需要非空用户名")
+        self.last_session_error = ""
         try:
-            return await self.client().login(credentials.username, credentials.password)
+            ok = await self.client().login(credentials.username, credentials.password)
+            if not ok and self.client().last_login_error:
+                self.last_session_error = self.client().last_login_error
+            return ok
         except UnipusCaptchaRequired:
             self.log.info("SSO 要求验证码（1506），退回浏览器求解")
         return await self._login_via_browser(credentials)
@@ -177,7 +182,8 @@ class UnipusAdapter(PlatformAdapter):
         from kedaibiao.platforms.unipus.geetest.browser import login_via_browser
 
         try:
-            result = login_via_browser(
+            result = await asyncio.to_thread(
+                login_via_browser,
                 platform="unipus",
                 username=credentials.username,
                 password=credentials.password,
@@ -207,8 +213,12 @@ class UnipusAdapter(PlatformAdapter):
             return True
         # 兜底：TGC 已建立，重走纯 HTTP 登录（通常不再弹验证码）
         try:
-            return await self.client().login(credentials.username, credentials.password)
+            ok = await self.client().login(credentials.username, credentials.password)
+            if not ok and self.client().last_login_error:
+                self.last_session_error = self.client().last_login_error
+            return ok
         except UnipusCaptchaRequired:
+            self.last_session_error = "浏览器登录后重试仍要求验证码"
             self.log.warning("浏览器登录后重试仍要求验证码")
             return False
 

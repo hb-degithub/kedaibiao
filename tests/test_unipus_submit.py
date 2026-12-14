@@ -1100,3 +1100,90 @@ class TestAnswerOverrides(unittest.TestCase):
         )
         self.assertEqual(len(plan.rows[0]["stem"]), 200)
         self.assertEqual(plan.rows[0]["full_stem"], long_stem)
+
+
+class TestOpenEndedSelfAssessmentFillBlank(unittest.TestCase):
+    """验证 U校园 Self-assessment 开放式自评填空的放行与严格边界。"""
+
+    def _sa_question(self, *, child_count: int = 2) -> Any:
+        from kedaibiao.platforms.unipus.parsing import ContentQuestion
+
+        return ContentQuestion(
+            instance_id="1189485978540228610",
+            unipus_type="fill-blank",
+            item_count=child_count,
+            child_count=child_count,
+            reply_type="fillblank",
+            question_type="basic-scoop-content",
+            stem="What difficulties did you experience?",
+            inner={
+                "contents": [
+                    {
+                        "text": (
+                            "<table><tr><td>Content</td><td>Commenting on story</td><td>____1____</td></tr>"
+                            "<tr><td>Language</td><td>Vocabulary</td><td>____2____</td></tr></table>"
+                        )
+                    }
+                ]
+            },
+        )
+
+    def _sa_standard(self, *, child_count: int = 2, analysis: str = "<p><em>Answers may vary.</em></p>") -> Any:
+        from kedaibiao.platforms.unipus.parsing import StandardAnswer
+
+        return StandardAnswer(
+            children=tuple(() for _ in range(child_count)),
+            raw={"id": 1, "analysis": analysis},
+        )
+
+    def test_open_ended_fill_blank_submittable_and_supports_overrides_and_placeholder(self) -> None:
+        from kedaibiao.platforms.unipus import submit as S
+
+        q = self._sa_question(child_count=2)
+        std = self._sa_standard(child_count=2)
+
+        plan_empty = S.build_submit_plan(
+            course_id="course-v2:x", group_id="g-sa", open_id="o1",
+            questions=[q], standard_answers=[std],
+        )
+        self.assertTrue(plan_empty.submittable, plan_empty.blockers)
+        self.assertEqual(plan_empty.blockers, [])
+        self.assertTrue(plan_empty.rows[0]["needs_answer"])
+        self.assertTrue(plan_empty.rows[0]["wants_text"])
+        self.assertIn("Commenting on story", plan_empty.rows[0]["full_stem"])
+        self.assertIn("Vocabulary", plan_empty.rows[0]["full_stem"])
+
+        plan_ovr = S.build_submit_plan(
+            course_id="course-v2:x", group_id="g-sa", open_id="o1",
+            questions=[q], standard_answers=[std],
+            answer_overrides={"1189485978540228610": ["Hard to organize ideas", "Need better idioms"]},
+        )
+        body_ovr = json.loads(plan_ovr.payload["quesDatas"][0]["answer"])
+        self.assertEqual([c["value"] for c in body_ovr["children"]], [["Hard to organize ideas"], ["Need better idioms"]])
+        judges_ovr = json.loads(plan_ovr.payload["thirdPartyJudges"])
+        self.assertEqual([j["value"] for j in judges_ovr], ["Hard to organize ideas", "Need better idioms"])
+
+        plan_ph = S.build_submit_plan(
+            course_id="course-v2:x", group_id="g-sa", open_id="o1",
+            questions=[q], standard_answers=[std],
+            subjective_placeholder="[已自评]",
+        )
+        body_ph = json.loads(plan_ph.payload["quesDatas"][0]["answer"])
+        self.assertEqual([c["value"] for c in body_ph["children"]], [["[已自评]"], ["[已自评]"]])
+        judges_ph = json.loads(plan_ph.payload["thirdPartyJudges"])
+        self.assertEqual([j["value"] for j in judges_ph], ["[已自评]", "[已自评]"])
+
+    def test_ordinary_fill_blank_without_open_ended_marker_still_blocked(self) -> None:
+        from kedaibiao.platforms.unipus import submit as S
+
+        q = self._sa_question(child_count=2)
+        std_no_marker = self._sa_standard(child_count=2, analysis="<p>根据原文填空。</p>")
+        std_mismatch = self._sa_standard(child_count=1, analysis="<p>Answers may vary.</p>")
+
+        for std in (std_no_marker, std_mismatch):
+            plan = S.build_submit_plan(
+                course_id="course-v2:x", group_id="g-obj", open_id="o1",
+                questions=[q], standard_answers=[std],
+            )
+            self.assertFalse(plan.submittable)
+            self.assertTrue(any("标准答案" in b for b in plan.blockers), plan.blockers)

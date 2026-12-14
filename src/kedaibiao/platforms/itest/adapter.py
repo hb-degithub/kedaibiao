@@ -11,6 +11,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import logging
 from dataclasses import dataclass
 from datetime import datetime
@@ -110,7 +111,8 @@ class ItestAdapter(PlatformAdapter):
 
         from kedaibiao.platforms.unipus.geetest.browser import login_via_browser
 
-        result = login_via_browser(
+        result = await asyncio.to_thread(
+            login_via_browser,
             platform="itest",
             username=credentials.username,
             password=credentials.password,

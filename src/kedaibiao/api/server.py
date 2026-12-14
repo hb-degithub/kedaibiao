@@ -19,8 +19,10 @@ from __future__ import annotations
 
 import json
 import logging
+import signal
 import socket
 import sys
+import threading
 from http import HTTPStatus
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
@@ -407,7 +409,12 @@ class ConsoleHandler(BaseHTTPRequestHandler):
                 ))
             if len(parts) == 2 and parts[1] == "actions" and parts[0]:
                 return self._json(200, svc.actions(parts[0]))
+            if self._try_module_route("GET", path, viewer):
+                return
             return self._error(404, f"没有这个路由: {path}", "not_found")
+
+        if path == "/api/modules":
+            return self._json(200, svc.modules(viewer))
 
         scope = self._platform_param()
         if path == "/api/overview":
@@ -465,6 +472,32 @@ class ConsoleHandler(BaseHTTPRequestHandler):
         if path == "/api/settings/llm/test":
             self._body_json()  # 统一要求 JSON Content-Type，body 可为空
             return self._json(200, self.service.test_llm_connection(viewer))
+
+        if path == "/api/modules/watcher":
+            payload = self._body_json()
+            if not isinstance(payload, dict):
+                raise ConsoleError("请求体必须是 JSON 对象", kind="bad_request", status=400)
+            enabled = payload.get("enabled")
+            debounce = payload.get("debounce_ms")
+            return self._json(200, self.service.configure_watcher(
+                viewer,
+                enabled=None if enabled is None else bool(enabled),
+                debounce_ms=None if debounce is None else int(debounce),
+            ))
+        if path.startswith("/api/modules/"):
+            parts = path[len("/api/modules/") :].split("/")
+            if len(parts) == 2 and parts[0]:
+                mod_id, op = parts
+                if op == "reload":
+                    self._body_json()
+                    return self._json(200, self.service.reload_module(viewer, mod_id))
+                if op == "enable":
+                    self._body_json()
+                    return self._json(200, self.service.enable_module(viewer, mod_id))
+                if op == "disable":
+                    self._body_json()
+                    return self._json(200, self.service.disable_module(viewer, mod_id))
+            return self._error(404, f"没有这个路由: {path}", "not_found")
 
         # -- 用户管理 --
         if path == "/api/users":
@@ -876,12 +909,27 @@ class ConsoleHandler(BaseHTTPRequestHandler):
                 return self._json(200, self.service.run_action(
                     parts[0], parts[2], payload, viewer=viewer
                 ))
+            if self._try_module_route("POST", path, viewer):
+                return
             return self._error(404, f"没有这个路由: {path}", "not_found")
+
+        if path == "/api/essays/lookup":
+            payload = self._body_json()
+            if not isinstance(payload, dict):
+                raise ConsoleError("请求体必须是 JSON 对象", kind="bad_request", status=400)
+            raw_acct = payload.get("account_id")
+            return self._json(200, self.service.lookup_essay(
+                str(payload.get("rid") or payload.get("assignment_id") or ""),
+                platform=str(payload.get("platform") or "pigai"),
+                viewer=viewer,
+                account_id=int(raw_acct) if raw_acct not in (None, "") else None,
+            ))
 
         if path == "/api/essays/grade-loop":
             payload = self._body_json()
             if not isinstance(payload, dict):
                 raise ConsoleError("请求体必须是 JSON 对象", kind="bad_request", status=400)
+            raw_acct = payload.get("account_id")
             return self._json(202, self.service.start_grade_loop(
                 str(payload.get("platform") or ""),
                 str(payload.get("assignment_id") or payload.get("rid") or ""),
@@ -891,30 +939,35 @@ class ConsoleHandler(BaseHTTPRequestHandler):
                 viewer=viewer,
                 analysis_timeout=float(payload.get("analysis_timeout") or 180),
                 resubmit_without_score=bool(payload.get("resubmit_without_score")),
+                account_id=int(raw_acct) if raw_acct not in (None, "") else None,
             ))
 
         if path == "/api/essays/wait":
             payload = self._body_json()
             if not isinstance(payload, dict):
                 raise ConsoleError("请求体必须是 JSON 对象", kind="bad_request", status=400)
+            raw_acct = payload.get("account_id")
             return self._json(200, self.service.wait_essay_grade(
                 str(payload.get("assignment_id") or payload.get("rid") or ""),
                 str(payload.get("eid") or ""),
                 platform=str(payload.get("platform") or "pigai"),
                 timeout=float(payload.get("timeout") or 180),
                 viewer=viewer,
+                account_id=int(raw_acct) if raw_acct not in (None, "") else None,
             ))
 
         if path == "/api/essays/fetch":
             payload = self._body_json()
             if not isinstance(payload, dict):
                 raise ConsoleError("请求体必须是 JSON 对象", kind="bad_request", status=400)
+            raw_acct = payload.get("account_id")
             return self._json(200, self.service.fetch_essay_grade(
                 str(payload.get("platform") or "pigai"),
                 str(payload.get("assignment_id") or payload.get("rid") or ""),
                 str(payload.get("eid") or ""),
                 viewer=viewer,
                 trigger_analysis=bool(payload.get("trigger_analysis", True)),
+                account_id=int(raw_acct) if raw_acct not in (None, "") else None,
             ))
 
         if path == "/api/assignments/detail":
@@ -980,6 +1033,41 @@ class ConsoleHandler(BaseHTTPRequestHandler):
             account_id=int(raw_acct) if raw_acct not in (None, "") else None,
         )
         self._json(HTTPStatus.ACCEPTED, job)
+
+    def _try_module_route(self, method: str, path: str, viewer: Viewer) -> bool:
+        if not path.startswith("/api/platforms/"):
+            return False
+        rest = path[len("/api/platforms/") :]
+        name, sep, subpath = rest.partition("/")
+        if not name or not sep or not subpath:
+            return False
+        manager = getattr(self.service, "module_manager", None)
+        if manager is None or not manager.has_module(name):
+            return False
+        matched = manager.match_route(name, method, subpath)
+        if matched is None:
+            return False
+        _gen, spec, route_params = matched
+        if spec.requires_superadmin:
+            viewer.require_superadmin()
+        body = self._body_json() if method == "POST" else None
+        ctx = {
+            "service": self.service,
+            "viewer": viewer,
+            "platform": name,
+            "params": route_params,
+            "query": self._query(),
+            "body": body,
+        }
+        with self.service._acquire_platform_module(name):
+            result = spec.handler(ctx)
+        if isinstance(result, tuple) and len(result) == 3 and isinstance(result[1], (bytes, bytearray)):
+            self._send(int(result[0]), bytes(result[1]), str(result[2]))
+        elif isinstance(result, tuple) and len(result) == 2 and isinstance(result[0], int):
+            self._json(result[0], result[1])
+        else:
+            self._json(200, result)
+        return True
 
     def _owner_param(self) -> int | None:
         """超管用 ``?owner_id=`` 指定看谁的数据。普通用户传别人会被 403。"""
@@ -1114,6 +1202,20 @@ def _raise_nofile_limit(target: int = 16384) -> None:
         pass
 
 
+def _setup_lifecycle_logging() -> None:
+    """将 ``kedaibiao.lifecycle`` 日志按带时间戳格式输出到 stderr（即 web-console.log）。"""
+    logger = logging.getLogger("kedaibiao.lifecycle")
+    logger.setLevel(logging.INFO)
+    logger.propagate = False
+    if not logger.handlers:
+        handler = logging.StreamHandler(sys.stderr)
+        handler.setFormatter(logging.Formatter(
+            "[%(asctime)s] %(message)s",
+            datefmt="%Y-%m-%d %H:%M:%S",
+        ))
+        logger.addHandler(handler)
+
+
 def serve(
     service: ConsoleService,
     *,
@@ -1121,9 +1223,11 @@ def serve(
     port: int = 8765,
     allow_hosts: list[str] | None = None,
     banner: bool = True,
+    stop_jobs_on_exit: bool = False,
 ) -> None:
-    """启动控制台并阻塞。``Ctrl-C`` 退出。"""
+    """启动控制台并阻塞。默认保留脱离运行的 Worker 子进程；传入 ``stop_jobs_on_exit`` 时结算退出。"""
     _raise_nofile_limit()
+    _setup_lifecycle_logging()
     try:
         httpd = make_server(service, host=host, port=port, allow_hosts=allow_hosts)
     except OSError as exc:
@@ -1155,11 +1259,36 @@ def serve(
         print("  Ctrl-C 退出")
         sys.stdout.flush()
 
+    prev_sigterm = None
+    has_sigterm = hasattr(signal, "SIGTERM") and (
+        threading.current_thread() is threading.main_thread()
+    )
+    if has_sigterm:
+        shutting_down = {"done": False}
+        lifecycle = logging.getLogger("kedaibiao.lifecycle")
+
+        def _on_sigterm(signum: int, _frame: Any) -> None:
+            if shutting_down["done"]:
+                return
+            shutting_down["done"] = True
+            lifecycle.info("[SERVER] 收到 SIGTERM，准备优雅关闭并结算运行中任务…")
+            threading.Thread(
+                target=httpd.shutdown,
+                name="kedaibiao-httpd-shutdown",
+                daemon=True,
+            ).start()
+
+        prev_sigterm = signal.signal(signal.SIGTERM, _on_sigterm)
+
     try:
         httpd.serve_forever()
     except KeyboardInterrupt:
         print("\n已停止。")
     finally:
+        if has_sigterm and prev_sigterm is not None:
+            signal.signal(signal.SIGTERM, prev_sigterm)
+        if hasattr(service, "shutdown_jobs"):
+            service.shutdown_jobs(wait_seconds=15.0, detach_workers=not stop_jobs_on_exit)
         httpd.shutdown()
         httpd.server_close()
 

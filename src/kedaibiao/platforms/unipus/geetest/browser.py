@@ -34,10 +34,13 @@
 
 from __future__ import annotations
 
+import asyncio
+import concurrent.futures
 import json
 import logging
 import random
 import time
+import urllib.parse
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Callable
@@ -131,8 +134,12 @@ _PROBE_FORM = """
 _FILL_AND_SUBMIT = """
 (() => {
   document.querySelectorAll('input[type=checkbox]').forEach(b => { if (!b.checked) b.click(); });
+  const nativeSetter = Object.getOwnPropertyDescriptor(
+    window.HTMLInputElement.prototype, 'value'
+  )?.set;
   const set = (el, v) => {
-    el.focus(); el.value = v;
+    el.focus();
+    if (nativeSetter) { nativeSetter.call(el, v); } else { el.value = v; }
     el.dispatchEvent(new Event('input',  { bubbles: true }));
     el.dispatchEvent(new Event('change', { bubbles: true }));
   };
@@ -140,13 +147,39 @@ _FILL_AND_SUBMIT = """
   const p = document.querySelector('input[name=password], #password');
   if (!u || !p) return 'no-form';
   set(u, %s); set(p, %s);
-  const btn = [...document.querySelectorAll('button,div,a')]
-      .find(x => x.offsetParent && x.textContent.trim() === '登录');
+  const isLogin = x => x.offsetParent && x.textContent.replace(/\\s+/g, '') === '登录';
+  const btn = [...document.querySelectorAll('button, [role=button], a')].find(isLogin)
+      || [...document.querySelectorAll('div, span')].find(x => x.children.length === 0 && isLogin(x));
   if (!btn) return 'no-button';
   btn.click();
   return 'clicked';
 })()
 """
+
+
+def _run_sync(coro: Any) -> Any:
+    """在同步上下文运行协程：无运行中事件循环时直接 ``asyncio.run``，否则丢给独立线程。"""
+    try:
+        asyncio.get_running_loop()
+    except RuntimeError:
+        return asyncio.run(coro)
+    with concurrent.futures.ThreadPoolExecutor(max_workers=1) as pool:
+        return pool.submit(asyncio.run, coro).result()
+
+
+def _merge_cookies(
+    browser_cookies: list[dict[str, Any]],
+    extra_cookies: list[dict[str, Any]],
+) -> list[dict[str, Any]]:
+    """合并浏览器 cookie 与纯 HTTP 登录 cookie（按 ``(name, domain)`` 去重，后者优先）。"""
+    merged: dict[tuple[str, str], dict[str, Any]] = {}
+    for item in browser_cookies:
+        if isinstance(item, dict) and item.get("name"):
+            merged[(str(item["name"]), str(item.get("domain") or ""))] = dict(item)
+    for item in extra_cookies:
+        if isinstance(item, dict) and item.get("name"):
+            merged[(str(item["name"]), str(item.get("domain") or ""))] = dict(item)
+    return list(merged.values())
 
 
 def trigger_captcha(
@@ -198,8 +231,6 @@ def trigger_captcha(
 def solution_from_capture(captured: dict[str, str], *, referer: str = SSO_LOGIN,
                           http: Any = None) -> CaptchaSolution:
     """把抓到的素材交给求解器，拿 validate。"""
-    import asyncio
-
     from kedaibiao.net.http import HttpClient, UrllibTransport
 
     body = captured.get("body") or ""
@@ -253,7 +284,7 @@ def solution_from_capture(captured: dict[str, str], *, referer: str = SSO_LOGIN,
 
     try:
         started = time.time()
-        result = asyncio.run(run())
+        result = _run_sync(run())
     finally:
         if own_http:
             del client
@@ -378,11 +409,11 @@ def login_via_browser(
     步骤 2 的登录请求**不走浏览器**（纯 HTTP），因为字段含义已经实测确认；
     浏览器只负责「触发验证码」和「把会话带起来」。
     """
-    import asyncio
     import json as _json
 
     from kedaibiao.browser.cdp import Browser, CDPError, find_browser
     from kedaibiao.net.http import HttpClient, UrllibTransport
+    from kedaibiao.platforms.unipus import endpoints as _ep
     from kedaibiao.platforms.unipus.crypto import encrypt_login_field
 
     def emit(message: str) -> None:
@@ -395,7 +426,7 @@ def login_via_browser(
     entry = PLATFORM_ENTRIES.get(platform, "")
     if not entry:
         return SsoLoginResult(ok=False, message=f"未知平台 {platform!r}（没有登录入口）")
-    service = service or entry
+    service = service or (_ep.PORTAL_SERVICE if platform == "unipus" else entry)
     executable = find_browser()
     if not executable:
         return SsoLoginResult(ok=False, message="找不到 Chrome/Chromium")
@@ -457,7 +488,7 @@ def login_via_browser(
         emit(f"求解成功（缺口 {solution.distance}px）")
 
         # 纯 HTTP 登录（字段已实测确认）
-        async def do_login() -> Any:
+        async def do_login() -> tuple[Any, Any, str]:
             transport = UrllibTransport()
             http = HttpClient(transport, timeout=45)
             payload = {
@@ -471,9 +502,34 @@ def login_via_browser(
                 headers={"Content-Type": "application/json", "Referer": landed},
                 body=_json.dumps(payload).encode(),
             )
-            return response, transport
+            jwt_token = ""
+            try:
+                login_data = response.json()
+            except Exception:  # noqa: BLE001
+                login_data = {}
+            ticket = (
+                (login_data.get("rs") or {}).get("serviceTicket")
+                if isinstance(login_data, dict)
+                else ""
+            )
+            if str(login_data.get("code")) == "0" and ticket and platform == "unipus":
+                qs = urllib.parse.urlencode({"ticket": ticket, "service": service})
+                val_resp = await http.request(
+                    "GET",
+                    f"https://sso.unipus.cn{_ep.SSO_TICKET_VALIDATE}?{qs}",
+                    headers={"Referer": landed},
+                )
+                try:
+                    val_data = val_resp.json()
+                    jwt_token = str(
+                        ((val_data.get("rs") or {}).get("jwt") if isinstance(val_data, dict) else "")
+                        or ""
+                    )
+                except Exception:  # noqa: BLE001
+                    jwt_token = ""
+            return response, transport, jwt_token
 
-        response, transport = asyncio.run(do_login())
+        response, transport, jwt_token = _run_sync(do_login())
         data = {}
         try:
             data = response.json()
@@ -484,6 +540,25 @@ def login_via_browser(
             return result
 
         emit("登录成功，取会话 cookie…")
+        extra_cookies: list[dict[str, Any]] = []
+        for c in getattr(transport, "cookies", ()) or ():
+            extra_cookies.append({
+                "name": getattr(c, "name", ""),
+                "value": getattr(c, "value", ""),
+                "domain": getattr(c, "domain", ".unipus.cn"),
+                "path": getattr(c, "path", "/") or "/",
+                "secure": bool(getattr(c, "secure", False)),
+                "expires": getattr(c, "expires", None),
+            })
+        if jwt_token:
+            extra_cookies.append({
+                "name": "jwt",
+                "value": jwt_token,
+                "domain": ".unipus.cn",
+                "path": "/",
+                "secure": True,
+                "expires": None,
+            })
         # 浏览器那边也把会话带起来（有些平台要额外跳一次）
         try:
             browser.navigate(service)
@@ -491,7 +566,8 @@ def login_via_browser(
         except CDPError:
             pass
         result.ok = True
-        result.cookies = [c.to_dict() for c in browser.cookies()]
+        browser_ck = [c.to_dict() for c in browser.cookies()]
+        result.cookies = _merge_cookies(browser_ck, extra_cookies)
         if cookie_file:
             save_session(None, result.cookies, cookie_file)  # type: ignore[arg-type]
         result.message = "登录成功（验证码已自动求解）"

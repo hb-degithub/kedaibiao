@@ -45,6 +45,7 @@ from . import protocol
 logger = logging.getLogger(__name__)
 
 __all__ = [
+    "EssayNotFoundError",
     "FbAnnotation",
     "HeaderMismatchError",
     "PageShapeError",
@@ -79,6 +80,21 @@ class PageShapeError(PigaiParseError):
 
     只用于「完全认不出这是不是目标页面」；页面部分字段缺失**不**抛此异常。
     """
+
+
+class EssayNotFoundError(PageShapeError):
+    """按作文号查询时站点明确返回「未找到该作文」等提示页。"""
+
+
+#: 站点在 searchReq 查无此作文号时返回的提示关键词（2026-12-09 线上实测）。
+_NOT_FOUND_MARKERS: Final = (
+    "未找到该作文",
+    "找不到该作文",
+    "作文不存在",
+    "该作文已被删除",
+    "无权查看",
+    "没有权限",
+)
 
 
 # --------------------------------------------------------------------------
@@ -1031,6 +1047,10 @@ def parse_write_page(html: str, *, rid: str = "", eid: str = "") -> protocol.Wri
     js_rid = _js_string_var(html, _WRITE_JS_RID_VAR)
     js_eid = _js_string_var(html, _WRITE_JS_EID_VAR)
     if not any((topic_el, requirement_el, js_rid is not None)):
+        plain = _norm(_text(tree))
+        for marker in _NOT_FOUND_MARKERS:
+            if marker in plain:
+                raise EssayNotFoundError(f"批改网提示：{marker}")
         raise PageShapeError(
             f"写作页：找不到任何写作页独有的锚点（#{_WRITE_TOPIC_ID} / "
             f"#{_WRITE_REQUIREMENT_ID} / var {_WRITE_JS_RID_VAR}），可能是登录页、"

@@ -50,7 +50,8 @@ REWRITE_SYSTEM = """你是一位英语写作导师。你会收到一篇英语作
 请按照批注**改写**这篇作文，使其更符合评分标准。
 
 要求：
-- 保留原主题与主要观点，不要跑题；
+- 严格遵循题目要求（含分段结构、主题关键词与字数区间），不要跑题；
+- 注意段落之间及语句间的自然衔接（过渡句/逻辑连接词）；
 - 逐条修掉批注里指出的问题（语法、搭配、词汇、句子结构）；
 - 提升词汇丰富度与句式多样性，但不要堆砌生僻词；
 - 保持原来的字数区间（会明确给出）；
@@ -130,17 +131,22 @@ def build_rewrite_prompt(
     essay: str,
     snapshot: Any,
     attempt: int,
+    requirement: str = "",
 ) -> str:
     """把「上一轮的结果 + 批注」拼成改写指令。"""
     data = snapshot.to_dict() if hasattr(snapshot, "to_dict") else dict(snapshot)
     lines = [
         f"第 {attempt} 轮改写。",
         f"题目/主题：{topic or '(未提供)'}",
+    ]
+    if requirement and requirement.strip():
+        lines.append(f"题目要求：{requirement.strip()}")
+    lines.extend([
         f"字数要求：{word_range or '(未提供)'}",
         f"当前字数：{_word_count(essay)}",
         f"当前得分：{data.get('score')} / {data.get('full_marks')}"
         f"（得分率 {data.get('score_pct')}）",
-    ]
+    ])
     dims = data.get("dimensions") or []
     if dims:
         lines.append("各维度得分率：" + "，".join(
@@ -163,7 +169,9 @@ def build_rewrite_prompt(
         )
     lines.extend([
         "",
-        "要求：保留原文的主题与事实，逐条针对上面的批注/总评修改，",
+        "要求：保留原文的主题与核心论点，逐条针对上面的批注/总评修改；"
+        "若「题目要求」给出了更具体的字数限制或分段要求，优先满足题目要求；"
+        "若「内容相关」或「篇章结构」偏低，请强化题干核心关键词呼应、清晰分段与自然衔接词，",
         "不要整篇重写、不要缩水字数，改完字数要落在要求的区间内。",
         "",
         "原文：",
@@ -283,7 +291,8 @@ class GradeLoop:
                 self._emit("attempt.graded", attempt=0, existing=True,
                            score=record.score, graded=True,
                            raw_state=record.raw_state,
-                           feedback_count=len(record.feedback))
+                           feedback_count=len(record.feedback),
+                           record=record.to_dict())
                 if record.score is not None and record.score >= self.target_score:
                     result.stop_reason = STOP_REACHED
                     result.message = (
@@ -345,7 +354,7 @@ class GradeLoop:
             try:
                 from kedaibiao.core.models import Answer, AnswerSource
 
-                assignment = await self._assignment(rid)
+                assignment = await self._assignment(rid, fallback_title=topic)
                 submitted = await self.adapter.submit(
                     assignment,
                     [Answer(question=None, text=essay,
@@ -378,6 +387,7 @@ class GradeLoop:
                                                          state=s2),
                     # 记下轮询 key：等超时后再延长一轮时直接续等，不重复触发分析
                     on_key=key_box.append,
+                    force_analysis=True,
                 )
             except grading.AnalysisTimeout as exc:
                 # 超时的最后一刻平台可能刚放分：免费补读一次（只读，不再提交）。
@@ -435,7 +445,8 @@ class GradeLoop:
                     result.best_score = record.score
             self._emit("attempt.graded", attempt=attempt, score=record.score,
                        graded=record.graded, raw_state=record.raw_state,
-                       feedback_count=len(record.feedback))
+                       feedback_count=len(record.feedback),
+                       record=record.to_dict())
 
             # ③ 看到分之后再决定停 / 继续
             if record.graded and record.score is not None and record.score >= self.target_score:
@@ -541,14 +552,24 @@ class GradeLoop:
             overall=str(data.get("overall_comment") or ""),
         )
 
-    async def _assignment(self, rid: str) -> Any:
-        """把 rid 还原成 Assignment（提交只需要 remote_id 与 title）。"""
+    async def _assignment(self, rid: str, *, fallback_title: str = "") -> Any:
+        """把 rid 还原成 Assignment（提交只需要 remote_id 与 title）。
+
+        未添加到待办/历史列表的新作文号，也能直接携带 ``fallback_title``（来自
+        ``fetch_assignment_by_rid``）构造完整 Assignment 提交。
+        """
         from kedaibiao.core.models import Assignment, TaskKind
 
-        for item in await self.adapter.list_pending_assignments():
-            if item.remote_id == rid:
-                return item
-        for row in await self.adapter.list_finished_essays():
-            if row.rid == rid:
-                return Assignment(remote_id=rid, title=row.title, kind=TaskKind.HOMEWORK)
-        return Assignment(remote_id=rid, title="")
+        try:
+            for item in await self.adapter.list_pending_assignments():
+                if item.remote_id == rid:
+                    return item
+        except Exception:  # noqa: BLE001 - 列表读取失败不阻断按作文号提交
+            log.debug("读取待办列表失败（按作文号直接提交继续）", exc_info=True)
+        try:
+            for row in await self.adapter.list_finished_essays():
+                if row.rid == rid:
+                    return Assignment(remote_id=rid, title=row.title, kind=TaskKind.HOMEWORK)
+        except Exception:  # noqa: BLE001
+            log.debug("读取已提交列表失败（按作文号直接提交继续）", exc_info=True)
+        return Assignment(remote_id=rid, title=fallback_title, kind=TaskKind.HOMEWORK)

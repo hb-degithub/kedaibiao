@@ -270,6 +270,50 @@ export class ConsoleClient {
   }
   saveItestManual(examId, answers) { return this.post('/api/platforms/itest/manual', { exam_id: examId, answers }); }
 
+  async lookupPigaiEssay(rid, accountId = null) {
+    const raw = String(rid || '').trim();
+    const urlHit = raw.match(/[?&]rid=(\d+)/i);
+    const cleanRid = urlHit ? urlHit[1] : raw.replace(/^(?:rid\s*[:=]\s*|#)/i, '').trim();
+    const body = { platform: 'pigai', rid: cleanRid };
+    if (accountId != null) { body.account_id = accountId; }
+    try {
+      return await this.post('/api/essays/lookup', body);
+    } catch (e) {
+      // 若线上服务因后台任务在跑尚未重启、暂未挂载 /api/essays/lookup，
+      // 自动回退到已有动作 /api/platforms/pigai/actions/lookup，无需重启即可立即使用。
+      if (e && e.status === 404 && String(e.message || '').includes('没有这个路由')) {
+        const env = await this.runAction('pigai', 'lookup', { rid: cleanRid });
+        const fMap = {};
+        for (const f of (env && env.fields) || []) { fMap[f.label] = f.value; }
+        const sMap = {};
+        for (const s of (env && env.sections) || []) { sMap[s.title] = s.text || ''; }
+        const val = (k) => {
+          const v = fMap[k];
+          return (v == null || v === '—') ? '' : String(v);
+        };
+        const resolvedRid = val('作文号') || cleanRid;
+        const eid = val('稿件号');
+        const fullMarksRaw = val('满分');
+        return {
+          platform: 'pigai',
+          rid: resolvedRid,
+          id: resolvedRid,
+          eid,
+          title: val('标题') || `作文 ${resolvedRid}`,
+          requirement: sMap['题目要求'] || '',
+          word_range: val('字数要求'),
+          full_marks: fullMarksRaw ? Number(fullMarksRaw) : null,
+          deadline: val('截止时间'),
+          server_time: val('服务器时间'),
+          essay_text: sMap['已有正文'] || '',
+          has_draft: Boolean(eid || (sMap['已有正文'] || '').trim()),
+          in_list: eid ? 'finished' : 'unadded',
+          done: Boolean(eid),
+        };
+      }
+      throw e;
+    }
+  }
   startPigaiLoop(payload) { return this.post('/api/essays/grade-loop', payload); }
   getEssayJob(jobId) { return this.get(`/api/essays/jobs/${encodeURIComponent(jobId)}`); }
   fetchEssayGrade(payload) { return this.post('/api/essays/fetch', payload); }
@@ -314,6 +358,14 @@ export class ConsoleClient {
 
   saveLlm(payload) { return this.post('/api/settings/llm', payload); }
   testLlm() { return this.post('/api/settings/llm/test', {}); }
+
+  /* ---------------- 模块热插拔管理 ---------------- */
+
+  getModules() { return this.get('/api/modules'); }
+  reloadModule(id) { return this.post(`/api/modules/${encodeURIComponent(id)}/reload`, {}); }
+  enableModule(id) { return this.post(`/api/modules/${encodeURIComponent(id)}/enable`, {}); }
+  disableModule(id) { return this.post(`/api/modules/${encodeURIComponent(id)}/disable`, {}); }
+  setModuleWatcher(payload) { return this.post('/api/modules/watcher', payload); }
 
   /* ---------------- 平台账号与登录向导 ---------------- */
 

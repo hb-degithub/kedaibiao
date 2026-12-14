@@ -162,6 +162,73 @@ class AutoLoginServiceTest(unittest.TestCase):
             store.close()
         self.assertFalse(self.service._auto_login(account))
 
+    def test_login_account_propagates_adapter_last_session_error_and_runs_inside_loop(self) -> None:
+        import asyncio
+        from types import SimpleNamespace
+        from unittest import mock
+
+        class _FakeAdapter:
+            last_session_error = "平台要求极验滑块验证码，自动求解没通过"
+
+            async def login(self, creds) -> bool:  # noqa: ANN001
+                return False
+
+            async def close(self) -> None:
+                pass
+
+        fake_rt = SimpleNamespace(
+            make_adapter=lambda p: _FakeAdapter(),
+            close=lambda: None,
+        )
+        with mock.patch("kedaibiao.api.service.build_runtime", return_value=fake_rt):
+            async def _inside_loop():
+                return self.service._login_account(self.account, "secret-pw")
+
+            ok, note = asyncio.run(_inside_loop())
+
+        self.assertFalse(ok)
+        self.assertIn("极验滑块验证码", note)
+
+    def test_unipus_adapter_login_forwards_api_error_and_uses_to_thread_on_1506(self) -> None:
+        import asyncio
+        from unittest import mock
+        from kedaibiao.core.models import Credentials
+        from kedaibiao.net.http import HttpClient, UrllibTransport
+        from kedaibiao.platforms.base import AdapterContext
+        from kedaibiao.platforms.unipus.adapter import UnipusAdapter
+        from kedaibiao.platforms.unipus.client import UnipusClient
+        from kedaibiao.platforms.unipus.errors import UnipusApiError, UnipusCaptchaRequired
+        from kedaibiao.platforms.unipus.geetest.browser import SsoLoginResult
+
+        adapter = UnipusAdapter(AdapterContext(http=HttpClient(UrllibTransport())))
+
+        async def _api_err(*a, **k):  # noqa: ANN001
+            raise UnipusApiError(app="sso", url="u", message="用户名或者密码错误", code="2012")
+
+        with mock.patch.object(UnipusClient, "request", _api_err):
+            ok1 = asyncio.run(adapter.login(Credentials("u", "p")))
+        self.assertFalse(ok1)
+        self.assertIn("2012", adapter.last_session_error)
+        self.assertIn("用户名或者密码错误", adapter.last_session_error)
+
+        calls: list[str] = []
+
+        def _fake_browser(**kw):  # noqa: ANN001
+            calls.append(str(kw.get("platform")))
+            return SsoLoginResult(ok=False, message="mock-fail")
+
+        with (
+            mock.patch.object(
+                UnipusClient, "login",
+                side_effect=UnipusCaptchaRequired(app="sso", url="u", message="captcha", code="1506"),
+            ),
+            mock.patch("kedaibiao.platforms.unipus.geetest.browser.login_via_browser", _fake_browser),
+        ):
+            ok2 = asyncio.run(adapter.login(Credentials("u", "p")))
+        self.assertFalse(ok2)
+        self.assertEqual(calls, ["unipus"])
+        self.assertIn("mock-fail", adapter.last_session_error)
+
 
 if __name__ == "__main__":
     unittest.main()

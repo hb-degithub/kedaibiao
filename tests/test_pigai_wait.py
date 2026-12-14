@@ -331,3 +331,280 @@ class TestExistingEssayAlsoExtends(unittest.IsolatedAsyncioTestCase):
         self.assertIn("attempt.extending", kinds)
         self.assertEqual(result.stop_reason, "reached", "延长后拿到 96 分")
         self.assertEqual(result.best_score, 96.0)
+
+
+class TestPigaiLookupByRid(unittest.TestCase):
+    """验证批改网按作文号搜索（含未添加到列表的新作文号）与提交透传标题。"""
+
+    def setUp(self) -> None:
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        self.service = make_service(Path(self.tmp.name))
+
+    def test_lookup_unadded_rid_and_url_normalization(self) -> None:
+        from types import SimpleNamespace
+        from kedaibiao.platforms.pigai.protocol import WritePage
+
+        seen: list[str] = []
+
+        class _Adapter:
+            async def fetch_assignment_by_rid(self, rid: str) -> WritePage:
+                seen.append(rid)
+                return WritePage(
+                    rid=rid,
+                    eid="",
+                    title="新学期自由练习作文",
+                    requirement="Write an essay of 120-180 words on AI in education.",
+                    word_range="120~180",
+                    full_marks=100.0,
+                    deadline="2026-12-30 23:59",
+                    server_time="2026-12-09 17:40:00",
+                    essay_text="",
+                    no_paste=True,
+                )
+
+            async def list_finished_essays(self) -> list[object]:
+                return []
+
+            async def list_pending_assignments(self) -> list[object]:
+                return []
+
+            async def close(self) -> None:
+                pass
+
+        runtime = SimpleNamespace(close=lambda: None)
+        with mock.patch.object(
+            ConsoleService, "_essay_http", lambda *a, **k: (_Adapter(), runtime, None)
+        ):
+            out = self.service.lookup_essay(
+                "https://www.pigai.org/index.php?c=write&a=searchReq&rid=3475878",
+                viewer=SUPER,
+            )
+
+        self.assertEqual(seen, ["3475878"])
+        self.assertEqual(out["rid"], "3475878")
+        self.assertEqual(out["title"], "新学期自由练习作文")
+        self.assertEqual(out["in_list"], "unadded")
+        self.assertEqual(out["word_range"], "120~180")
+        self.assertFalse(out["done"])
+        self.assertIn("AI in education", out["requirement"])
+
+    def test_lookup_missing_rid_returns_404(self) -> None:
+        from types import SimpleNamespace
+        from kedaibiao.platforms.pigai.parse import EssayNotFoundError
+
+        class _Adapter:
+            async def fetch_assignment_by_rid(self, rid: str) -> object:
+                raise EssayNotFoundError("批改网提示：未找到该作文")
+
+            async def close(self) -> None:
+                pass
+
+        runtime = SimpleNamespace(close=lambda: None)
+        with mock.patch.object(
+            ConsoleService, "_essay_http", lambda *a, **k: (_Adapter(), runtime, None)
+        ):
+            with self.assertRaises(ConsoleError) as ctx:
+                self.service.lookup_essay("9999999999", viewer=SUPER)
+        self.assertEqual(ctx.exception.status, 404)
+        self.assertEqual(ctx.exception.kind, "not_found")
+        self.assertIn("9999999999", str(ctx.exception))
+
+    def test_grade_loop_preserves_title_for_unadded_rid(self) -> None:
+        import asyncio
+        from kedaibiao.core.models import SubmissionResult
+        from kedaibiao.platforms.pigai.grade_loop import GradeLoop
+
+        submitted_titles: list[str] = []
+
+        class _Adapter:
+            async def list_pending_assignments(self) -> list[object]:
+                return []
+
+            async def list_finished_essays(self) -> list[object]:
+                return []
+
+            async def submit(self, assignment: object, answers: object) -> SubmissionResult:
+                submitted_titles.append(str(getattr(assignment, "title", "")))
+                return SubmissionResult(
+                    assignment_id=str(getattr(assignment, "remote_id", "")),
+                    ok=True,
+                    message="ok",
+                    raw={"eid": "E-UNADDED"},
+                )
+
+        async def fake_wait(*a: object, **k: object) -> object:
+            return FakeSnapshot(93.5, True, "已批改")
+
+        loop = GradeLoop(
+            adapter=_Adapter(), http=object(), base="",
+            target_score=90, max_attempts=1, rewrite=None,
+        )
+        with mock.patch.object(grading, "wait_for_grade", fake_wait):
+            res = asyncio.run(
+                loop.run(rid="3475878", topic="未添加作文标题", initial_essay="Hello world essay text.")
+            )
+        self.assertEqual(res.stop_reason, "reached")
+        self.assertEqual(submitted_titles, ["未添加作文标题"])
+
+
+class TestPigaiFeedbackAndForceAnalysis(unittest.TestCase):
+    """验证真实批注筛选、空 eid 保护、force_analysis 与题目要求注入。"""
+
+    def test_feedback_lines_prioritize_errors_and_filter_confusion_noise(self) -> None:
+        anns = [
+            grading.Annotation(
+                level="error_trp",
+                cate="confusion",
+                message=f"易混词汇: place{i}, position, post 均有“职位”之意。",
+                sentence=f"Sentence {i}.",
+            )
+            for i in range(15)
+        ] + [
+            grading.Annotation(
+                level="error_trp",
+                cate="i_tip.also",
+                message="动名搭配 understand...culture 在语料库中出现过",
+                sentence="We understand culture.",
+            ),
+            grading.Annotation(
+                level="warn",
+                cate="w_pron.case.prp_to_prp$",
+                message="人称代词有主宾格之分，注意<b>us</b>的&nbsp;格。",
+                sentence="\u200bTravel does not show us differences.",
+            ),
+            grading.Annotation(
+                level="error",
+                cate="e_trp.von",
+                message="请检查<b>pointing mistakes</b>。",
+                sentence="Instead of pointing mistakes.",
+            ),
+            grading.Annotation(
+                level="error_trp",
+                cate="i_suggest.word",
+                message="convention/tradition与<b>custom</b>意思相近，可参考学习。",
+                sentence="Local custom matters.",
+            ),
+        ]
+        snap = grading.EssaySnapshot(rid="3475878", eid="239127473", annotations=anns)
+        lines = snap.feedback_lines()
+        self.assertEqual(len(lines), 3)
+        self.assertTrue(lines[0].startswith("[e_trp.von]"))
+        self.assertIn("Instead of pointing mistakes.", lines[0])
+        self.assertTrue(lines[1].startswith("[w_pron.case.prp_to_prp$]"))
+        self.assertNotIn("&nbsp;", lines[1])
+        self.assertNotIn("\u200b", lines[1])
+        self.assertTrue(lines[2].startswith("[i_suggest.word]"))
+        joined = "\n".join(lines)
+        self.assertNotIn("confusion", joined)
+        self.assertNotIn("i_tip.also", joined)
+
+    def test_empty_eid_short_circuits_without_hitting_adapter(self) -> None:
+        import asyncio
+
+        class _BoomAdapter:
+            async def list_finished_essays(self) -> list[object]:
+                raise AssertionError("空 eid 不应读列表")
+
+            async def fetch_essay_detail(self, rid: str, eid: str) -> object:
+                raise AssertionError("空 eid 不应读详情")
+
+        snap1 = asyncio.run(grading.fetch_snapshot(_BoomAdapter(), rid="3475878", eid=""))
+        snap2 = asyncio.run(
+            grading.wait_for_grade(_BoomAdapter(), object(), base="", rid="3475878", eid="")
+        )
+        self.assertFalse(snap1.graded)
+        self.assertEqual(snap1.raw_state, "未提交")
+        self.assertFalse(snap2.graded)
+        self.assertIn("尚未提交", snap2.analysis_error)
+
+    def test_force_analysis_skips_stale_graded_shortcut_and_loop_passes_it(self) -> None:
+        import asyncio
+        from kedaibiao.core.models import SubmissionResult
+        from kedaibiao.platforms.pigai.grade_loop import GradeLoop
+
+        fetch_calls: list[str] = []
+        started: list[str] = []
+
+        async def fake_fetch(adapter: object, *, rid: str, eid: str) -> grading.EssaySnapshot:
+            fetch_calls.append(eid)
+            # 第一次本来已经有旧分（如果没开 force_analysis 会误短路返回 70）
+            score = 70.0 if len(fetch_calls) == 1 and not started else 92.0
+            return grading.EssaySnapshot(rid=rid, eid=eid, score=score, full_marks=100.0)
+
+        async def fake_start(http: object, *, base: str, rid: str, eid: str) -> str:
+            started.append(eid)
+            return "K-NEW"
+
+        async def fake_poll(*a: object, **k: object) -> bool:
+            return True
+
+        with (
+            mock.patch.object(grading, "fetch_snapshot", fake_fetch),
+            mock.patch.object(grading, "start_analysis", fake_start),
+            mock.patch.object(grading, "poll_analysis", fake_poll),
+            mock.patch.object(asyncio, "sleep", mock.AsyncMock()),
+        ):
+            snap = asyncio.run(
+                grading.wait_for_grade(
+                    object(), object(), base="", rid="R1", eid="E1", force_analysis=True
+                )
+            )
+        self.assertEqual(started, ["E1"])
+        self.assertEqual(snap.score, 92.0)
+
+        # 验证 GradeLoop 提交后传 force_analysis=True 并发出带 record 的 attempt.graded 事件
+        seen_force: list[bool] = []
+        events: list[dict[str, object]] = []
+
+        class _Adapter:
+            async def list_pending_assignments(self) -> list[object]:
+                return []
+
+            async def list_finished_essays(self) -> list[object]:
+                return []
+
+            async def submit(self, assignment: object, answers: object) -> SubmissionResult:
+                return SubmissionResult(
+                    assignment_id="R1", ok=True, message="ok", raw={"eid": "E1"}
+                )
+
+        async def capture_wait(*a: object, **k: object) -> grading.EssaySnapshot:
+            seen_force.append(bool(k.get("force_analysis")))
+            return grading.EssaySnapshot(rid="R1", eid="E1", score=94.0, full_marks=100.0)
+
+        loop = GradeLoop(
+            adapter=_Adapter(), http=object(), base="",
+            target_score=90, max_attempts=1, on_event=events.append,
+        )
+        with mock.patch.object(grading, "wait_for_grade", capture_wait):
+            res = asyncio.run(loop.run(rid="R1", topic="T", initial_essay="Hello world essay."))
+        self.assertEqual(seen_force, [True])
+        self.assertEqual(res.stop_reason, "reached")
+        graded_ev = [e for e in events if e.get("kind") == "attempt.graded"]
+        self.assertEqual(len(graded_ev), 1)
+        self.assertIsInstance(graded_ev[0].get("record"), dict)
+
+    def test_rewrite_prompt_includes_requirement_and_latest_eid_fallback(self) -> None:
+        from kedaibiao.platforms.pigai.grade_loop import build_rewrite_prompt
+        from kedaibiao.platforms.pigai.protocol import WritePage
+
+        snap = grading.EssaySnapshot(rid="900001", eid="90000001", score=83.0, full_marks=100.0)
+        prompt = build_rewrite_prompt(
+            topic="大学英语写作练习 - Unit 2",
+            requirement="Directions: How Traveling Broadens Our Understanding of Different Cultures. 120-150 words.",
+            word_range="100~300",
+            essay="Short draft.",
+            snapshot=snap,
+            attempt=2,
+        )
+        self.assertIn("题目要求：Directions: How Traveling Broadens", prompt)
+
+        class _PageOnlyAdapter:
+            async def list_finished_essays(self) -> list[object]:
+                return []
+
+            async def fetch_assignment_by_rid(self, rid: str) -> WritePage:
+                return WritePage(rid=rid, eid="E-PAGE-FALLBACK", title="T", requirement="R")
+
+        self.assertEqual(ConsoleService._latest_eid(_PageOnlyAdapter(), "900001"), "E-PAGE-FALLBACK")

@@ -476,6 +476,7 @@ POST_CASES: list[tuple[str, dict[str, Any], set[int], str | None, bool]] = [
      {404}, "unknown_platform", True),
     ("/api/assignments/submit", {"platform": FAKE}, {400}, "bad_request", True),
     # 作文（pigai 专用 / 本地历史）
+    ("/api/essays/lookup", {"platform": "pigai"}, {400}, "bad_request", True),
     ("/api/essays/grade-loop", {"platform": "pigai"}, {400}, "bad_request", True),
     ("/api/essays/wait", {"platform": "pigai"}, {400}, "bad_request", True),
     ("/api/essays/fetch", {"platform": "pigai", "assignment_id": "r1"},

@@ -636,6 +636,15 @@ class TestWritePage(unittest.TestCase):
         with self.assertRaises(parse.PageShapeError):
             parse.parse_write_page(fixture("essay_detail.html"))
 
+    def test_not_found_redirect_page_raises_essay_not_found(self) -> None:
+        html = (
+            "<html><head><title>句酷批改网</title></head>"
+            "<body><div id='msg'>未找到该作文！ 3 秒后系统将自动跳转......</div></body></html>"
+        )
+        with self.assertRaises(parse.EssayNotFoundError) as ctx:
+            parse.parse_write_page(html, rid="9999999999")
+        self.assertIn("未找到该作文", str(ctx.exception))
+
 
 class TestColumnIsolation(unittest.TestCase):
     """修「需知会-1」：标题与 URL **不得跨列回落**（用验证者给的最小复现）。"""

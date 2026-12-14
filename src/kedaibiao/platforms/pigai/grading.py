@@ -22,6 +22,7 @@
 from __future__ import annotations
 
 import asyncio
+import html
 import logging
 import re
 import urllib.parse
@@ -94,25 +95,50 @@ class EssaySnapshot:
     def feedback_lines(self, *, max_items: int = 12) -> list[str]:
         """把批注压成「可以喂给模型」的短句列表。
 
-        只保留**可操作**的：语法/搭配/词汇误用类。像「易混词汇：A,B,C 都可表…」
-        这种纯提示不占篇幅，否则 prompt 会被冲爆。
+        优先保留真正可改错的 ``error`` / ``warn``，排除 ``confusion``（易混词汇）
+        和 ``i_tip.*`` 泛泛提示；若名额仍有富余，最多补充 4 条 ``i_suggest`` /
+        ``i_synonym`` 润色建议，避免 ``error_trp`` 噪音把真正错误挤掉。
         """
-        out: list[str] = []
+        high_errors: list[str] = []
+        high_warns: list[str] = []
+        suggestions: list[str] = []
         seen: set[str] = set()
+
+        def _clean(raw: str) -> str:
+            plain = re.sub(r"<[^>]+>", "", raw or "")
+            plain = html.unescape(plain).replace("\u200b", " ")
+            return " ".join(plain.split())
+
         for item in self.annotations:
-            text = re.sub(r"<[^>]+>", "", item.message or "").strip()
+            text = _clean(item.message)
             if not text:
                 continue
-            # 去掉批改网标记的 <b> 包裹后剩下的内容可能高度重复，去重
             key = text[:40]
             if key in seen:
                 continue
             seen.add(key)
-            if item.level.startswith("warn") or item.level.startswith("error"):
-                out.append(f"[{item.cate}] {text}")
-            if len(out) >= max_items:
-                break
-        return out
+
+            sent = _clean(item.sentence)
+            entry = f"[{item.cate}] {text}"
+            if sent:
+                entry += f"（原句：{sent[:120]}）"
+
+            level = (item.level or "").strip()
+            cate = (item.cate or "").strip()
+            if level == "error":
+                high_errors.append(entry)
+            elif level in ("warn", "warning"):
+                high_warns.append(entry)
+            elif level == "error_trp" and (
+                cate.startswith("i_suggest") or cate == "i_synonym"
+            ):
+                suggestions.append(entry)
+
+        out = high_errors + high_warns
+        if len(out) < max_items and suggestions:
+            remain = max_items - len(out)
+            out.extend(suggestions[: min(4, remain)])
+        return out[:max_items]
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -239,6 +265,14 @@ async def fetch_snapshot(
     """
     from kedaibiao.platforms.pigai.parse import PigaiParseError
 
+    if not str(eid or "").strip():
+        return EssaySnapshot(
+            rid=rid,
+            eid="",
+            raw_state="未提交",
+            detail_error="该作文号尚未提交过作文，暂无稿件号",
+        )
+
     rows = await adapter.list_finished_essays()
     state = ""
     list_score: float | None = None
@@ -309,10 +343,14 @@ async def wait_for_grade(
     on_tick: Any = None,
     on_key: Any = None,
     resume_key: str = "",
+    force_analysis: bool = False,
 ) -> EssaySnapshot:
     """完整走一遍：触发分析 → 轮询 → 读分。
 
     若已经出分（列表里是数字）就直接读，不重复触发分析。
+
+    ``force_analysis=True`` 时跳过前置 ``fetch_snapshot().graded`` 短路，
+    直接触发新分析（用于刚覆盖提交同 ``eid`` 稿件后，避免读回改前旧分）。
 
     ``resume_key`` 非空时**跳过触发**，直接用这个 key 续等 —— 给「等超时后
     再延长一轮」用：重复调 ``processStartIcomet`` 既没必要，也可能被平台拒。
@@ -329,11 +367,22 @@ async def wait_for_grade(
                 return snapshot
         return snapshot
 
-    snapshot = await fetch_snapshot(adapter, rid=rid, eid=eid)
-    if snapshot.graded:
-        return snapshot
+    if not str(eid or "").strip():
+        return EssaySnapshot(
+            rid=rid,
+            eid="",
+            raw_state="未提交",
+            analysis_error="该作文号尚未提交过作文，暂无稿件号可取分",
+        )
+
+    if force_analysis:
+        snapshot = EssaySnapshot(rid=rid, eid=eid)
+    else:
+        snapshot = await fetch_snapshot(adapter, rid=rid, eid=eid)
+        if snapshot.graded:
+            return snapshot
     # 「未截止」也可能已经有分（提前批改），fetch_snapshot 已经读过详情页了；
-    # 真的没分才去触发/等分析。
+    # 真的没分或刚重交同 eid 时才去触发/等分析。
 
     try:
         key = await start_analysis(http, base=base, rid=rid, eid=eid)
@@ -344,6 +393,8 @@ async def wait_for_grade(
         # 平台拒绝触发分析（常见：这篇已经批过了 / 分析队列不认这个 eid）。
         # 不是致命错误 —— 把原因带回给调用方，界面提示「手动获取 / 直接改写重交」。
         log.warning("触发分析被拒（rid=%s eid=%s）: %s", rid, eid, exc)
+        if force_analysis:
+            snapshot = await fetch_snapshot(adapter, rid=rid, eid=eid)
         snapshot.analysis_error = str(exc)
         return snapshot
     await poll_analysis(http, base=base, rid=rid, key=key, timeout=timeout, on_tick=on_tick)

@@ -88,6 +88,31 @@ def build_parser() -> argparse.ArgumentParser:
         metavar="NAME",
         help="额外允许的 Host 头（绑非回环地址、且打算用主机名访问时用）",
     )
+    web_p.add_argument(
+        "--watch",
+        action="store_true",
+        help="开启源码/前端文件变更监听，保存后自动热重载模块",
+    )
+    web_p.add_argument(
+        "--stop-jobs-on-exit",
+        action="store_true",
+        help="主控退出时向运行中后台任务发送停止信号（默认保留子进程继续运行）",
+    )
+
+    mod_p = sub.add_parser("modules", parents=[root_parent], help="查看或热插拔管理模块")
+    mod_p.add_argument(
+        "mod_action",
+        choices=("list", "reload", "enable", "disable"),
+        help="操作：list / reload / enable / disable",
+    )
+    mod_p.add_argument("module_id", nargs="?", default="", help="目标模块 ID（reload/enable/disable 必填）")
+    mod_p.add_argument(
+        "--url",
+        default="",
+        help="正在运行的控制台地址（如 http://127.0.0.1:8765）；不传则读取本地模块清单",
+    )
+    mod_p.add_argument("--username", default="", help="连接控制台时的超级管理员用户名")
+    mod_p.add_argument("--password", default="", help="连接控制台时的密码")
 
     cap_p = sub.add_parser(
         "capture", parents=[root_parent],
@@ -455,9 +480,22 @@ def cmd_web(args: argparse.Namespace) -> int:
             f"⏱  定时跑批已启用：{len(info.get('jobs', []))} 个任务，"
             f"tick={info.get('tick', 0):g}s"
         )
+    if getattr(args, "watch", False) or service._hotplug_cfg.watch:
+        w_info = service.start_file_watcher()
+        print(
+            f"👁  文件热重载监听已启用（{w_info.get('watched_files', 0)} 个文件，"
+            f"debounce={w_info.get('debounce_ms', 400)}ms）"
+        )
     try:
-        serve(service, host=args.host, port=args.port, allow_hosts=args.allow_host)
+        serve(
+            service,
+            host=args.host,
+            port=args.port,
+            allow_hosts=args.allow_host,
+            stop_jobs_on_exit=bool(getattr(args, "stop_jobs_on_exit", False)),
+        )
     finally:
+        service.stop_file_watcher()
         service.stop_schedule()
     return 0
 
@@ -754,6 +792,84 @@ def cmd_action(args: argparse.Namespace) -> int:
     return 0
 
 
+def cmd_modules(args: argparse.Namespace) -> int:
+    import http.cookiejar
+    import urllib.error
+    import urllib.request
+    from kedaibiao.config.hotplug import load_hotplug_config
+    from kedaibiao.core.modules import ModuleManager
+
+    op = args.mod_action
+    target_id = str(args.module_id or "").strip()
+    if op in ("reload", "enable", "disable") and not target_id:
+        print(f"✗ {op} 需要指定模块 ID，例如：kedaibiao modules {op} unipus")
+        return 2
+
+    if args.url:
+        base = str(args.url).rstrip("/")
+        jar = http.cookiejar.CookieJar()
+        opener = urllib.request.build_opener(urllib.request.HTTPCookieProcessor(jar))
+
+        def _req(method: str, path: str, body: dict | None = None) -> dict:
+            data = json.dumps(body or {}).encode("utf-8") if method == "POST" else None
+            headers = {"Content-Type": "application/json"} if method == "POST" else {}
+            req = urllib.request.Request(f"{base}{path}", data=data, headers=headers, method=method)
+            with opener.open(req, timeout=15) as resp:
+                return json.loads(resp.read().decode("utf-8"))
+
+        try:
+            if args.username and args.password:
+                _req("POST", "/api/auth/login", {"username": args.username, "password": args.password})
+            if op == "list":
+                res = _req("GET", "/api/modules")
+                mods = res.get("modules", [])
+                _render_table(
+                    [
+                        {"key": "id", "label": "模块"},
+                        {"key": "kind", "label": "类型"},
+                        {"key": "state", "label": "状态"},
+                        {"key": "generation", "label": "代次"},
+                        {"key": "version_hash", "label": "版本"},
+                        {"key": "active_job_count", "label": "运行任务"},
+                    ],
+                    mods,
+                    empty_hint="无模块",
+                )
+                return 0
+            res = _req("POST", f"/api/modules/{target_id}/{op}", {})
+            print(json.dumps(res, ensure_ascii=False, indent=2))
+            return 0 if res.get("ok", True) else 1
+        except urllib.error.HTTPError as exc:
+            detail = exc.read().decode("utf-8", errors="replace")
+            print(f"✗ HTTP {exc.code}: {detail}")
+            return 2
+        except Exception as exc:  # noqa: BLE001
+            print(f"✗ 请求控制台失败: {exc}")
+            return 2
+
+    if op != "list":
+        print(f"✗ 本地模式仅支持 list；要对运行中的控制台执行 {op}，请传 --url http://127.0.0.1:8765")
+        return 2
+
+    cfg = load_hotplug_config(args.root)
+    mgr = ModuleManager(root=args.root)
+    mgr.discover_builtin()
+    mgr.load_all(disabled=cfg.disabled_modules)
+    _render_table(
+        [
+            {"key": "id", "label": "模块"},
+            {"key": "kind", "label": "类型"},
+            {"key": "state", "label": "状态"},
+            {"key": "generation", "label": "代次"},
+            {"key": "version_hash", "label": "版本"},
+            {"key": "display_name", "label": "名称"},
+        ],
+        mgr.list_status(),
+        empty_hint="无模块",
+    )
+    return 0
+
+
 HANDLERS = {
     "platforms": cmd_platforms,
     "config": cmd_config,
@@ -764,6 +880,7 @@ HANDLERS = {
     "run": cmd_run,
     "schedule": cmd_schedule,
     "web": cmd_web,
+    "modules": cmd_modules,
     "capture": cmd_capture,
     "actions": cmd_actions,
     "action": cmd_action,

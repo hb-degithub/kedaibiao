@@ -81,7 +81,8 @@ FastAPI / uvicorn。于是控制台用标准库 `http.server` 实现。
 | `forbidden` | 403 | Host 或 Origin 被安全策略拒绝 |
 | `platform_error` | 502 | 平台侧失败（未登录、找不到内容、网络异常），另带 `detail` = 平台异常类名 |
 | `not_supported` | 501 | 该平台还没实现这个能力（例如提交）—— **界面应据此禁用入口**，不是错误重试 |
-| `not_supported` | 501 | 该平台还没实现这个能力（例如提交） |
+| `module_disabled` | 503 | 模块当前为 `disabled` 或 `draining`（排水中）状态，拒绝新请求，已在途任务不受影响 |
+| `module_error` | 503 / 500 | 模块尚未就绪或加载失败 |
 | `internal` | 500 | 服务端自身异常 |
 
 ---
@@ -945,3 +946,24 @@ pinco 的提交请求体结构也还没由真实样本确认 —— **不会假�
   不返回任何 CORS 头，预检必然失败。
 - 不返回任何凭据、cookie、令牌。
 - 跑批写操作永不「默认真提交」—— 必须请求体里显式 `live: true`。
+
+---
+
+## 7. 热插拔模块管理接口（`/api/modules*`）与 CLI
+
+> 所有热插拔能力均基于 Python 标准库实现；状态查询对已登录用户开放，重载、启停与文件监听变更操作要求 `superadmin` 权限。
+
+| 方法与路径 | 权限 | 说明 |
+| --- | --- | --- |
+| `GET /api/modules` | 已登录用户 | 返回 `modules`（含 `id`、`kind`、`state`、`generation`、`version_hash`、`ui_version`、`in_flight_sync`、`active_jobs`、`active_job_count`、`last_error`、`last_reload_ms`）、`watcher`、`hotplug` 与 `running_worker_count` |
+| `POST /api/modules/<id>/reload` | `superadmin` | 原子热重载指定模块；失败自动回滚保留旧代次并在响应中返回 `error` 与 `rolled_back: true` |
+| `POST /api/modules/<id>/enable` | `superadmin` | 启用已禁用 / 排水中 / 异常模块 |
+| `POST /api/modules/<id>/disable` | `superadmin` | 禁用模块：若无在途请求/Worker 立即变为 `disabled`，否则进入 `draining` 拒绝新流量并在旧任务结束后自动收敛为 `disabled` |
+| `POST /api/modules/watcher` | `superadmin` | 动态开启或关闭文件变更监听（`{"enabled": true, "debounce_ms": 400}`） |
+
+### CLI 与配置参数
+
+- `python -m kedaibiao web --watch`：启动控制台并开启源码/前端工作区热监听。
+- `python -m kedaibiao web --stop-jobs-on-exit`：退出控制面时向后台 Worker 发送停止信号（默认采用 `detach` 模式保留存活 Worker）。
+- `python -m kedaibiao modules {list,reload,enable,disable}`：在命令行查看或操作模块热插拔状态（支持 `--url` 远程控制面或 `--root` 本地配置）。
+

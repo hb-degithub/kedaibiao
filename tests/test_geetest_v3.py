@@ -121,5 +121,37 @@ class TestVendorIntegrity(unittest.TestCase):
         self.assertIn("function get_encode_trace(", js)
 
 
+class TestBrowserLoginHelpers(unittest.TestCase):
+    """验证浏览器 SSO 表单脚本、_run_sync 防嵌套事件循环以及 cookie 合并。"""
+
+    def test_fill_and_submit_uses_native_setter_and_strips_button_whitespace(self) -> None:
+        from kedaibiao.platforms.unipus.geetest import browser as gb
+
+        self.assertIn("HTMLInputElement.prototype", gb._FILL_AND_SUBMIT)
+        self.assertIn("replace(/\\s+/g, '') === '登录'", gb._FILL_AND_SUBMIT)
+
+    def test_run_sync_works_inside_running_event_loop(self) -> None:
+        import asyncio
+        from kedaibiao.platforms.unipus.geetest import browser as gb
+
+        async def _inner() -> str:
+            return "ok-sync"
+
+        async def _outer() -> str:
+            return str(gb._run_sync(_inner()))
+
+        self.assertEqual(asyncio.run(_outer()), "ok-sync")
+
+    def test_merge_cookies_prefers_extra_cookies_on_conflict(self) -> None:
+        from kedaibiao.platforms.unipus.geetest import browser as gb
+
+        merged = gb._merge_cookies(
+            [{"name": "jwt", "value": "old", "domain": ".unipus.cn"}, {"name": "a", "value": "1", "domain": ".unipus.cn"}],
+            [{"name": "jwt", "value": "new", "domain": ".unipus.cn"}, {"name": "TGC", "value": "t1", "domain": "sso.unipus.cn"}],
+        )
+        by_name = {c["name"]: c["value"] for c in merged}
+        self.assertEqual(by_name, {"jwt": "new", "a": "1", "TGC": "t1"})
+
+
 if __name__ == "__main__":
     unittest.main()

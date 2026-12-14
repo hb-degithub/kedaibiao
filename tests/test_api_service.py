@@ -2877,3 +2877,155 @@ class TestAccountPendingAndAutoCompleteAll(ServiceTestBase):
                 "dur:c-book-b:1830",
             ],
         )
+
+    def test_shutdown_jobs_marks_cancel_and_waits_for_finish(self) -> None:
+        import threading
+        import time
+
+        done_ev = threading.Event()
+        with self.service._lock:
+            self.service._seq += 1
+            jid = f"b-{self.service._seq}"
+            job = {
+                "job_id": jid, "kind": "brush", "platform": "unipus",
+                "title": "测试优雅关闭", "status": "running", "logs": [],
+                "started_at": "2026-12-10T15:00:00",
+            }
+            self.service._jobs.append(job)
+            self.service._jobs_by_id[jid] = job
+
+        def _worker() -> None:
+            for _ in range(40):
+                if self.service._cancelled(jid):
+                    self.service._finish_batch_job(jid, "cancelled", summary="已结算退出")
+                    done_ev.set()
+                    return
+                time.sleep(0.05)
+
+        t = threading.Thread(target=_worker, daemon=True)
+        t.start()
+        self.assertEqual(len(self.service.running_jobs()), 1)
+        out = self.service.shutdown_jobs(wait_seconds=3.0)
+        self.assertEqual(out["cancelled"], [jid])
+        self.assertEqual(out["remaining"], [])
+        self.assertTrue(done_ev.is_set())
+        self.assertEqual(self.service.job(jid)["status"], "cancelled")
+
+    def test_auto_complete_all_handles_basic_scoop_open_ended_fill_blank(self) -> None:
+        from types import SimpleNamespace
+        from kedaibiao.api.service import Viewer
+        from kedaibiao.core.models import Course
+        from kedaibiao.platforms.unipus import duration as duration_mod
+        from kedaibiao.tasks.llm import LLMAnswerer
+
+        self.service.update_llm_config(
+            Viewer(user_id=1, is_superadmin=True, username="admin"),
+            {
+                "base_url": "https://llm.example.invalid/v1",
+                "api_key": "sk-test-fake",
+                "model": "test-model",
+            },
+        )
+
+        submitted_overrides: list[Any] = []
+        fake_client = SimpleNamespace(
+            session=SimpleNamespace(open_id="open-sa", app_user_id="user-sa"),
+            auth_headers=lambda app: {"X-AN": "tok-sa"},
+        )
+
+        async def fake_list_courses(adapter_self: Any) -> list[Course]:
+            return [Course(
+                remote_id="book-sa",
+                name="测试班 · 综合教程2",
+                raw={
+                    "class_name": "测试班",
+                    "class_id": "cls-sa",
+                    "course_instance_id": "c-sa",
+                    "course_resource_id": "1",
+                    "activated": True,
+                    "finish_point_num": 0,
+                    "total_point_num": 1,
+                },
+            )]
+
+        async def fake_ledger(adapter_self: Any, course: Course) -> dict[str, Any]:
+            import time as _t
+            return {
+                "items": [],
+                "plan": {"archived": False, "cycleEnd": int((_t.time() + 86400) * 1000), "children": []},
+            }
+
+        async def fake_tree(adapter_self: Any, course: Course, **kwargs: Any) -> dict[str, Any]:
+            return {
+                "instance_id": "c-sa",
+                "page_base": "https://ucontent.unipus.cn/c-sa",
+                "activated": True,
+                "required_count": 1,
+                "group_count": 1,
+                "study_record": {"required_seconds": 3600.0},
+                "grade": {"course_require_hours": 1.0},
+                "units": [{
+                    "id": "u1",
+                    "name": "U4",
+                    "groups": [{
+                        "id": "6afff51c9020ec6",
+                        "name": "Self-assessment",
+                        "unit_id": "u1",
+                        "unit_name": "U4",
+                        "required": True,
+                        "finished": False,
+                        "assignment_id": "c-sa/6afff51c9020ec6",
+                        "type": "basic-scoop-content",
+                        "type_label": "阅读/内容",
+                        "needs_answer": False,
+                    }],
+                }],
+            }
+
+        async def fake_plan(adapter_self: Any, aid: str) -> dict[str, Any]:
+            return {
+                "submittable": True,
+                "blockers": [],
+                "questions": [{
+                    "index": 0,
+                    "instanceId": "1189485978540228610",
+                    "kind": "fill-blank",
+                    "child_count": 2,
+                    "has_standard_answer": False,
+                    "needs_answer": True,
+                    "wants_text": True,
+                    "stem": "List major difficulties.",
+                    "full_stem": "List major difficulties.\nContent | Commenting | ____1____\nLanguage | Vocab | ____2____",
+                }],
+            }
+
+        async def fake_submit(adapter_self: Any, aid: str, *, answer_overrides: Any = None) -> dict[str, Any]:
+            submitted_overrides.append((aid, answer_overrides))
+            return {"code": 0, "ok": True}
+
+        async def fake_complete(llm_self: Any, system: str, user: str, *, max_tokens: int = 1200) -> str:
+            return "Organizing ideas\nChoosing accurate words"
+
+        async def fake_sr_summary(*args: Any, **kwargs: Any) -> dict[str, Any]:
+            return {"duration": 3600.0, "units": []}
+
+        with (
+            mock.patch.object(NativeBatchAdapter, "client", return_value=fake_client, create=True),
+            mock.patch.object(NativeBatchAdapter, "list_courses", fake_list_courses),
+            mock.patch.object(NativeBatchAdapter, "native_grade_ledger", fake_ledger, create=True),
+            mock.patch.object(NativeBatchAdapter, "native_course_tree", fake_tree, create=True),
+            mock.patch.object(NativeBatchAdapter, "native_plan", fake_plan),
+            mock.patch.object(NativeBatchAdapter, "native_submit", fake_submit),
+            mock.patch.object(LLMAnswerer, "complete", fake_complete),
+            mock.patch.object(duration_mod, "read_study_total", fake_sr_summary),
+        ):
+            job = self.service.start_unipus_auto_complete_all(NATIVE, confirm=True)
+            self.assertTrue(self.service.wait_for_idle(timeout=5.0))
+
+        done = self.service.job(job["job_id"])
+        self.assertEqual(done["status"], "done", done)
+        self.assertEqual(done["counts"]["submitted"], 1)
+        self.assertEqual(
+            submitted_overrides,
+            [("c-sa/6afff51c9020ec6", {"1189485978540228610": ["Organizing ideas", "Choosing accurate words"]})],
+        )

@@ -186,13 +186,31 @@ CLI 与将来的 Web 控制面必须共用**同一套**装配逻辑。各拼各�
 
 | 扩展点 | 位置 | 注册方式 |
 | --- | --- | --- |
-| 平台适配器 | `platforms/<平台>/` | entry point `kedaibiao.adapters` |
-| 答题器 | `tasks/answerer.py` 新增子类 | `kedaibiao.answerers` 注册表 |
-| 通知渠道 | `notify/base.py` 新增子类 | `kedaibiao.notifiers` 注册表 |
+| 平台适配器 | `platforms/<平台>/` | `platforms/<平台>/module.py`（`MANIFEST` + `build_module()`）或 `kedaibiao.adapters` |
+| 答题器 | `tasks/answerer.py` / `tasks/llm.py` | `ModuleManager`（`answerer.*`）+ `kedaibiao.answerers` 注册表 |
+| 通知渠道 | `notify/base.py` | `ModuleManager`（`notify.*`）+ `kedaibiao.notifiers` 注册表 |
+| 定时调度 | `tasks/schedule.py` | `ModuleManager`（`scheduler.core`） |
 | 验证码处理 | `browser/session.py` 的 `CaptchaHandler` 协议 | 构造 `BrowserSession` 时传入 |
 
 `Registry.load_entry_points()` 对单个插件的 import 失败是**吞掉并继续**的：
 一个坏插件不该让整个框架起不来。
+
+### 5.1 热插拔与后台任务隔离
+
+- **代次隔离热重载（`core/modules.py`）**：`ModuleManager` 以 Detach-and-Load
+  方式管理 6 大平台（`unipus`、`chaoxing`、`pigai`、`itest`、`neusoft`、`pinco`）
+  与 7 个核心能力模块（`answerer.*`、`notify.*`、`scheduler.core`），重载失败自动
+  原子回滚；禁用含在途请求的模块会先进入 `draining` 排水至归零再变为 `disabled`；
+  可选 `FileWatcher`（`--watch`）在文件变更后自动防抖热重载。
+- **独立子进程任务隔离（`workers/`）**：长耗时任务由 `JobSupervisor` 以
+  `start_new_session=True` 拉起独立 Worker 子进程（`stdin` 传入凭据），状态与日志
+  通过 SQLite WAL（`jobs` / `job_logs`）持久化，实时控制（停止、超星实时画面/滑块/鼠标
+  事件/人工放行）走 per-job UDS IPC；控制面重启时自动 `reattach()` 接管存活 Worker
+  并核销死进程槽位。
+- **前端动态 ES 工作区（`api/static/v3/workspaces/`）**：6 大平台专属抽屉拆分为独立
+  ES 模块，由 `workspaces/registry.js` 按 `ui_version` 按需动态导入。
+
+完整设计见 [hotplug-architecture.md](hotplug-architecture.md)。
 
 ### 预留但尚未实现
 

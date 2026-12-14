@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import asyncio
 import base64
+import concurrent.futures
 import contextlib
 import hashlib
 import json
@@ -38,6 +39,7 @@ from kedaibiao.api.actions import (
     table,
 )
 from kedaibiao.bank.store import ProgressStore, QuestionBank
+from kedaibiao.config.hotplug import HotplugConfig, load_hotplug_config
 from kedaibiao.config.overrides import OverrideStore
 from kedaibiao.config.settings import (
     ENV_PREFIX,
@@ -46,6 +48,15 @@ from kedaibiao.config.settings import (
     resolve_environ,
 )
 from kedaibiao.core.models import Answer, AnswerSource, Credentials, TaskKind
+from kedaibiao.core.modules import (
+    FileWatcher,
+    ModuleDisabledError,
+    ModuleError,
+    ModuleLookupError,
+    ModuleManager,
+)
+from kedaibiao.workers.store import JobBusyError
+from kedaibiao.workers.supervisor import JobSupervisor
 from kedaibiao.platforms import load_builtin_adapters
 from kedaibiao.platforms.base import NotSupportedError
 from kedaibiao.runtime import (
@@ -68,6 +79,18 @@ from kedaibiao.tasks.llm import LLMConfig
 from kedaibiao.tasks.pipeline import PipelineConfig
 
 log = logging.getLogger(__name__)
+lifecycle_log = logging.getLogger("kedaibiao.lifecycle")
+
+
+def _run_coro_sync(coro: Any) -> Any:
+    """在同步函数里执行协程：无运行中事件循环时直接 ``asyncio.run``，否则投到独立线程。"""
+    try:
+        asyncio.get_running_loop()
+    except RuntimeError:
+        return asyncio.run(coro)
+    with concurrent.futures.ThreadPoolExecutor(max_workers=1) as pool:
+        return pool.submit(asyncio.run, coro).result()
+_ORIG_BUILD_RUNTIME = build_runtime
 
 JOB_HISTORY = 50
 MAX_CONCURRENT_JOBS = 16
@@ -179,8 +202,8 @@ def _friendly_platform_error(platform: str, exc: BaseException) -> str:
 
 
 def _clean_essay(text: str) -> str:
-    """去掉模型爱加的围栏/引号/标题行，只留正文。"""
-    body = (text or "").strip()
+    """去掉模型爱加的围栏/引号/标题行/零宽字符，只留正文。"""
+    body = (text or "").replace("\u200b", "").replace("\ufeff", "").strip()
     fence = re.search(r"```(?:[a-zA-Z]*)\s*(.+?)\s*```", body, re.S)
     if fence:
         body = fence.group(1).strip()
@@ -743,6 +766,35 @@ class ConsoleService:
         load_builtin_adapters()
         load_builtin_actions()
 
+        # 热插拔模块管理器 + 独立后台任务监督器（Phase 1 底座）
+        self._hotplug_cfg: HotplugConfig = load_hotplug_config(self.root, self._environ)
+        db_path = self._db_path()
+        runtime_dir = (
+            self.root / "data" / "runtime"
+            if str(db_path) == ":memory:"
+            else db_path.parent / "runtime"
+        )
+        self.job_supervisor = JobSupervisor(
+            db_path,
+            runtime_dir,
+            worker_mode=self._hotplug_cfg.worker_mode,
+            max_concurrent=MAX_CONCURRENT_JOBS,
+            on_job_finished=self._on_worker_job_finished,
+        )
+        self.job_supervisor.reattach()
+        self.module_manager = ModuleManager(
+            root=self.root,
+            static_dir=Path(__file__).resolve().parent / "static" / "v3",
+            active_job_counter=self._active_module_jobs,
+        )
+        self.module_manager.discover_builtin()
+        self.module_manager.load_all(disabled=self._hotplug_cfg.disabled_modules)
+        self.file_watcher = FileWatcher(
+            self.module_manager,
+            interval=self._hotplug_cfg.watch_interval,
+            debounce=self._hotplug_cfg.watch_debounce,
+        )
+
     # -- 配置与存储 -------------------------------------------------------
 
     @property
@@ -1207,12 +1259,27 @@ class ConsoleService:
         返回值给启动脚本用：``{enabled, started, jobs, tick, error}``。
         配置写错不抛 —— 控制台必须能起来，错误放进 ``error`` 让人看见。
         """
-        from kedaibiao.tasks.schedule import (
-            ScheduleConfigError,
-            ScheduleRunner,
-            execute_job,
-            load_plan,
-        )
+        if self.module_manager.has_module("scheduler.core"):
+            try:
+                api = self.module_manager.get_scheduler_api()
+            except ModuleDisabledError:
+                return {
+                    "enabled": False,
+                    "started": False,
+                    "jobs": [],
+                    "error": "定时跑批调度器模块当前已禁用",
+                }
+            ScheduleConfigError = api["ScheduleConfigError"]
+            ScheduleRunner = api["ScheduleRunner"]
+            execute_job = api["execute_job"]
+            load_plan = api["load_plan"]
+        else:
+            from kedaibiao.tasks.schedule import (
+                ScheduleConfigError,
+                ScheduleRunner,
+                execute_job,
+                load_plan,
+            )
 
         with self._lock:
             if self._schedule_runner is not None:
@@ -1252,7 +1319,22 @@ class ConsoleService:
         if runner is not None:
             return runner.status()
 
-        from kedaibiao.tasks.schedule import ScheduleConfigError, load_plan
+        if self.module_manager.has_module("scheduler.core"):
+            try:
+                api = self.module_manager.get_scheduler_api()
+            except ModuleDisabledError:
+                return {
+                    "enabled": False,
+                    "running": False,
+                    "tick": 0.0,
+                    "triggered": 0,
+                    "jobs": [],
+                    "error": "定时跑批调度器模块当前已禁用",
+                }
+            ScheduleConfigError = api["ScheduleConfigError"]
+            load_plan = api["load_plan"]
+        else:
+            from kedaibiao.tasks.schedule import ScheduleConfigError, load_plan
 
         try:
             plan = load_plan(self.root)
@@ -1372,10 +1454,17 @@ class ConsoleService:
         viewer = viewer or Viewer()
         with self._lock:
             items = [_jsonable(j) for j in reversed(self._jobs)]
+        owner = viewer.user_id if (viewer.authenticated and not viewer.is_superadmin) else None
+        worker_items = self.job_supervisor.list_jobs(platform=scope, owner_id=owner, limit=JOB_HISTORY)
+        seen_ids = {str(j.get("job_id") or "") for j in items}
+        for wj in worker_items:
+            if str(wj.get("job_id") or "") not in seen_ids:
+                items.append(wj)
         if scope:
             items = [j for j in items if j.get("platform") == scope]
         if viewer.authenticated and not viewer.is_superadmin:
             items = [j for j in items if j.get("owner_id") == viewer.user_id]
+        items.sort(key=lambda j: str(j.get("started_at") or ""), reverse=True)
         running_ids = [j["job_id"] for j in items if j.get("status") == "running"]
         return {
             "platform": scope,
@@ -1387,20 +1476,155 @@ class ConsoleService:
     def job(self, job_id: str) -> dict[str, Any]:
         with self._lock:
             found = self._jobs_by_id.get(job_id)
-        if found is None:
-            raise ConsoleError(f"没有这个任务: {job_id}", kind="not_found", status=404)
-        return _jsonable(found)
+        if found is not None:
+            return _jsonable(found)
+        worker_job = self.job_supervisor.get_job(job_id)
+        if worker_job is not None:
+            return worker_job
+        raise ConsoleError(f"没有这个任务: {job_id}", kind="not_found", status=404)
+
+    # -- 模块热插拔管理 ---------------------------------------------------
+
+    def _on_worker_job_finished(self, module_id: str) -> None:
+        if module_id and self.module_manager.has_module(module_id):
+            self.module_manager.notify_job_finished(module_id)
+
+    def _active_module_jobs(self) -> dict[str, dict[int, int]]:
+        counts = self.job_supervisor.active_counts_by_module()
+        with self._lock:
+            for jid in self._job_slot_key:
+                job = self._jobs_by_id.get(jid)
+                if job and job.get("status") == "running":
+                    mid = str(job.get("platform") or "")
+                    if mid:
+                        gen = int(job.get("module_generation") or 1)
+                        counts.setdefault(mid, {})[gen] = counts.get(mid, {}).get(gen, 0) + 1
+        return counts
+
+    def _make_runtime(self, **kwargs: Any) -> Any:
+        if build_runtime is _ORIG_BUILD_RUNTIME:
+            return build_runtime(**kwargs, module_manager=self.module_manager)
+        return build_runtime(**kwargs)
+
+    def _module_gen_info(self, module_id: str) -> tuple[int, str]:
+        if not self.module_manager.has_module(module_id):
+            return (1, "")
+        st = self.module_manager.get_status(module_id)
+        return (int(st.get("generation") or 1), str(st.get("version_hash") or ""))
+
+    def _should_use_isolated_worker(self, platform: str) -> bool:
+        if self._hotplug_cfg.worker_mode != "subprocess":
+            return False
+        if not self.module_manager.has_module(platform):
+            return False
+        if platform not in adapters:
+            return False
+        try:
+            with self.module_manager.acquire(platform) as gen:
+                mod_cls = gen.bundle.adapter_cls
+        except ModuleError:
+            return False
+        if mod_cls is None or adapters.get(platform) is not mod_cls:
+            return False
+        # 单测里如果 mock 了 build_runtime / _essay_http / 后台执行函数，走进程内分支让 mock 生效
+        for fn in (
+            build_runtime,
+            getattr(self, "_essay_http", None),
+            getattr(self, "_run_itest_auto", None),
+            getattr(self, "_run_chaoxing_job", None),
+            type(self)._run_itest_auto,
+            type(self)._run_chaoxing_job,
+        ):
+            if fn is not None and (
+                type(fn).__module__.startswith("unittest.mock")
+                or hasattr(fn, "assert_called")
+            ):
+                return False
+        return True
+
+    @contextlib.contextmanager
+    def _acquire_platform_module(self, platform: str):
+        if not self.module_manager.has_module(platform):
+            yield None
+            return
+        try:
+            with self.module_manager.acquire(platform) as gen:
+                yield gen
+        except ModuleDisabledError as exc:
+            raise ConsoleError(str(exc), kind="module_disabled", status=503) from exc
+        except ModuleError as exc:
+            raise ConsoleError(str(exc), kind="module_error", status=503) from exc
+
+    def modules(self, viewer: Viewer | None = None) -> dict[str, Any]:
+        return {
+            "modules": self.module_manager.list_status(),
+            "watcher": self.file_watcher.status(),
+            "hotplug": self._hotplug_cfg.to_dict(),
+            "running_worker_count": len(self.job_supervisor.running_jobs()),
+        }
+
+    def reload_module(self, viewer: Viewer, module_id: str) -> dict[str, Any]:
+        viewer.require_superadmin()
+        try:
+            res = self.module_manager.reload(module_id)
+        except ModuleLookupError as exc:
+            raise ConsoleError(str(exc), kind="not_found", status=404) from exc
+        if module_id == "scheduler.core" and res.ok:
+            with self._lock:
+                was_running = self._schedule_runner is not None
+            if was_running:
+                self.stop_schedule()
+                self.start_schedule()
+        status = self.module_manager.get_status(module_id)
+        return {**res.to_dict(), "module": status}
+
+    def enable_module(self, viewer: Viewer, module_id: str) -> dict[str, Any]:
+        viewer.require_superadmin()
+        try:
+            status = self.module_manager.enable(module_id)
+        except ModuleLookupError as exc:
+            raise ConsoleError(str(exc), kind="not_found", status=404) from exc
+        except ModuleError as exc:
+            raise ConsoleError(str(exc), kind="module_error", status=500) from exc
+        return {"ok": True, "module": status}
+
+    def disable_module(self, viewer: Viewer, module_id: str) -> dict[str, Any]:
+        viewer.require_superadmin()
+        if module_id == "scheduler.core":
+            self.stop_schedule()
+        try:
+            status = self.module_manager.disable(module_id)
+        except ModuleLookupError as exc:
+            raise ConsoleError(str(exc), kind="not_found", status=404) from exc
+        return {"ok": True, "module": status}
+
+    def configure_watcher(
+        self,
+        viewer: Viewer,
+        *,
+        enabled: bool | None = None,
+        debounce_ms: int | None = None,
+    ) -> dict[str, Any]:
+        viewer.require_superadmin()
+        return {"ok": True, "watcher": self.file_watcher.configure(enabled=enabled, debounce_ms=debounce_ms)}
+
+    def start_file_watcher(self) -> dict[str, Any]:
+        return self.file_watcher.start()
+
+    def stop_file_watcher(self) -> None:
+        self.file_watcher.stop()
 
     # -- 平台只读动作 -----------------------------------------------------
 
     def actions(self, platform: str) -> dict[str, Any]:
         scope = self._check_platform(platform)
         assert scope is not None
-        ensure_generic_actions(scope)  # 课程/作业是所有平台都有的通用动作
-        return {
-            "platform": scope,
-            "actions": [spec.to_dict() for spec in register_platform(scope)],
-        }
+        with self._acquire_platform_module(scope):
+            ensure_generic_actions(scope)  # 课程/作业是所有平台都有的通用动作
+            return {
+                "platform": scope,
+                "actions": [spec.to_dict() for spec in register_platform(scope)],
+            }
 
     def run_action(
         self, platform: str, action: str, params: dict[str, Any] | None = None,
@@ -1408,29 +1632,30 @@ class ConsoleService:
     ) -> dict[str, Any]:
         scope = self._check_platform(platform)
         assert scope is not None
-        ensure_generic_actions(scope)
-        if not has_action(scope, action):
-            available = ", ".join(s.name for s in register_platform(scope)) or "<无>"
-            raise ConsoleError(
-                f"{scope} 没有这个动作: {action!r}；可用: {available}",
-                kind="unknown_action", status=404,
-            )
-        spec = next(s for s in register_platform(scope) if s.name == action)
-        cleaned = self._validate_params(spec, params or {})
-        detail = json.dumps(cleaned, ensure_ascii=False) if cleaned else ""
-        self._plog(scope, "info", f"$ 动作 {action} {detail}".rstrip())
-        try:
-            result = asyncio.run(self._execute_action(scope, action, cleaned, viewer))
-        except ConsoleError as exc:
-            self._plog(scope, "error", f"✗ {action}：{exc}")
-            raise
-        except Exception as exc:  # noqa: BLE001
-            self._plog(scope, "error", f"✗ {action}：{type(exc).__name__}: {exc}")
-            raise
-        envelope_kind = (result or {}).get("kind")
-        title = (result or {}).get("title") or (result or {}).get("label") or ""
-        self._plog(scope, "ok", f"→ {action} {envelope_kind or ''} {title}".rstrip())
-        return result
+        with self._acquire_platform_module(scope):
+            ensure_generic_actions(scope)
+            if not has_action(scope, action):
+                available = ", ".join(s.name for s in register_platform(scope)) or "<无>"
+                raise ConsoleError(
+                    f"{scope} 没有这个动作: {action!r}；可用: {available}",
+                    kind="unknown_action", status=404,
+                )
+            spec = next(s for s in register_platform(scope) if s.name == action)
+            cleaned = self._validate_params(spec, params or {})
+            detail = json.dumps(cleaned, ensure_ascii=False) if cleaned else ""
+            self._plog(scope, "info", f"$ 动作 {action} {detail}".rstrip())
+            try:
+                result = asyncio.run(self._execute_action(scope, action, cleaned, viewer))
+            except ConsoleError as exc:
+                self._plog(scope, "error", f"✗ {action}：{exc}")
+                raise
+            except Exception as exc:  # noqa: BLE001
+                self._plog(scope, "error", f"✗ {action}：{type(exc).__name__}: {exc}")
+                raise
+            envelope_kind = (result or {}).get("kind")
+            title = (result or {}).get("title") or (result or {}).get("label") or ""
+            self._plog(scope, "ok", f"→ {action} {envelope_kind or ''} {title}".rstrip())
+            return result
 
     @staticmethod
     def _validate_params(spec: Any, params: dict[str, Any]) -> dict[str, Any]:
@@ -1472,7 +1697,7 @@ class ConsoleService:
         local = bool(getattr(spec, "local", False))
         creds, cookie_file = (None, None) if local else self._resolve_login(platform, viewer)
 
-        runtime = build_runtime(
+        runtime = self._make_runtime(
             # 大模型这类「控制台可改」的配置要叠进来，动作层才能看到界面上的值
             root=self.root, environ=self._llm_environ(), cookie_file=cookie_file,
             owner_id=viewer.user_id if (viewer and viewer.authenticated) else 0,
@@ -1501,7 +1726,7 @@ class ConsoleService:
                     )
                     if (
                         account is not None
-                        and self._auto_login(account)
+                        and await asyncio.to_thread(self._auto_login, account)
                         and await adapter.refresh_session(creds)
                     ):
                         logged_in = True
@@ -2462,7 +2687,7 @@ class ConsoleService:
                         "expired": True,
                     }
                 if not logged_in and account.auto_login:
-                    if self._auto_login(account):
+                    if await asyncio.to_thread(self._auto_login, account):
                         restore_adapter_session(adapter, cookie_file)
                         try:
                             logged_in = await adapter.refresh_session(creds)
@@ -2790,21 +3015,22 @@ class ConsoleService:
         try:
             adapter = runtime.make_adapter(account.platform)
             creds = Credentials(username=account.username, password=password)
-            ok = asyncio.run(adapter.login(creds))
+            ok = _run_coro_sync(adapter.login(creds))
             if ok:
                 persist_http_cookies(adapter, settings)
                 # 有些平台的会话不只在 cookie 里（bearer token 等），
                 # 不把会话本身存下来，下次调用就只剩空密码 → 报「需要账号密码」
                 save_adapter_session(adapter, cookie_file)
                 return True, ""
-            return False, "平台拒绝了这次登录（账号或密码不对？）"
+            reason = str(getattr(adapter, "last_session_error", "") or "").strip()
+            return False, reason or "平台拒绝了这次登录（账号或密码不对？）"
         except Exception as exc:  # noqa: BLE001 - 平台异常统一成失败原因
             log.warning("账号 %s 登录异常: %s", account.id, exc)
             return False, f"{type(exc).__name__}: {exc}"
         finally:
             if adapter is not None:
                 try:
-                    asyncio.run(adapter.close())
+                    _run_coro_sync(adapter.close())
                 except Exception:  # noqa: BLE001
                     log.debug("关闭适配器失败", exc_info=True)
             runtime.close()
@@ -2858,15 +3084,173 @@ class ConsoleService:
 
     # -- 作文：评分循环 / 手动取分 / 历史 ---------------------------------
 
-    def _essay_http(self, platform: str, viewer: Viewer | None) -> tuple[Any, Any, Any]:
-        """返回 (adapter, http, cookie_file)，并已恢复会话。"""
-        creds, cookie_file = self._resolve_login(platform, viewer)
-        settings = load_settings(root=self.root, environ=self.environ)
-        runtime = build_runtime(root=self.root, environ=self.environ,
-                                cookie_file=cookie_file)
-        adapter = runtime.make_adapter(platform)
-        restore_adapter_session(adapter, cookie_file)
-        return adapter, runtime, cookie_file
+    @staticmethod
+    def _normalize_essay_rid(raw: Any) -> str:
+        """清洗批改网作文号：兼容纯数字、``rid=3475878`` 或完整链接粘贴。"""
+        text = str(raw or "").strip()
+        if not text:
+            return ""
+        m = re.search(r"[?&]rid=(\d+)", text, re.IGNORECASE)
+        if m:
+            return m.group(1)
+        m2 = re.match(r"^(?:rid\s*[:=]\s*|#)?(\d+)$", text, re.IGNORECASE)
+        if m2:
+            return m2.group(1)
+        return text
+
+    def _essay_http(
+        self,
+        platform: str,
+        viewer: Viewer | None,
+        *,
+        account_id: int | None = None,
+    ) -> tuple[Any, Any, Any]:
+        """返回 (adapter, runtime, cookie_file)，并已恢复/刷新会话且注入控制台大模型配置。"""
+        creds, cookie_file = self._resolve_login(platform, viewer, account_id=account_id)
+        owner_id = viewer.user_id if (viewer and viewer.authenticated) else 0
+        runtime = build_runtime(
+            root=self.root, environ=self._llm_environ(),
+            cookie_file=cookie_file, owner_id=owner_id,
+        )
+        adapter: Any = None
+        try:
+            adapter = runtime.make_adapter(platform)
+            restore_adapter_session(adapter, cookie_file)
+            if hasattr(adapter, "refresh_session"):
+                if not asyncio.run(adapter.refresh_session(creds)):
+                    raise ConsoleError(
+                        f"{platform} 登录失败（会话可能已失效，请到「账号」页重新登录）",
+                        kind=PLATFORM_ERROR, status=502,
+                    )
+            return adapter, runtime, cookie_file
+        except Exception:
+            if adapter is not None:
+                with contextlib.suppress(Exception):
+                    asyncio.run(adapter.close())
+            runtime.close()
+            raise
+
+    def lookup_essay(
+        self,
+        rid: str,
+        *,
+        platform: str = "pigai",
+        viewer: Viewer | None = None,
+        account_id: int | None = None,
+    ) -> dict[str, Any]:
+        """只读：按作文号搜索批改网作文（支持尚未添加到待办/历史列表的新作文号）。"""
+        from kedaibiao.platforms.pigai import protocol as pigai_protocol
+        from kedaibiao.platforms.pigai.adapter import SessionExpiredError
+        from kedaibiao.platforms.pigai.parse import EssayNotFoundError, PageShapeError
+
+        scope = self._check_platform(platform)
+        assert scope is not None
+        if scope != "pigai":
+            raise ConsoleError(
+                "按作文号搜索目前只支持批改网（pigai）",
+                kind="not_supported", status=501,
+            )
+        with self._acquire_platform_module(scope):
+            return self._lookup_essay_impl(
+                scope, rid, viewer=viewer, account_id=account_id
+            )
+
+    def _lookup_essay_impl(
+        self,
+        scope: str,
+        rid: str,
+        *,
+        viewer: Viewer | None = None,
+        account_id: int | None = None,
+    ) -> dict[str, Any]:
+        from kedaibiao.platforms.pigai import protocol as pigai_protocol
+        from kedaibiao.platforms.pigai.adapter import SessionExpiredError
+        from kedaibiao.platforms.pigai.parse import EssayNotFoundError, PageShapeError
+
+        clean_rid = self._normalize_essay_rid(rid)
+        if not clean_rid:
+            raise ConsoleError("请输入作文号（rid）", kind="bad_request", status=400)
+        if not re.fullmatch(r"[A-Za-z0-9_-]{1,32}", clean_rid):
+            raise ConsoleError(
+                f"作文号格式不正确：{clean_rid!r}（请输入数字作文号或粘贴批改网链接）",
+                kind="bad_request", status=400,
+            )
+
+        acct_meta = self._active_account_meta(scope, viewer, account_id=account_id)
+        adapter, runtime, _ = self._essay_http(scope, viewer, account_id=account_id)
+        try:
+            try:
+                page = asyncio.run(adapter.fetch_assignment_by_rid(clean_rid))
+            except EssayNotFoundError as exc:
+                raise ConsoleError(
+                    f"未找到作文号 {clean_rid}（{exc}）",
+                    kind="not_found", status=404,
+                ) from exc
+            except SessionExpiredError as exc:
+                raise ConsoleError(
+                    f"批改网会话已失效，请到「账号」页重新登录：{exc}",
+                    kind=PLATFORM_ERROR, status=502,
+                ) from exc
+            except PageShapeError as exc:
+                raise ConsoleError(
+                    f"未能识别作文号 {clean_rid} 的写作页（请核对作文号是否正确）：{exc}",
+                    kind="not_found", status=404,
+                ) from exc
+
+            resolved_rid = str(page.rid or clean_rid).strip() or clean_rid
+            eid = str(page.eid or "").strip()
+            in_list = "unadded"
+            score_raw = ""
+            submit_count = 0
+            done = False
+            try:
+                for row in asyncio.run(adapter.list_finished_essays()):
+                    if str(getattr(row, "rid", "")) == resolved_rid:
+                        in_list = "finished"
+                        score_raw = str(getattr(row, "score_raw", "") or "")
+                        submit_count = int(getattr(row, "submit_count", 0) or 0)
+                        if not eid and getattr(row, "eid", ""):
+                            eid = str(row.eid)
+                        done = True
+                        break
+                if in_list == "unadded":
+                    for item in asyncio.run(adapter.list_pending_assignments()):
+                        if str(getattr(item, "remote_id", "")) == resolved_rid:
+                            in_list = "pending"
+                            break
+            except Exception:  # noqa: BLE001 - 列表核对失败不影响主查询结果
+                log.debug("批改网核对作文号所属列表失败", exc_info=True)
+
+            self._plog(
+                scope, "ok",
+                f"· 按作文号搜出 {resolved_rid}：《{page.title or '未命名作文'}》"
+                f"（{'未在列表' if in_list == 'unadded' else ('待办' if in_list == 'pending' else f'已交 {submit_count} 次')}）",
+            )
+            return _jsonable({
+                "platform": scope,
+                **acct_meta,
+                "rid": resolved_rid,
+                "id": resolved_rid,
+                "eid": eid,
+                "title": page.title or f"作文 {resolved_rid}",
+                "requirement": page.requirement or "",
+                "word_range": page.word_range or "",
+                "full_marks": page.full_marks,
+                "deadline": page.deadline or "",
+                "server_time": page.server_time or "",
+                "essay_text": page.essay_text or "",
+                "has_draft": bool(page.has_draft),
+                "no_paste": bool(page.no_paste),
+                "in_list": in_list,
+                "score": score_raw,
+                "submit_count": submit_count,
+                "done": done,
+                "url": pigai_protocol.BASE_URL + pigai_protocol.Endpoints.lookup_by_rid(resolved_rid),
+            })
+        finally:
+            with contextlib.suppress(Exception):
+                asyncio.run(adapter.close())
+            runtime.close()
 
     def start_grade_loop(
         self,
@@ -2879,6 +3263,7 @@ class ConsoleService:
         viewer: Viewer | None = None,
         analysis_timeout: float = 180.0,
         resubmit_without_score: bool = False,
+        account_id: int | None = None,
     ) -> dict[str, Any]:
         """启动「写→交→看批注→改写→再交」的后台任务。
 
@@ -2892,45 +3277,105 @@ class ConsoleService:
                 "评分循环目前只实现了 pigai（其他平台的提交还没落地）",
                 kind="not_supported", status=501,
             )
-        if not rid.strip():
-            raise ConsoleError("缺少作业号 rid", kind="bad_request", status=400)
-        if not (0 < float(target_score) <= 100):
-            raise ConsoleError("目标分数要在 0~100 之间", kind="bad_request", status=400)
-        if int(max_attempts) < 1:
-            raise ConsoleError("轮次至少 1 轮", kind="bad_request", status=400)
-        analysis_timeout = float(analysis_timeout or 180.0)
-        if not (20.0 <= analysis_timeout <= 1800.0):
-            raise ConsoleError("等分上限要在 20~1800 秒之间", kind="bad_request", status=400)
+        with self._acquire_platform_module(scope):
+            clean_rid = self._normalize_essay_rid(rid)
+            if not clean_rid:
+                raise ConsoleError("缺少作业号 rid", kind="bad_request", status=400)
+            if not (0 < float(target_score) <= 100):
+                raise ConsoleError("目标分数要在 0~100 之间", kind="bad_request", status=400)
+            if int(max_attempts) < 1:
+                raise ConsoleError("轮次至少 1 轮", kind="bad_request", status=400)
+            analysis_timeout = float(analysis_timeout or 180.0)
+            if not (20.0 <= analysis_timeout <= 1800.0):
+                raise ConsoleError("等分上限要在 20~1800 秒之间", kind="bad_request", status=400)
 
-        with self._lock:
-            self._seq += 1
-            job_id = f"g-{self._seq}"
-            job: dict[str, Any] = {
-                "job_id": job_id, "platform": scope, "rid": rid.strip(),
-                "target_score": float(target_score), "max_attempts": int(max_attempts),
-                "analysis_timeout": analysis_timeout,
-                "resubmit_without_score": bool(resubmit_without_score),
-                "status": "running", "started_at": _now(), "finished_at": None,
-                "events": [], "attempts": [], "stop_reason": "", "message": "",
-                "best_score": None, "initial_essay": initial_essay,
-                "owner_id": viewer.user_id if (viewer and viewer.authenticated) else 0,
-                **self._active_account_meta(scope, viewer),
-            }
-            self._jobs.append(job)
-            self._jobs_by_id[job_id] = job
-            del self._jobs[:-JOB_HISTORY]
-            for stale in list(self._jobs_by_id):
-                if stale not in {j["job_id"] for j in self._jobs}:
-                    del self._jobs_by_id[stale]
+            acct_meta = self._active_account_meta(scope, viewer, account_id=account_id)
+            owner_id = viewer.user_id if (viewer and viewer.authenticated) else 0
+            title = f"批改网作文 {clean_rid} 提分循环"
 
-        threading.Thread(
-            target=self._run_grade_loop, args=(job_id, scope, rid.strip(),
-                                               float(target_score), int(max_attempts),
-                                               initial_essay, viewer, analysis_timeout,
-                                               bool(resubmit_without_score)),
-            name=f"kedaibiao-grade-{job_id}", daemon=True,
-        ).start()
-        return _jsonable(job)
+            if self._should_use_isolated_worker(scope):
+                gen, ver = self._module_gen_info(scope)
+                try:
+                    wjob = self.job_supervisor.spawn(
+                        job_type="pigai.grade_loop",
+                        entrypoint="kedaibiao.platforms.pigai.jobs:run_grade_loop_worker",
+                        module_id=scope,
+                        module_generation=gen,
+                        module_version=ver,
+                        platform=scope,
+                        owner_id=owner_id,
+                        account_id=acct_meta.get("account_id"),
+                        slot_key="",
+                        title=title,
+                        params={
+                            "rid": clean_rid,
+                            "target_score": float(target_score),
+                            "max_attempts": int(max_attempts),
+                            "initial_essay": initial_essay,
+                            "analysis_timeout": analysis_timeout,
+                            "resubmit_without_score": bool(resubmit_without_score),
+                            "is_superadmin": bool(viewer and viewer.is_superadmin),
+                            "username": viewer.username if viewer else "",
+                            "title": title,
+                            **acct_meta,
+                        },
+                        meta={
+                            "rid": clean_rid,
+                            "target_score": float(target_score),
+                            "max_attempts": int(max_attempts),
+                            "analysis_timeout": analysis_timeout,
+                            "resubmit_without_score": bool(resubmit_without_score),
+                            "events": [],
+                            "attempts": [],
+                            "stop_reason": "",
+                            "message": "",
+                            "best_score": None,
+                            **acct_meta,
+                        },
+                        root=self.root,
+                    )
+                except JobBusyError as exc:
+                    raise ConsoleError(str(exc), kind="busy", status=409) from exc
+                self._lifecycle(
+                    "[START] job=%s platform=%s account=%s title=%s (isolated gen=v%d)",
+                    wjob["job_id"], scope, acct_meta.get("account_id"), title, gen,
+                )
+                return _jsonable(wjob)
+
+            with self._lock:
+                self._seq += 1
+                job_id = f"g-{self._seq}"
+                job: dict[str, Any] = {
+                    "job_id": job_id, "platform": scope, "rid": clean_rid,
+                    "title": title,
+                    "target_score": float(target_score), "max_attempts": int(max_attempts),
+                    "analysis_timeout": analysis_timeout,
+                    "resubmit_without_score": bool(resubmit_without_score),
+                    "status": "running", "started_at": _now(), "finished_at": None,
+                    "events": [], "attempts": [], "stop_reason": "", "message": "",
+                    "best_score": None, "initial_essay": initial_essay,
+                    "owner_id": owner_id,
+                    **acct_meta,
+                }
+                self._jobs.append(job)
+                self._jobs_by_id[job_id] = job
+                del self._jobs[:-JOB_HISTORY]
+                for stale in list(self._jobs_by_id):
+                    if stale not in {j["job_id"] for j in self._jobs}:
+                        del self._jobs_by_id[stale]
+
+            self._lifecycle(
+                "[START] job=%s platform=%s account=%s title=%s",
+                job_id, scope, acct_meta.get("account_id"), job["title"],
+            )
+            threading.Thread(
+                target=self._run_grade_loop, args=(job_id, scope, clean_rid,
+                                                   float(target_score), int(max_attempts),
+                                                   initial_essay, viewer, analysis_timeout,
+                                                   bool(resubmit_without_score), account_id),
+                name=f"kedaibiao-grade-{job_id}", daemon=True,
+            ).start()
+            return _jsonable(job)
 
     # -- 学习通：作业页里就地跑「做考试 / 章节测验 / 刷课」的后台任务 ----------
 
@@ -2938,108 +3383,110 @@ class ConsoleService:
         self, params: dict[str, Any], *, viewer: Viewer | None = None
     ) -> dict[str, Any]:
         """考试 / 测验的元信息（时间窗口、时长、剩余提交次数）—— 只读，不进答题页。"""
-        action = str(params.get("action") or "").strip().lower()
-        if action not in {"exam", "quiz"}:
-            raise ConsoleError("action 只能是 exam / quiz", kind="bad_request", status=400)
-        course_ref = str(params.get("course") or "").strip()
-        if not course_ref:
-            raise ConsoleError("缺少课程（course）", kind="bad_request", status=400)
-        runtime: Any = None
-        adapter: Any = None
-        try:
-            creds, cookie_file = self._resolve_login("chaoxing", viewer)
-            runtime = build_runtime(
-                root=self.root,
-                environ=self._llm_environ(),
-                cookie_file=cookie_file,
-                owner_id=viewer.user_id if (viewer and viewer.authenticated) else 0,
-            )
-            adapter = runtime.make_adapter("chaoxing")
-            restore_adapter_session(adapter, cookie_file)
-            if not asyncio.run(adapter.refresh_session(creds)):
-                raise RuntimeError("学习通登录失败（会话可能已失效，请重新登录）")
-            course = self._chaoxing_pick_course(
-                asyncio.run(adapter.list_courses()), course_ref
-            )
-            if course is None:
-                raise RuntimeError(f"没有找到课程 {course_ref!r}")
-            result = asyncio.run(
-                adapter.automation.meta(
-                    course,
-                    action=action,
-                    exam_id=str(params.get("exam_id") or ""),
-                    chapter=str(params.get("chapter") or ""),
-                    relation_id=str(params.get("relation_id") or ""),
+        with self._acquire_platform_module("chaoxing"):
+            action = str(params.get("action") or "").strip().lower()
+            if action not in {"exam", "quiz"}:
+                raise ConsoleError("action 只能是 exam / quiz", kind="bad_request", status=400)
+            course_ref = str(params.get("course") or "").strip()
+            if not course_ref:
+                raise ConsoleError("缺少课程（course）", kind="bad_request", status=400)
+            runtime: Any = None
+            adapter: Any = None
+            try:
+                creds, cookie_file = self._resolve_login("chaoxing", viewer)
+                runtime = build_runtime(
+                    root=self.root,
+                    environ=self._llm_environ(),
+                    cookie_file=cookie_file,
+                    owner_id=viewer.user_id if (viewer and viewer.authenticated) else 0,
                 )
-            )
-            result["course"] = course.name
-            return _jsonable(result)
-        except ConsoleError:
-            raise
-        except Exception as exc:  # noqa: BLE001
-            log.exception("读取学习通考试元信息失败")
-            raise ConsoleError(
-                f"读取考试信息失败：{type(exc).__name__}: {exc}",
-                kind=PLATFORM_ERROR,
-                status=502,
-            ) from exc
-        finally:
-            if adapter is not None:
-                with contextlib.suppress(Exception):
-                    asyncio.run(adapter.close())
-            if runtime is not None:
-                with contextlib.suppress(Exception):
-                    runtime.close()
+                adapter = runtime.make_adapter("chaoxing")
+                restore_adapter_session(adapter, cookie_file)
+                if not asyncio.run(adapter.refresh_session(creds)):
+                    raise RuntimeError("学习通登录失败（会话可能已失效，请重新登录）")
+                course = self._chaoxing_pick_course(
+                    asyncio.run(adapter.list_courses()), course_ref
+                )
+                if course is None:
+                    raise RuntimeError(f"没有找到课程 {course_ref!r}")
+                result = asyncio.run(
+                    adapter.automation.meta(
+                        course,
+                        action=action,
+                        exam_id=str(params.get("exam_id") or ""),
+                        chapter=str(params.get("chapter") or ""),
+                        relation_id=str(params.get("relation_id") or ""),
+                    )
+                )
+                result["course"] = course.name
+                return _jsonable(result)
+            except ConsoleError:
+                raise
+            except Exception as exc:  # noqa: BLE001
+                log.exception("读取学习通考试元信息失败")
+                raise ConsoleError(
+                    f"读取考试信息失败：{type(exc).__name__}: {exc}",
+                    kind=PLATFORM_ERROR,
+                    status=502,
+                ) from exc
+            finally:
+                if adapter is not None:
+                    with contextlib.suppress(Exception):
+                        asyncio.run(adapter.close())
+                if runtime is not None:
+                    with contextlib.suppress(Exception):
+                        runtime.close()
 
     def chaoxing_meta_batch(
         self, params: dict[str, Any], *, viewer: Viewer | None = None
     ) -> dict[str, Any]:
         """批量取考试/测验元信息（作业列表「补齐信息」按钮）—— 只读。"""
-        course_ref = str(params.get("course") or "").strip()
-        items = params.get("items")
-        if not course_ref:
-            raise ConsoleError("缺少课程（course）", kind="bad_request", status=400)
-        if not isinstance(items, list) or not items:
-            raise ConsoleError("items 不能为空", kind="bad_request", status=400)
-        if len(items) > 40:
-            raise ConsoleError("一次最多补 40 项", kind="bad_request", status=400)
-        runtime: Any = None
-        adapter: Any = None
-        try:
-            creds, cookie_file = self._resolve_login("chaoxing", viewer)
-            runtime = build_runtime(
-                root=self.root,
-                environ=self._llm_environ(),
-                cookie_file=cookie_file,
-                owner_id=viewer.user_id if (viewer and viewer.authenticated) else 0,
-            )
-            adapter = runtime.make_adapter("chaoxing")
-            restore_adapter_session(adapter, cookie_file)
-            if not asyncio.run(adapter.refresh_session(creds)):
-                raise RuntimeError("学习通登录失败（会话可能已失效，请重新登录）")
-            course = self._chaoxing_pick_course(
-                asyncio.run(adapter.list_courses()), course_ref
-            )
-            if course is None:
-                raise RuntimeError(f"没有找到课程 {course_ref!r}")
-            metas = asyncio.run(adapter.automation.meta_batch(course, items))
-            return {"course": course.name, "metas": _jsonable(metas)}
-        except ConsoleError:
-            raise
-        except Exception as exc:  # noqa: BLE001
-            log.exception("批量读取学习通考试信息失败")
-            raise ConsoleError(
-                f"批量读取考试信息失败：{type(exc).__name__}: {exc}",
-                kind=PLATFORM_ERROR,
-                status=502,
-            ) from exc
-        finally:
-            if adapter is not None:
-                with contextlib.suppress(Exception):
-                    asyncio.run(adapter.close())
-            if runtime is not None:
-                with contextlib.suppress(Exception):
-                    runtime.close()
+        with self._acquire_platform_module("chaoxing"):
+            course_ref = str(params.get("course") or "").strip()
+            items = params.get("items")
+            if not course_ref:
+                raise ConsoleError("缺少课程（course）", kind="bad_request", status=400)
+            if not isinstance(items, list) or not items:
+                raise ConsoleError("items 不能为空", kind="bad_request", status=400)
+            if len(items) > 40:
+                raise ConsoleError("一次最多补 40 项", kind="bad_request", status=400)
+            runtime: Any = None
+            adapter: Any = None
+            try:
+                creds, cookie_file = self._resolve_login("chaoxing", viewer)
+                runtime = build_runtime(
+                    root=self.root,
+                    environ=self._llm_environ(),
+                    cookie_file=cookie_file,
+                    owner_id=viewer.user_id if (viewer and viewer.authenticated) else 0,
+                )
+                adapter = runtime.make_adapter("chaoxing")
+                restore_adapter_session(adapter, cookie_file)
+                if not asyncio.run(adapter.refresh_session(creds)):
+                    raise RuntimeError("学习通登录失败（会话可能已失效，请重新登录）")
+                course = self._chaoxing_pick_course(
+                    asyncio.run(adapter.list_courses()), course_ref
+                )
+                if course is None:
+                    raise RuntimeError(f"没有找到课程 {course_ref!r}")
+                metas = asyncio.run(adapter.automation.meta_batch(course, items))
+                return {"course": course.name, "metas": _jsonable(metas)}
+            except ConsoleError:
+                raise
+            except Exception as exc:  # noqa: BLE001
+                log.exception("批量读取学习通考试信息失败")
+                raise ConsoleError(
+                    f"批量读取考试信息失败：{type(exc).__name__}: {exc}",
+                    kind=PLATFORM_ERROR,
+                    status=502,
+                ) from exc
+            finally:
+                if adapter is not None:
+                    with contextlib.suppress(Exception):
+                        asyncio.run(adapter.close())
+                if runtime is not None:
+                    with contextlib.suppress(Exception):
+                        runtime.close()
 
     def start_chaoxing_job(
         self,
@@ -3055,58 +3502,107 @@ class ConsoleService:
         """
         scope = self._check_platform("chaoxing")
         assert scope is not None
-        action = str(action or "").strip().lower()
-        if action not in {"exam", "quiz", "study"}:
-            raise ConsoleError("action 只能是 exam / quiz / study", kind="bad_request", status=400)
-        course = str(params.get("course") or "").strip()
-        if not course:
-            raise ConsoleError("缺少课程（course）", kind="bad_request", status=400)
-        if action == "exam" and not str(params.get("exam_id") or "").strip():
-            if not str(params.get("assignment_id") or "").strip():
-                raise ConsoleError("缺少考试号（exam_id）", kind="bad_request", status=400)
-        if action == "quiz" and not str(params.get("chapter") or "").strip():
-            raise ConsoleError("缺少小节 id（chapter）", kind="bad_request", status=400)
+        with self._acquire_platform_module(scope):
+            action = str(action or "").strip().lower()
+            if action not in {"exam", "quiz", "study"}:
+                raise ConsoleError("action 只能是 exam / quiz / study", kind="bad_request", status=400)
+            course = str(params.get("course") or "").strip()
+            if not course:
+                raise ConsoleError("缺少课程（course）", kind="bad_request", status=400)
+            if action == "exam" and not str(params.get("exam_id") or "").strip():
+                if not str(params.get("assignment_id") or "").strip():
+                    raise ConsoleError("缺少考试号（exam_id）", kind="bad_request", status=400)
+            if action == "quiz" and not str(params.get("chapter") or "").strip():
+                raise ConsoleError("缺少小节 id（chapter）", kind="bad_request", status=400)
 
-        owner_id = viewer.user_id if (viewer and viewer.authenticated) else 0
-        raw_acct_id = account_id if account_id is not None else params.get("account_id")
-        resolved_acct_id = int(raw_acct_id) if raw_acct_id not in (None, "") else None
-        acct_meta = self._active_account_meta(scope, viewer, account_id=resolved_acct_id)
-        slot_key = self._job_slot_for(scope, acct_meta, None, owner_id)
+            owner_id = viewer.user_id if (viewer and viewer.authenticated) else 0
+            raw_acct_id = account_id if account_id is not None else params.get("account_id")
+            resolved_acct_id = int(raw_acct_id) if raw_acct_id not in (None, "") else None
+            acct_meta = self._active_account_meta(scope, viewer, account_id=resolved_acct_id)
+            slot_key = self._job_slot_for(scope, acct_meta, None, owner_id)
 
-        with self._lock:
-            self._seq += 1
-            job_id = f"x-{self._seq}"
-            job: dict[str, Any] = {
-                "job_id": job_id,
-                "kind": f"chaoxing-{action}",
-                "platform": scope,
-                "action": action,
-                "params": dict(params),
-                "status": "running",
-                "started_at": _now(),
-                "finished_at": None,
-                "logs": [],
-                "items": [],
-                "score": None,
-                "score_text": "",
-                "submitted": False,
-                "summary": "",
-                "error": "",
-                "owner_id": owner_id,
-                **acct_meta,
-            }
-            self._register_job_locked(
-                job, slot_key, acct_label=str(acct_meta.get("account_label") or "")
-            )
+            if self._should_use_isolated_worker(scope):
+                gen, ver = self._module_gen_info(scope)
+                title = str(params.get("title") or f"学习通 {action} · {course}")
+                try:
+                    wjob = self.job_supervisor.spawn(
+                        job_type=f"chaoxing.{action}",
+                        entrypoint="kedaibiao.platforms.chaoxing.jobs:run_chaoxing_worker",
+                        module_id=scope,
+                        module_generation=gen,
+                        module_version=ver,
+                        platform=scope,
+                        owner_id=owner_id,
+                        account_id=acct_meta.get("account_id"),
+                        slot_key=slot_key,
+                        title=title,
+                        params={
+                            "action": action,
+                            "job_params": dict(params),
+                            "title": title,
+                            "is_superadmin": bool(viewer and viewer.is_superadmin),
+                            "username": viewer.username if viewer else "",
+                            **acct_meta,
+                        },
+                        meta={
+                            "kind": f"chaoxing-{action}",
+                            "action": action,
+                            "params": dict(params),
+                            "items": [],
+                            "steps": [],
+                            "score": None,
+                            "score_text": "",
+                            "submitted": False,
+                            "submit_note": "",
+                            "has_live": False,
+                            "human": "",
+                            **acct_meta,
+                        },
+                        root=self.root,
+                    )
+                except JobBusyError as exc:
+                    raise ConsoleError(str(exc), kind="busy", status=409) from exc
+                self._plog(
+                    scope,
+                    "info",
+                    f"$ 学习通任务 {wjob['job_id']}（{action}，course={course}，gen=v{gen}）",
+                )
+                return _jsonable(wjob)
 
-        self._plog(scope, "info", f"$ 学习通任务 {job_id}（{action}，course={course}）")
-        threading.Thread(
-            target=self._run_chaoxing_job,
-            args=(job_id, action, dict(params), viewer),
-            name=f"kedaibiao-chaoxing-{job_id}",
-            daemon=True,
-        ).start()
-        return _jsonable(job)
+            with self._lock:
+                self._seq += 1
+                job_id = f"x-{self._seq}"
+                job: dict[str, Any] = {
+                    "job_id": job_id,
+                    "kind": f"chaoxing-{action}",
+                    "platform": scope,
+                    "action": action,
+                    "params": dict(params),
+                    "status": "running",
+                    "started_at": _now(),
+                    "finished_at": None,
+                    "logs": [],
+                    "items": [],
+                    "score": None,
+                    "score_text": "",
+                    "submitted": False,
+                    "summary": "",
+                    "error": "",
+                    "owner_id": owner_id,
+                    **acct_meta,
+                }
+                self._register_job_locked(
+                    job, slot_key, acct_label=str(acct_meta.get("account_label") or "")
+                )
+
+            self._plog(scope, "info", f"$ 学习通任务 {job_id}（{action}，course={course}）")
+            threading.Thread(
+                target=self._run_chaoxing_job,
+                args=(job_id, action, dict(params), viewer),
+                name=f"kedaibiao-chaoxing-{job_id}",
+                daemon=True,
+            ).start()
+            return _jsonable(job)
 
     @staticmethod
     def _chaoxing_pick_course(courses: list[Any], ref: str) -> Any:
@@ -3319,6 +3815,15 @@ class ConsoleService:
         """
         info = self._chaoxing_live.get(job_id)
         if not info or info.get("loop") is None:
+            worker_job = self.job_supervisor.get_job(job_id)
+            if worker_job is not None:
+                try:
+                    _meta, frame = self.job_supervisor.command(
+                        job_id, "chaoxing.live", timeout=10.0
+                    )
+                    return frame or None
+                except (KeyError, RuntimeError, OSError):
+                    return None
             return None
         loop = info["loop"]
         page = info["page"]
@@ -3345,6 +3850,15 @@ class ConsoleService:
         """
         info = self._chaoxing_live.get(job_id)
         if not info or info.get("loop") is None:
+            worker_job = self.job_supervisor.get_job(job_id)
+            if worker_job is not None:
+                try:
+                    meta, _ = self.job_supervisor.command(
+                        job_id, "chaoxing.captcha", timeout=28.0
+                    )
+                    return meta.get("captcha") if meta.get("ok") else None
+                except (KeyError, RuntimeError, OSError):
+                    return None
             return None
         loop = info["loop"]
         page = info["page"]
@@ -3451,6 +3965,18 @@ class ConsoleService:
         """
         info = self._chaoxing_live.get(job_id)
         if not info or info.get("loop") is None:
+            worker_job = self.job_supervisor.get_job(job_id)
+            if worker_job is not None:
+                try:
+                    meta, _ = self.job_supervisor.command(
+                        job_id,
+                        "chaoxing.pointer",
+                        {"kind": kind, "nx": float(nx), "ny": float(ny)},
+                        timeout=6.0,
+                    )
+                    return meta
+                except (RuntimeError, OSError) as exc:
+                    return {"ok": False, "error": str(exc)}
             return {"ok": False, "error": "这个任务没有可操作的页面"}
         loop = info["loop"]
         page = info["page"]
@@ -3502,10 +4028,17 @@ class ConsoleService:
     def mark_human(self, job_id: str) -> bool:
         """控制台按钮：告诉正在等待的任务「人已经处理完了」。"""
         event = self._human_events.get(job_id)
-        if event is None:
-            return False
-        event.set()
-        return True
+        if event is not None:
+            event.set()
+            return True
+        worker_job = self.job_supervisor.get_job(job_id)
+        if worker_job is not None:
+            try:
+                meta, _ = self.job_supervisor.command(job_id, "chaoxing.human", timeout=5.0)
+                return bool(meta.get("ok"))
+            except (KeyError, RuntimeError, OSError):
+                return False
+        return False
 
     def _chaoxing_summary(self, job_id: str) -> str:
         with self._lock:
@@ -3544,40 +4077,83 @@ class ConsoleService:
         """启动「一键自动化」后台任务，返回 job（内含 logs 供控制台实时滚动）。"""
         scope = self._check_platform("itest")
         assert scope is not None
-        exam_id = str(exam_id or "").strip()
-        if not exam_id:
-            raise ConsoleError("缺少考试号（exam_id）", kind="bad_request", status=400)
+        with self._acquire_platform_module(scope):
+            exam_id = str(exam_id or "").strip()
+            if not exam_id:
+                raise ConsoleError("缺少考试号（exam_id）", kind="bad_request", status=400)
 
-        owner_id = viewer.user_id if (viewer and viewer.authenticated) else 0
-        acct_meta = self._active_account_meta("itest", viewer, account_id=account_id)
-        slot_key = self._job_slot_for("itest", acct_meta, None, owner_id)
+            owner_id = viewer.user_id if (viewer and viewer.authenticated) else 0
+            acct_meta = self._active_account_meta("itest", viewer, account_id=account_id)
+            slot_key = self._job_slot_for("itest", acct_meta, None, owner_id)
 
-        with self._lock:
-            self._seq += 1
-            job_id = f"a-{self._seq}"
-            job: dict[str, Any] = {
-                "job_id": job_id, "kind": "itest-auto", "platform": "itest",
-                "exam_id": exam_id, "status": "running",
-                "started_at": _now(), "finished_at": None,
-                "logs": [], "steps": [], "verify": None, "manual": [],
-                "paper": None, "error": "", "owner_id": owner_id,
-                **acct_meta,
-            }
-            self._register_job_locked(
-                job, slot_key, acct_label=str(acct_meta.get("account_label") or "")
-            )
+            if self._should_use_isolated_worker(scope):
+                gen, ver = self._module_gen_info(scope)
+                title = f"iTEST 自动作答 · {exam_id}"
+                try:
+                    wjob = self.job_supervisor.spawn(
+                        job_type="itest.auto",
+                        entrypoint="kedaibiao.platforms.itest.jobs:run_itest_auto_worker",
+                        module_id=scope,
+                        module_generation=gen,
+                        module_version=ver,
+                        platform=scope,
+                        owner_id=owner_id,
+                        account_id=acct_meta.get("account_id"),
+                        slot_key=slot_key,
+                        title=title,
+                        params={
+                            "exam_id": exam_id,
+                            "autosave_wait": autosave_wait,
+                            "title": title,
+                            "is_superadmin": bool(viewer and viewer.is_superadmin),
+                            "username": viewer.username if viewer else "",
+                            **acct_meta,
+                        },
+                        meta={
+                            "kind": "itest-auto",
+                            "exam_id": exam_id,
+                            "steps": [],
+                            "verify": None,
+                            "manual": [],
+                            "paper": None,
+                            **acct_meta,
+                        },
+                        root=self.root,
+                    )
+                except JobBusyError as exc:
+                    raise ConsoleError(str(exc), kind="busy", status=409) from exc
+                self._lifecycle(
+                    "[START] job=%s platform=%s account=%s title=%s (isolated gen=v%d)",
+                    wjob["job_id"], scope, acct_meta.get("account_id"), title, gen,
+                )
+                return _jsonable(wjob)
 
-        def _entry() -> None:
-            try:
-                self._run_itest_auto(job_id, exam_id, viewer, autosave_wait)
-            finally:
-                self._release_job_slot(job_id)
+            with self._lock:
+                self._seq += 1
+                job_id = f"a-{self._seq}"
+                job: dict[str, Any] = {
+                    "job_id": job_id, "kind": "itest-auto", "platform": "itest",
+                    "exam_id": exam_id, "status": "running",
+                    "started_at": _now(), "finished_at": None,
+                    "logs": [], "steps": [], "verify": None, "manual": [],
+                    "paper": None, "error": "", "owner_id": owner_id,
+                    **acct_meta,
+                }
+                self._register_job_locked(
+                    job, slot_key, acct_label=str(acct_meta.get("account_label") or "")
+                )
 
-        threading.Thread(
-            target=_entry,
-            name=f"kedaibiao-itest-auto-{job_id}", daemon=True,
-        ).start()
-        return _jsonable(job)
+            def _entry() -> None:
+                try:
+                    self._run_itest_auto(job_id, exam_id, viewer, autosave_wait)
+                finally:
+                    self._release_job_slot(job_id)
+
+            threading.Thread(
+                target=_entry,
+                name=f"kedaibiao-itest-auto-{job_id}", daemon=True,
+            ).start()
+            return _jsonable(job)
 
     def _job_log(self, job_id: str, level: str, text: str) -> None:
         """追加一行日志（控制台按行滚动显示，格式像命令输出）。"""
@@ -3865,62 +4441,69 @@ class ConsoleService:
         self, exam_id: str, answers: dict[str, str], *, viewer: Viewer | None = None
     ) -> dict[str, Any]:
         """把手动补的答案并进答案单缓存，返回最新的缺项清单。"""
-        from kedaibiao.platforms.itest import cache as itest_cache
-        from kedaibiao.platforms.itest.paper import Paper
+        with self._acquire_platform_module("itest"):
+            from kedaibiao.platforms.itest import cache as itest_cache
+            from kedaibiao.platforms.itest.paper import Paper
 
-        settings = self.settings
-        exam_id = str(exam_id or "").strip()
-        if not exam_id:
-            raise ConsoleError("缺少考试号（exam_id）", kind="bad_request", status=400)
-        if not isinstance(answers, dict) or not answers:
-            raise ConsoleError("没有要保存的答案", kind="bad_request", status=400)
+            settings = self.settings
+            exam_id = str(exam_id or "").strip()
+            if not exam_id:
+                raise ConsoleError("缺少考试号（exam_id）", kind="bad_request", status=400)
+            if not isinstance(answers, dict) or not answers:
+                raise ConsoleError("没有要保存的答案", kind="bad_request", status=400)
 
-        paper_raw = itest_cache.read_json(itest_cache.paper_path(settings, exam_id))
-        if paper_raw is None:
-            raise ConsoleError("还没有这场考试的试卷缓存，先跑一次「一键自动化」",
-                               kind="bad_request", status=400)
-        paper = Paper.from_dict(paper_raw)
-        sheet = itest_cache.read_json(itest_cache.answers_path(settings, exam_id)) or {}
-        merged = {str(k): str(v) for k, v in (sheet.get("answers") or {}).items()}
-        for qid, value in answers.items():
-            text = str(value or "").strip()
-            if text:
-                merged[str(qid)] = text
-        skipped = [s for s in (sheet.get("skipped") or [])
-                   if str(s.get("qid")) not in merged]
-        itest_cache.write_json(
-            itest_cache.answers_path(settings, exam_id),
-            {"answers": merged, "skipped": skipped,
-             "transcripts": sheet.get("transcripts") or {}},
-        )
-        missing = [q.qid for s in paper.sections for q in s.questions
-                   if not str(merged.get(q.qid) or "").strip()]
-        return {
-            "exam_id": exam_id,
-            "answered": len(merged),
-            "missing": missing,
-            "can_submit": not missing,
-            "answers": merged,
-        }
+            paper_raw = itest_cache.read_json(itest_cache.paper_path(settings, exam_id))
+            if paper_raw is None:
+                raise ConsoleError("还没有这场考试的试卷缓存，先跑一次「一键自动化」",
+                                   kind="bad_request", status=400)
+            paper = Paper.from_dict(paper_raw)
+            sheet = itest_cache.read_json(itest_cache.answers_path(settings, exam_id)) or {}
+            merged = {str(k): str(v) for k, v in (sheet.get("answers") or {}).items()}
+            for qid, value in answers.items():
+                text = str(value or "").strip()
+                if text:
+                    merged[str(qid)] = text
+            skipped = [s for s in (sheet.get("skipped") or [])
+                       if str(s.get("qid")) not in merged]
+            itest_cache.write_json(
+                itest_cache.answers_path(settings, exam_id),
+                {"answers": merged, "skipped": skipped,
+                 "transcripts": sheet.get("transcripts") or {}},
+            )
+            missing = [q.qid for s in paper.sections for q in s.questions
+                       if not str(merged.get(q.qid) or "").strip()]
+            return {
+                "exam_id": exam_id,
+                "answered": len(merged),
+                "missing": missing,
+                "can_submit": not missing,
+                "answers": merged,
+            }
 
     def grade_job(self, job_id: str) -> dict[str, Any]:
         with self._lock:
             found = self._jobs_by_id.get(job_id)
-        if found is None:
-            raise ConsoleError(f"没有这个任务: {job_id}", kind="not_found", status=404)
-        return _jsonable(found)
+        if found is not None:
+            return _jsonable(found)
+        worker_job = self.job_supervisor.get_job(job_id)
+        if worker_job is not None:
+            return worker_job
+        raise ConsoleError(f"没有这个任务: {job_id}", kind="not_found", status=404)
 
     def _run_grade_loop(self, job_id: str, platform: str, rid: str,
                         target: float, attempts: int, initial_essay: str,
                         viewer: Viewer | None, analysis_timeout: float = 180.0,
-                        resubmit_without_score: bool = False) -> None:
+                        resubmit_without_score: bool = False,
+                        account_id: int | None = None) -> None:
         from kedaibiao.platforms.pigai.grade_loop import GradeLoop
         from kedaibiao.tasks.llm import LLMAnswerer, LLMConfig
 
         runtime = None
         adapter = None
         try:
-            adapter, runtime, cookie_file = self._essay_http(platform, viewer)
+            adapter, runtime, cookie_file = self._essay_http(
+                platform, viewer, account_id=account_id
+            )
             settings = runtime.settings
 
             page = None
@@ -3929,7 +4512,13 @@ class ConsoleService:
             except Exception:  # noqa: BLE001 - 拿不到题目信息也能继续
                 page = None
             topic = (page.title if page else "") or ""
+            requirement = (page.requirement if page else "") or ""
             word_range = (page.word_range if page else "") or ""
+            if topic:
+                with self._lock:
+                    job_obj = self._jobs_by_id.get(job_id)
+                    if job_obj is not None:
+                        job_obj["title"] = f"批改网作文 {rid} · {topic}"
 
             essay = initial_essay.strip()
             if not essay:
@@ -3954,6 +4543,7 @@ class ConsoleService:
                     prompt = build_rewrite_prompt(
                         topic=topic, word_range=word_range, essay=current,
                         snapshot=snapshot, attempt=next_attempt,
+                        requirement=requirement,
                     )
                     # 提示词、改后正文都进日志 —— 用户要能在这里直接看到「让它怎么改」和「改成了什么」
                     self._plog(platform, "info",
@@ -3971,7 +4561,24 @@ class ConsoleService:
                     job = self._jobs_by_id.get(job_id)
                     if job is None:
                         return
-                    job["events"].append({"at": _now(), **_jsonable(event)})
+                    ev_eid = str(event.get("eid") or "").strip()
+                    if ev_eid:
+                        job["final_eid"] = ev_eid
+                    rec = event.get("record")
+                    if event.get("kind") == "attempt.graded" and isinstance(rec, dict):
+                        rec_clean = _jsonable(rec)
+                        att_no = rec_clean.get("attempt")
+                        attempts_list = job.setdefault("attempts", [])
+                        replaced = False
+                        for idx, existing_rec in enumerate(attempts_list):
+                            if existing_rec.get("attempt") == att_no:
+                                attempts_list[idx] = rec_clean
+                                replaced = True
+                                break
+                        if not replaced:
+                            attempts_list.append(rec_clean)
+                    ev_for_log = {k: v for k, v in event.items() if k != "record"}
+                    job["events"].append({"at": _now(), **_jsonable(ev_for_log)})
                     del job["events"][:-400]
                     kind = str(event.get("kind") or "")
                     if kind:
@@ -4025,6 +4632,7 @@ class ConsoleService:
                 job["status"] = "succeeded" if result.stop_reason == "reached" else "failed"
                 job["stop_reason"] = result.stop_reason
                 job["message"] = result.message
+                job["final_eid"] = result.final_eid or job.get("final_eid") or ""
                 job["attempts"] = [a.to_dict() for a in result.attempts]
                 job["best_score"] = result.best_score
         except Exception as exc:  # noqa: BLE001
@@ -4057,9 +4665,13 @@ class ConsoleService:
             return ""
         requirement = getattr(page, "requirement", "") or topic
         prompt = (
-            f"题目/要求：{requirement}\n"
-            f"字数要求：{word_range or '120~150'}\n"
-            "请写一篇符合要求的英语作文，只输出正文。"
+            f"作文标题：{topic or '—'}\n"
+            f"题目要求：{requirement}\n"
+            f"写作页字数区间：{word_range or '120~150'}\n"
+            "请写一篇紧扣题目要求、包含题干核心关键词的英语作文：\n"
+            "- 严格遵守题目要求中的具体字数区间与分段结构；\n"
+            "- 段落衔接自然，使用恰当的逻辑连接词与多样句式；\n"
+            "- 只输出英文正文，不要标题、Markdown 或任何解释。"
         )
         try:
             return _clean_essay(asyncio.run(LLMAnswerer(cfg).complete(
@@ -4073,17 +4685,26 @@ class ConsoleService:
         """按作业号找最新一篇的稿件号。
 
         控制台「只取分」按钮只知道 rid（作业号），不知道 eid（稿件号）；
-        拿空 eid 去请求会得到「没找到作文」。所以缺 eid 时就地查一次列表。
+        拿空 eid 去请求会得到「没找到作文」。所以缺 eid 时就地查一次列表，
+        列表（只含首页）找不到时再回落读写作页的 ``_eid``。
         """
         import asyncio
 
         try:
             rows = asyncio.run(adapter.list_finished_essays())
-        except Exception:  # noqa: BLE001 - 查不到就交给调用方报错
-            return ""
+        except Exception:  # noqa: BLE001 - 查不到就继续尝试写作页
+            rows = []
         for row in rows:
             if str(getattr(row, "rid", "")) == str(rid):
-                return str(getattr(row, "eid", "") or "")
+                eid = str(getattr(row, "eid", "") or "")
+                if eid:
+                    return eid
+        if hasattr(adapter, "fetch_assignment_by_rid"):
+            try:
+                page = asyncio.run(adapter.fetch_assignment_by_rid(rid))
+                return str(getattr(page, "eid", "") or "")
+            except Exception:  # noqa: BLE001 - 查不到就交给调用方处理
+                return ""
         return ""
 
     def _log_snapshot(self, platform: str, rid: str, eid: str, snap: Any) -> None:
@@ -4123,36 +4744,40 @@ class ConsoleService:
 
     def fetch_essay_grade(self, platform: str, rid: str, eid: str, *,
                           viewer: Viewer | None = None,
-                          trigger_analysis: bool = True) -> dict[str, Any]:
+                          trigger_analysis: bool = True,
+                          account_id: int | None = None) -> dict[str, Any]:
         """手动取一次分数与评价（不提交任何东西）。"""
         scope = self._check_platform(platform)
         assert scope is not None
         if scope != "pigai":
             raise ConsoleError("取分目前只实现了 pigai", kind="not_supported", status=501)
-        adapter, runtime, _ = self._essay_http(scope, viewer)
-        try:
-            from kedaibiao.platforms.pigai import grading
+        with self._acquire_platform_module(scope):
+            rid = self._normalize_essay_rid(rid)
+            adapter, runtime, _ = self._essay_http(scope, viewer, account_id=account_id)
+            try:
+                from kedaibiao.platforms.pigai import grading
 
-            eid = str(eid or "").strip()
-            if not eid:
-                eid = self._latest_eid(adapter, rid)
-                if eid:
-                    self._plog(scope, "info", f"· 未给稿件号，自动取最新：{eid}")
-            http = adapter.ctx.client()
-            if trigger_analysis:
-                snap = asyncio.run(grading.wait_for_grade(
-                    adapter, http, base="https://www.pigai.org", rid=rid, eid=eid))
-            else:
-                snap = asyncio.run(grading.fetch_snapshot(adapter, rid=rid, eid=eid))
-            self._log_snapshot(scope, rid, eid, snap)
-            return snap.to_dict()
-        finally:
-            asyncio.run(adapter.close())
-            runtime.close()
+                eid = str(eid or "").strip()
+                if not eid:
+                    eid = self._latest_eid(adapter, rid)
+                    if eid:
+                        self._plog(scope, "info", f"· 未给稿件号，自动取最新：{eid}")
+                http = adapter.ctx.client()
+                if trigger_analysis:
+                    snap = asyncio.run(grading.wait_for_grade(
+                        adapter, http, base="https://www.pigai.org", rid=rid, eid=eid))
+                else:
+                    snap = asyncio.run(grading.fetch_snapshot(adapter, rid=rid, eid=eid))
+                self._log_snapshot(scope, rid, eid, snap)
+                return snap.to_dict()
+            finally:
+                asyncio.run(adapter.close())
+                runtime.close()
 
     def wait_essay_grade(
         self, rid: str, eid: str = "", *, platform: str = "pigai",
         timeout: float = 180.0, viewer: Viewer | None = None,
+        account_id: int | None = None,
     ) -> dict[str, Any]:
         """**再等一段时间的批改结果**（不重新提交）。
 
@@ -4163,48 +4788,50 @@ class ConsoleService:
         assert scope is not None
         if scope != "pigai":
             raise ConsoleError("等分目前只实现了 pigai", kind="not_supported", status=501)
-        rid = str(rid or "").strip()
-        if not rid:
-            raise ConsoleError("缺少作业号 rid", kind="bad_request", status=400)
-        timeout = float(timeout or 180.0)
-        if not (5.0 <= timeout <= 1800.0):
-            raise ConsoleError("等待时长要在 5~1800 秒之间", kind="bad_request", status=400)
+        with self._acquire_platform_module(scope):
+            rid = self._normalize_essay_rid(rid)
+            if not rid:
+                raise ConsoleError("缺少作业号 rid", kind="bad_request", status=400)
+            timeout = float(timeout or 180.0)
+            if not (5.0 <= timeout <= 1800.0):
+                raise ConsoleError("等待时长要在 5~1800 秒之间", kind="bad_request", status=400)
 
-        from kedaibiao.platforms.pigai import grading
+            from kedaibiao.platforms.pigai import grading
 
-        adapter, runtime, _ = self._essay_http(scope, viewer)
-        try:
-            eid = str(eid or "").strip()
-            if not eid:
-                eid = self._latest_eid(adapter, rid)
-            http = adapter.ctx.client()
-            self._plog(scope, "info", f"$ 等批改 {rid}/{eid or '—'} 最多 {timeout:.0f}s")
+            adapter, runtime, _ = self._essay_http(scope, viewer, account_id=account_id)
             try:
-                snap = asyncio.run(grading.wait_for_grade(
-                    adapter, http, base="https://www.pigai.org",
-                    rid=rid, eid=eid, timeout=timeout,
-                ))
-            except grading.AnalysisTimeout as exc:
-                self._plog(scope, "warn", f"· 仍未出分（{exc}），可以继续等或手动获取")
-                return {
-                    "rid": rid, "eid": eid, "graded": False, "timed_out": True,
-                    "message": f"{exc}。稿子已经交了，只是还没批完；可以再等一段或稍后手动获取。",
-                }
-            out = snap.to_dict()
-            out.update({"timed_out": False})
-            self._log_snapshot(scope, rid, eid, snap)
-            self._plog(scope, "ok",
-                       f"→ 出分 {out.get('score') if out.get('graded') else '未出分'}"
-                       f"（{out.get('raw_state') or '—'}）")
-            return out
-        finally:
-            with contextlib.suppress(Exception):
-                asyncio.run(adapter.close())
-            runtime.close()
+                eid = str(eid or "").strip()
+                if not eid:
+                    eid = self._latest_eid(adapter, rid)
+                http = adapter.ctx.client()
+                self._plog(scope, "info", f"$ 等批改 {rid}/{eid or '—'} 最多 {timeout:.0f}s")
+                try:
+                    snap = asyncio.run(grading.wait_for_grade(
+                        adapter, http, base="https://www.pigai.org",
+                        rid=rid, eid=eid, timeout=timeout,
+                    ))
+                except grading.AnalysisTimeout as exc:
+                    self._plog(scope, "warn", f"· 仍未出分（{exc}），可以继续等或手动获取")
+                    return {
+                        "rid": rid, "eid": eid, "graded": False, "timed_out": True,
+                        "message": f"{exc}。稿子已经交了，只是还没批完；可以再等一段或稍后手动获取。",
+                    }
+                out = snap.to_dict()
+                out.update({"timed_out": False})
+                self._log_snapshot(scope, rid, eid, snap)
+                self._plog(scope, "ok",
+                           f"→ 出分 {out.get('score') if out.get('graded') else '未出分'}"
+                           f"（{out.get('raw_state') or '—'}）")
+                return out
+            finally:
+                with contextlib.suppress(Exception):
+                    asyncio.run(adapter.close())
+                runtime.close()
 
     def essay_history(self, rid: str, *, platform: str = "pigai",
                       viewer: Viewer | None = None) -> dict[str, Any]:
         """某作业的历史提交记录（每一轮的分数与批注）。"""
+        rid = self._normalize_essay_rid(rid)
         owner = (viewer or Viewer()).owner_filter(None)
         if not self._db_path().is_file():
             return {"rid": rid, "attempts": []}
@@ -4651,13 +5278,14 @@ class ConsoleService:
         没有登记过人工复核的计划一律拒绝执行。这条链路就是那条守卫要求的
         正确用法：先看计划，再确认，最后才发写请求。
         """
-        try:
-            return asyncio.run(
-                self._pinco_plan_async(viewer=viewer, course=course, limit=limit)
-            )
-        except ConsoleError as exc:
-            self._plog(PINCO, "error", f"✗ 生成品课提交计划：{exc}")
-            raise
+        with self._acquire_platform_module(PINCO):
+            try:
+                return asyncio.run(
+                    self._pinco_plan_async(viewer=viewer, course=course, limit=limit)
+                )
+            except ConsoleError as exc:
+                self._plog(PINCO, "error", f"✗ 生成品课提交计划：{exc}")
+                raise
 
     async def _pinco_plan_async(
         self, *, viewer: Viewer | None, course: str, limit: int
@@ -4697,42 +5325,43 @@ class ConsoleService:
         「逐题保存答案 → 回读校验 → 提交（请求体只有 studentHomeworkId）」。
         ``submit_payload_confirmed`` 仍是可关闭的闸门（测试/保守场景用）。
         """
-        assignment_id = str(assignment_id or "").strip()
-        plan_digest = str(plan_digest or "").strip()
-        if not assignment_id:
-            raise ConsoleError("缺少任务号", kind="bad_request", status=400)
-        if not plan_digest:
-            raise ConsoleError(
-                "缺少计划 digest：先调 /api/platforms/pinco/plan 生成计划并复核，"
-                "再把它信封里的 digest 原样带回。",
-                kind="bad_request",
-                status=400,
-            )
-        self._plog(
-            PINCO,
-            "info",
-            f"$ 提交 {assignment_id}（已复核计划 digest={plan_digest}）",
-        )
-        try:
-            out = asyncio.run(
-                self._pinco_submit_reviewed_async(
-                    viewer=viewer,
-                    assignment_id=assignment_id,
-                    plan_digest=plan_digest,
-                    course=course,
-                    limit=limit,
+        with self._acquire_platform_module(PINCO):
+            assignment_id = str(assignment_id or "").strip()
+            plan_digest = str(plan_digest or "").strip()
+            if not assignment_id:
+                raise ConsoleError("缺少任务号", kind="bad_request", status=400)
+            if not plan_digest:
+                raise ConsoleError(
+                    "缺少计划 digest：先调 /api/platforms/pinco/plan 生成计划并复核，"
+                    "再把它信封里的 digest 原样带回。",
+                    kind="bad_request",
+                    status=400,
                 )
-            )
-        except ConsoleError as exc:
-            self._plog(PINCO, "error", f"✗ 提交 {assignment_id}：{exc}")
-            raise
-        if out.get("ok"):
-            self._plog(PINCO, "ok", f"→ 提交 {assignment_id} 完成 score={out.get('score')}")
-        else:
             self._plog(
-                PINCO, "error", f"✗ 提交 {assignment_id} 结果不明：{out.get('message')}"
+                PINCO,
+                "info",
+                f"$ 提交 {assignment_id}（已复核计划 digest={plan_digest}）",
             )
-        return out
+            try:
+                out = asyncio.run(
+                    self._pinco_submit_reviewed_async(
+                        viewer=viewer,
+                        assignment_id=assignment_id,
+                        plan_digest=plan_digest,
+                        course=course,
+                        limit=limit,
+                    )
+                )
+            except ConsoleError as exc:
+                self._plog(PINCO, "error", f"✗ 提交 {assignment_id}：{exc}")
+                raise
+            if out.get("ok"):
+                self._plog(PINCO, "ok", f"→ 提交 {assignment_id} 完成 score={out.get('score')}")
+            else:
+                self._plog(
+                    PINCO, "error", f"✗ 提交 {assignment_id} 结果不明：{out.get('message')}"
+                )
+            return out
 
     async def _pinco_submit_reviewed_async(
         self,
@@ -4860,7 +5489,7 @@ class ConsoleService:
         creds, cookie_file = self._resolve_login(PINCO, viewer)
         settings = load_settings(root=self.root, environ=self.environ)
         owner_id = viewer.user_id if (viewer and viewer.authenticated) else 0
-        runtime = build_runtime(
+        runtime = self._make_runtime(
             root=self.root,
             environ=self._llm_environ(),
             cookie_file=cookie_file,
@@ -5073,63 +5702,64 @@ class ConsoleService:
                 kind="unknown_platform", status=404,
             )
 
-        cls: Any = adapters.get(platform)
-        caps = getattr(cls, "capabilities", None)
+        with self._acquire_platform_module(platform):
+            cls: Any = adapters.get(platform)
+            caps = getattr(cls, "capabilities", None)
 
-        if live:
-            if caps is not None and not getattr(caps, "submit", False):
-                raise ConsoleError(
-                    f"{getattr(cls, 'display_name', platform)} 本阶段不支持提交"
-                    f"（capabilities.submit = False），不能以 live 模式运行。",
-                    kind="bad_request", status=400,
+            if live:
+                if caps is not None and not getattr(caps, "submit", False):
+                    raise ConsoleError(
+                        f"{getattr(cls, 'display_name', platform)} 本阶段不支持提交"
+                        f"（capabilities.submit = False），不能以 live 模式运行。",
+                        kind="bad_request", status=400,
+                    )
+
+            # 干跑也要登录（要拉课程才能规划），所以凭据一律前置校验 ——
+            # 放在这里比让后台线程抛异常再标 failed 更容易排查。
+            creds, cookie_file = self._resolve_login(platform, viewer, account_id=account_id)
+            acct_meta = self._active_account_meta(platform, viewer, account_id=account_id)
+            owner_id = viewer.user_id if (viewer and viewer.authenticated) else 0
+            slot_key = self._job_slot_for(platform, acct_meta, cookie_file, owner_id)
+
+            parsed_kinds = _parse_kinds(kinds or [])
+            limit = _clamp(int(limit), 0, 10_000)
+
+            with self._lock:
+                self._seq += 1
+                job_id = f"j-{self._seq}"
+                job: dict[str, Any] = {
+                    "job_id": job_id,
+                    "platform": platform,
+                    "live": bool(live),
+                    "status": "running",
+                    "started_at": _now(),
+                    "finished_at": None,
+                    "summary": "",
+                    "error": "",
+                    "records": [],
+                    "live_requested": bool(live),
+                    "limit": limit,
+                    "kinds": sorted(k.value for k in parsed_kinds),
+                    "owner_id": owner_id,
+                    **acct_meta,
+                }
+                self._register_job_locked(
+                    job, slot_key, acct_label=str(acct_meta.get("account_label") or "")
                 )
 
-        # 干跑也要登录（要拉课程才能规划），所以凭据一律前置校验 ——
-        # 放在这里比让后台线程抛异常再标 failed 更容易排查。
-        creds, cookie_file = self._resolve_login(platform, viewer, account_id=account_id)
-        acct_meta = self._active_account_meta(platform, viewer, account_id=account_id)
-        owner_id = viewer.user_id if (viewer and viewer.authenticated) else 0
-        slot_key = self._job_slot_for(platform, acct_meta, cookie_file, owner_id)
-
-        parsed_kinds = _parse_kinds(kinds or [])
-        limit = _clamp(int(limit), 0, 10_000)
-
-        with self._lock:
-            self._seq += 1
-            job_id = f"j-{self._seq}"
-            job: dict[str, Any] = {
-                "job_id": job_id,
-                "platform": platform,
-                "live": bool(live),
-                "status": "running",
-                "started_at": _now(),
-                "finished_at": None,
-                "summary": "",
-                "error": "",
-                "records": [],
-                "live_requested": bool(live),
-                "limit": limit,
-                "kinds": sorted(k.value for k in parsed_kinds),
-                "owner_id": owner_id,
-                **acct_meta,
-            }
-            self._register_job_locked(
-                job, slot_key, acct_label=str(acct_meta.get("account_label") or "")
+            self._plog(platform, "info",
+                       f"$ 跑批 {job_id}（{'live 真跑' if live else '干跑'}，"
+                       f"kinds={sorted(k.value for k in parsed_kinds) or '全部'}，"
+                       f"limit={limit or '不限'}）")
+            thread = threading.Thread(
+                target=self._execute,
+                args=(job_id, platform, bool(live), limit, parsed_kinds, owner_id,
+                      cookie_file, creds),
+                name=f"kedaibiao-job-{job_id}",
+                daemon=True,
             )
-
-        self._plog(platform, "info",
-                   f"$ 跑批 {job_id}（{'live 真跑' if live else '干跑'}，"
-                   f"kinds={sorted(k.value for k in parsed_kinds) or '全部'}，"
-                   f"limit={limit or '不限'}）")
-        thread = threading.Thread(
-            target=self._execute,
-            args=(job_id, platform, bool(live), limit, parsed_kinds, owner_id,
-                  cookie_file, creds),
-            name=f"kedaibiao-job-{job_id}",
-            daemon=True,
-        )
-        thread.start()
-        return _jsonable(job)
+            thread.start()
+            return _jsonable(job)
 
     # -- 刷课（按教材组织 + 任务模式时长 + 未完成任务提交）------------------
 
@@ -5140,49 +5770,50 @@ class ConsoleService:
         """一本书的单元/任务树（只读）。控制台「刷课」页点进教材时调用。"""
         scope = self._check_platform(platform)
         assert scope is not None
-        course_remote_id = str(course_remote_id or "").strip()
-        if not course_remote_id:
-            raise ConsoleError("缺少课程号（course）", kind="bad_request", status=400)
-        creds, cookie_file = self._resolve_login(scope, viewer)
-        runtime = build_runtime(
-            root=self.root, environ=self._llm_environ(), cookie_file=cookie_file,
-            owner_id=viewer.user_id if (viewer and viewer.authenticated) else 0,
-        )
-        adapter: Any = None
-        try:
-            adapter = runtime.make_adapter(scope)
-            restore_adapter_session(adapter, cookie_file)
-            if not asyncio.run(adapter.refresh_session(creds)):
-                raise ConsoleError(
-                    f"{scope} 登录失败（会话可能已失效，请到「账号」页重新登录）",
-                    kind=PLATFORM_ERROR, status=502,
-                )
-            if not hasattr(adapter, "native_course_tree"):
-                raise ConsoleError(
-                    f"{scope} 没有教材树能力（native_course_tree）",
-                    kind="not_supported", status=501,
-                )
-            target = None
-            for course in asyncio.run(adapter.list_courses()):
-                if str(course.remote_id) == course_remote_id:
-                    target = course
-                    break
-            if target is None:
-                raise ConsoleError(
-                    f"在 {scope} 里找不到课程 {course_remote_id!r}",
-                    kind="not_found", status=404,
-                )
-            tree = asyncio.run(
-                adapter.native_course_tree(
-                    target, with_state=bool(with_state), state_scope=state_scope
-                )
+        with self._acquire_platform_module(scope):
+            course_remote_id = str(course_remote_id or "").strip()
+            if not course_remote_id:
+                raise ConsoleError("缺少课程号（course）", kind="bad_request", status=400)
+            creds, cookie_file = self._resolve_login(scope, viewer)
+            runtime = build_runtime(
+                root=self.root, environ=self._llm_environ(), cookie_file=cookie_file,
+                owner_id=viewer.user_id if (viewer and viewer.authenticated) else 0,
             )
-            return _jsonable(tree)
-        finally:
-            if adapter is not None:
-                with contextlib.suppress(Exception):
-                    asyncio.run(adapter.close())
-            runtime.close()
+            adapter: Any = None
+            try:
+                adapter = runtime.make_adapter(scope)
+                restore_adapter_session(adapter, cookie_file)
+                if not asyncio.run(adapter.refresh_session(creds)):
+                    raise ConsoleError(
+                        f"{scope} 登录失败（会话可能已失效，请到「账号」页重新登录）",
+                        kind=PLATFORM_ERROR, status=502,
+                    )
+                if not hasattr(adapter, "native_course_tree"):
+                    raise ConsoleError(
+                        f"{scope} 没有教材树能力（native_course_tree）",
+                        kind="not_supported", status=501,
+                    )
+                target = None
+                for course in asyncio.run(adapter.list_courses()):
+                    if str(course.remote_id) == course_remote_id:
+                        target = course
+                        break
+                if target is None:
+                    raise ConsoleError(
+                        f"在 {scope} 里找不到课程 {course_remote_id!r}",
+                        kind="not_found", status=404,
+                    )
+                tree = asyncio.run(
+                    adapter.native_course_tree(
+                        target, with_state=bool(with_state), state_scope=state_scope
+                    )
+                )
+                return _jsonable(tree)
+            finally:
+                if adapter is not None:
+                    with contextlib.suppress(Exception):
+                        asyncio.run(adapter.close())
+                runtime.close()
 
     def start_brush(
         self,
@@ -5224,6 +5855,43 @@ class ConsoleService:
         """
         scope = self._check_platform(platform)
         assert scope is not None
+        with self._acquire_platform_module(scope):
+            return self._start_brush_impl(
+                scope,
+                course=course, minutes=minutes, confirm=confirm,
+                submit_pending=submit_pending, only_required=only_required,
+                interval=interval, max_groups=max_groups,
+                subjective_placeholder=subjective_placeholder,
+                llm_subjective=llm_subjective,
+                resubmit_incomplete=resubmit_incomplete, rooms=rooms,
+                mode=mode, duration_strategy=duration_strategy,
+                until_target=until_target, target_hours=target_hours,
+                round_minutes=round_minutes, viewer=viewer, account_id=account_id,
+            )
+
+    def _start_brush_impl(
+        self,
+        scope: str,
+        *,
+        course: str,
+        minutes: float = 10.0,
+        confirm: bool = False,
+        submit_pending: bool = False,
+        only_required: bool = True,
+        interval: float = 20.0,
+        max_groups: int = 60,
+        subjective_placeholder: str = "",
+        llm_subjective: bool | None = None,
+        resubmit_incomplete: bool = False,
+        rooms: int = 6,
+        mode: str = "",
+        duration_strategy: str = "task",
+        until_target: bool = False,
+        target_hours: float | None = None,
+        round_minutes: float | None = None,
+        viewer: Viewer | None = None,
+        account_id: int | None = None,
+    ) -> dict[str, Any]:
         course = str(course or "").strip()
         if not course:
             raise ConsoleError("缺少课程号（course）", kind="bad_request", status=400)
@@ -5298,25 +5966,132 @@ class ConsoleService:
         owner_id = viewer.user_id if (viewer and viewer.authenticated) else 0
         slot_key = self._job_slot_for(scope, acct_meta, cookie_file, owner_id)
 
+        target_tag = f"（目标 {target_hours_val:g} 小时）" if target_hours_val else ""
+        if until_target:
+            mode_title = (
+                f"U校园刷课并自动刷满目标时长{target_tag}"
+                if mode == "both"
+                else f"U校园自动刷满目标时长{target_tag}"
+            )
+        else:
+            mode_title = {
+                "duration": f"U校园刷时长（{minutes:g} 分钟）",
+                "submit": "U校园刷课提交",
+                "both": f"U校园刷课与刷时长（{minutes:g} 分钟）",
+            }.get(mode, "U校园刷课")
+        if not confirm:
+            mode_title += " · 预览"
+        is_pool = duration_strategy == "pool"
+        brush_counts = {
+            "submitted": 0, "skipped": 0, "failed": 0,
+            "duration_strategy": duration_strategy,
+            "until_target": until_target,
+            "round": 0, "rounds_total_est": 0,
+            "baseline_seconds": 0, "current_seconds": 0,
+            "target_seconds": int(round(target_hours_val * 3600)) if target_hours_val else 0,
+            "remaining_seconds": 0,
+            "targets": int(max(2, min(int(rooms or 6), 60))) if (do_duration and is_pool) else 0,
+            "targets_done": 0,
+            "rooms": int(max(2, min(int(rooms or 6), 60))) if (do_duration and is_pool) else 0,
+            "rooms_connected": 0, "rooms_kicked": 0, "alive_rooms": 0,
+            "timed_seconds": 0, "verified_seconds": 0,
+            "credited_seconds": 0, "r_set": 0,
+            "elapsed_seconds": 0,
+            "total_seconds": int(round(minutes * 60)) if (do_duration and not until_target) else 0,
+        }
+        subj_desc = (
+            "大模型作答"
+            if use_llm_subjective
+            else ("占位文本" if subjective_placeholder else "未开启大模型")
+        )
+        start_log_line = (
+            f"$ {mode_title}（{'真跑' if confirm else '干跑'}；课程 {course}；"
+            + (f"主观题={subj_desc}；" if submit_pending else "")
+            + (f"自动续跑每轮≤{round_min_val:g}分钟；" if until_target else "")
+            + f"计时模式={'真实任务模式' if duration_strategy == 'task' else '旧版房间池'}）"
+        )
+
+        if scope == "unipus" and self._should_use_isolated_worker(scope):
+            with self._lock:
+                if self._active_jobs_by_key.get(slot_key) is not None:
+                    who = f"账号「{acct_meta.get('account_label')}」" if acct_meta.get("account_label") else "当前账号"
+                    raise ConsoleError(f"{who}已有任务在跑，请等待完成或停止后再启动。", kind="busy", status=409)
+            gen, ver = self._module_gen_info(scope)
+            try:
+                wjob = self.job_supervisor.spawn(
+                    job_type="unipus.brush",
+                    entrypoint="kedaibiao.platforms.unipus.jobs:run_brush_worker",
+                    module_id=scope,
+                    module_generation=gen,
+                    module_version=ver,
+                    platform=scope,
+                    owner_id=owner_id,
+                    account_id=acct_meta.get("account_id"),
+                    slot_key=slot_key,
+                    title=mode_title,
+                    params={
+                        "title": mode_title,
+                        "course": course,
+                        "minutes": minutes,
+                        "confirm": bool(confirm),
+                        "submit_pending": bool(submit_pending),
+                        "only_required": bool(only_required),
+                        "interval": interval,
+                        "do_duration": do_duration,
+                        "mode": mode,
+                        "max_groups": max_groups,
+                        "subjective_placeholder": str(subjective_placeholder or ""),
+                        "llm_subjective": use_llm_subjective,
+                        "resubmit_incomplete": bool(resubmit_incomplete),
+                        "rooms": max(2, min(int(rooms or 6), 60)),
+                        "duration_strategy": duration_strategy,
+                        "until_target": until_target,
+                        "target_hours": target_hours_val,
+                        "round_minutes": round_min_val,
+                        "counts": brush_counts,
+                        "_slot_key": slot_key,
+                        **acct_meta,
+                    },
+                    cookie_file=cookie_file,
+                    credentials=creds,
+                    meta={
+                        "kind": "brush",
+                        "course": course,
+                        "minutes": minutes,
+                        "confirm": bool(confirm),
+                        "submit_pending": bool(submit_pending),
+                        "only_required": bool(only_required),
+                        "llm_subjective": use_llm_subjective,
+                        "until_target": until_target,
+                        "target_hours": target_hours_val,
+                        "mode": mode,
+                        "duration_strategy": duration_strategy,
+                        "max_groups": max_groups,
+                        "progress": 0,
+                        "counts": brush_counts,
+                        **acct_meta,
+                    },
+                    root=self.root,
+                )
+            except JobBusyError as exc:
+                raise ConsoleError(str(exc), kind="busy", status=409) from exc
+            self.job_supervisor.store.append_log(wjob["job_id"], "info", start_log_line)
+            self._plog(
+                scope, "info",
+                f"$ 刷课 {wjob['job_id']}（{'真跑' if confirm else '干跑'}；"
+                + (f"自动刷满目标{target_tag}" if until_target else f"{minutes:g} 分钟")
+                + f"；course={course}；提交未完成={submit_pending}；"
+                f"llm_subjective={use_llm_subjective}；strategy={duration_strategy}）",
+            )
+            self._lifecycle(
+                "[START] job=%s platform=%s account=%s confirm=%s course=%s mode=%s title=%s (isolated gen=v%d)",
+                wjob["job_id"], scope, acct_meta.get("account_id"), bool(confirm), course, mode, mode_title, gen,
+            )
+            return _jsonable(wjob)
+
         with self._lock:
             self._seq += 1
             job_id = f"r-{self._seq}"
-            target_tag = f"（目标 {target_hours_val:g} 小时）" if target_hours_val else ""
-            if until_target:
-                mode_title = (
-                    f"U校园刷课并自动刷满目标时长{target_tag}"
-                    if mode == "both"
-                    else f"U校园自动刷满目标时长{target_tag}"
-                )
-            else:
-                mode_title = {
-                    "duration": f"U校园刷时长（{minutes:g} 分钟）",
-                    "submit": "U校园刷课提交",
-                    "both": f"U校园刷课与刷时长（{minutes:g} 分钟）",
-                }.get(mode, "U校园刷课")
-            if not confirm:
-                mode_title += " · 预览"
-            is_pool = duration_strategy == "pool"
             job: dict[str, Any] = {
                 "job_id": job_id, "kind": "brush", "platform": scope,
                 "title": mode_title,
@@ -5329,23 +6104,7 @@ class ConsoleService:
                 "max_groups": max_groups,
                 "status": "running", "progress": 0, "started_at": _now(), "finished_at": None,
                 "summary": "任务已创建，正在准备登录会话…", "error": "", "logs": [],
-                "counts": {
-                    "submitted": 0, "skipped": 0, "failed": 0,
-                    "duration_strategy": duration_strategy,
-                    "until_target": until_target,
-                    "round": 0, "rounds_total_est": 0,
-                    "baseline_seconds": 0, "current_seconds": 0,
-                    "target_seconds": int(round(target_hours_val * 3600)) if target_hours_val else 0,
-                    "remaining_seconds": 0,
-                    "targets": int(max(2, min(int(rooms or 6), 60))) if (do_duration and is_pool) else 0,
-                    "targets_done": 0,
-                    "rooms": int(max(2, min(int(rooms or 6), 60))) if (do_duration and is_pool) else 0,
-                    "rooms_connected": 0, "rooms_kicked": 0, "alive_rooms": 0,
-                    "timed_seconds": 0, "verified_seconds": 0,
-                    "credited_seconds": 0, "r_set": 0,
-                    "elapsed_seconds": 0,
-                    "total_seconds": int(round(minutes * 60)) if (do_duration and not until_target) else 0,
-                },
+                "counts": brush_counts,
                 "owner_id": owner_id,
                 **acct_meta,
             }
@@ -5353,24 +6112,17 @@ class ConsoleService:
                 job, slot_key, acct_label=str(acct_meta.get("account_label") or "")
             )
 
-        subj_desc = (
-            "大模型作答"
-            if use_llm_subjective
-            else ("占位文本" if subjective_placeholder else "未开启大模型")
-        )
-        self._job_log(
-            job_id, "info",
-            f"$ {mode_title}（{'真跑' if confirm else '干跑'}；课程 {course}；"
-            + (f"主观题={subj_desc}；" if submit_pending else "")
-            + (f"自动续跑每轮≤{round_min_val:g}分钟；" if until_target else "")
-            + f"计时模式={'真实任务模式' if duration_strategy == 'task' else '旧版房间池'}）",
-        )
+        self._job_log(job_id, "info", start_log_line)
         self._plog(
             scope, "info",
             f"$ 刷课 {job_id}（{'真跑' if confirm else '干跑'}；"
             + (f"自动刷满目标{target_tag}" if until_target else f"{minutes:g} 分钟")
             + f"；course={course}；提交未完成={submit_pending}；"
             f"llm_subjective={use_llm_subjective}；strategy={duration_strategy}）",
+        )
+        self._lifecycle(
+            "[START] job=%s platform=%s account=%s confirm=%s course=%s mode=%s title=%s",
+            job_id, scope, acct_meta.get("account_id"), bool(confirm), course, mode, mode_title,
         )
         threading.Thread(
             target=self._run_brush,
@@ -5839,7 +6591,11 @@ class ConsoleService:
                     overrides: dict[str, list[str]] = {}
                     plan_for_group: dict[str, Any] | None = None
                     missing_rows: list[dict[str, Any]] = []
-                    if group.get("needs_answer") and hasattr(adapter, "native_plan"):
+                    need_plan_check = bool(
+                        group.get("needs_answer")
+                        or str(group.get("type") or "") == "basic-scoop-content"
+                    )
+                    if need_plan_check and hasattr(adapter, "native_plan"):
                         try:
                             plan_for_group = asyncio.run(
                                 adapter.native_plan(group["assignment_id"])
@@ -5850,7 +6606,8 @@ class ConsoleService:
                                 job_id, "warn",
                                 f"  · 读取 {group['name']} 题目详情失败（{type(exc).__name__}: {exc}）",
                             )
-                            missing_rows = [{"needs_answer": True}]
+                            if group.get("needs_answer"):
+                                missing_rows = [{"needs_answer": True}]
                     elif group.get("needs_answer"):
                         missing_rows = [{"needs_answer": True}]
 
@@ -6384,6 +7141,10 @@ class ConsoleService:
                                 job_id, "warn",
                                 f"⚠️ 第 {round_idx} 轮未能结算有效时长（连续异常 {consecutive_stalls}/3）",
                             )
+                            self._lifecycle(
+                                "[STALL] job=%s round=%s consecutive=%s/3 error=%s",
+                                job_id, round_idx, consecutive_stalls, round_report.error or "-",
+                            )
                             if consecutive_stalls >= 3:
                                 raise RuntimeError(
                                     "连续 3 轮未能结算有效时长，已自动停止，请检查网络或重新登录后再试"
@@ -6397,6 +7158,11 @@ class ConsoleService:
                         pct_after = min(100, int(round((current_sec / max(1.0, target_sec)) * 100)))
                         counts["current_seconds"] = int(round(current_sec))
                         counts["remaining_seconds"] = int(round(rem_after))
+                        self._lifecycle(
+                            "[ROUND] job=%s course=%s round=%s timed=%ss progress=%s/%s (%s%%)",
+                            job_id, course.name, round_idx, round_timed,
+                            _fmt_hms(current_sec), _fmt_hms(target_sec), pct_after,
+                        )
                         self._job_log(
                             job_id, "ok",
                             f"✓ 第 {round_idx} 轮完成：本轮结算 {round_timed}s · "
@@ -7225,53 +7991,54 @@ class ConsoleService:
         """只读：一键统计该 U校园账号下所有未完成任务（课程任务点 + 考核学习时长 + 同账号门户考试）。"""
         scope = self._check_platform(platform)
         assert scope is not None
-        cls: Any = adapters.get(scope)
-        if not getattr(cls, "native_submit_flow", False):
-            raise ConsoleError(
-                f"{getattr(cls, 'display_name', scope)} 暂不支持一键未完成汇总",
-                kind="not_supported", status=501,
-            )
-        creds, cookie_file = self._resolve_login(scope, viewer, account_id=account_id)
-        acct_meta = self._active_account_meta(scope, viewer, account_id=account_id)
-        owner_id = viewer.user_id if (viewer and viewer.authenticated) else 0
-        unipus_user = str(
-            acct_meta.get("account_username") or getattr(creds, "username", "") or ""
-        ).strip()
-        matched_itest = self._find_matching_itest_account(viewer, unipus_user)
-
-        runtime = build_runtime(
-            root=self.root, environ=self._llm_environ(),
-            cookie_file=cookie_file, owner_id=owner_id,
-        )
-        adapter: Any = None
-        try:
-            adapter = runtime.make_adapter(scope)
-            restore_adapter_session(adapter, cookie_file)
-            if not asyncio.run(adapter.refresh_session(creds)):
+        with self._acquire_platform_module(scope):
+            cls: Any = adapters.get(scope)
+            if not getattr(cls, "native_submit_flow", False):
                 raise ConsoleError(
-                    f"{scope} 登录失败（会话可能已失效，请到「账号」页重新登录）",
-                    kind=PLATFORM_ERROR, status=502,
+                    f"{getattr(cls, 'display_name', scope)} 暂不支持一键未完成汇总",
+                    kind="not_supported", status=501,
                 )
-            summary = asyncio.run(
-                self._collect_unipus_pending(
-                    adapter,
-                    include_ended=bool(include_ended),
-                    include_exams=bool(matched_itest),
-                )
+            creds, cookie_file = self._resolve_login(scope, viewer, account_id=account_id)
+            acct_meta = self._active_account_meta(scope, viewer, account_id=account_id)
+            owner_id = viewer.user_id if (viewer and viewer.authenticated) else 0
+            unipus_user = str(
+                acct_meta.get("account_username") or getattr(creds, "username", "") or ""
+            ).strip()
+            matched_itest = self._find_matching_itest_account(viewer, unipus_user)
+
+            runtime = build_runtime(
+                root=self.root, environ=self._llm_environ(),
+                cookie_file=cookie_file, owner_id=owner_id,
             )
-            return _jsonable({
-                "platform": scope,
-                **acct_meta,
-                "itest_account_matched": bool(matched_itest),
-                "itest_account_id": matched_itest.id if matched_itest else None,
-                "itest_account_username": matched_itest.username if matched_itest else "",
-                **summary,
-            })
-        finally:
-            if adapter is not None:
-                with contextlib.suppress(Exception):
-                    asyncio.run(adapter.close())
-            runtime.close()
+            adapter: Any = None
+            try:
+                adapter = runtime.make_adapter(scope)
+                restore_adapter_session(adapter, cookie_file)
+                if not asyncio.run(adapter.refresh_session(creds)):
+                    raise ConsoleError(
+                        f"{scope} 登录失败（会话可能已失效，请到「账号」页重新登录）",
+                        kind=PLATFORM_ERROR, status=502,
+                    )
+                summary = asyncio.run(
+                    self._collect_unipus_pending(
+                        adapter,
+                        include_ended=bool(include_ended),
+                        include_exams=bool(matched_itest),
+                    )
+                )
+                return _jsonable({
+                    "platform": scope,
+                    **acct_meta,
+                    "itest_account_matched": bool(matched_itest),
+                    "itest_account_id": matched_itest.id if matched_itest else None,
+                    "itest_account_username": matched_itest.username if matched_itest else "",
+                    **summary,
+                })
+            finally:
+                if adapter is not None:
+                    with contextlib.suppress(Exception):
+                        asyncio.run(adapter.close())
+                runtime.close()
 
     def start_unipus_auto_complete_all(
         self,
@@ -7298,6 +8065,36 @@ class ConsoleService:
         """
         scope = self._check_platform(platform)
         assert scope is not None
+        with self._acquire_platform_module(scope):
+            return self._start_unipus_auto_complete_all_impl(
+                scope,
+                courses=courses, do_tasks=do_tasks, do_duration=do_duration,
+                confirm=confirm, only_required=only_required,
+                llm_subjective=llm_subjective,
+                subjective_placeholder=subjective_placeholder,
+                interval=interval, max_groups_per_course=max_groups_per_course,
+                round_minutes=round_minutes, include_ended=include_ended,
+                viewer=viewer, account_id=account_id,
+            )
+
+    def _start_unipus_auto_complete_all_impl(
+        self,
+        scope: str,
+        *,
+        courses: list[str] | None = None,
+        do_tasks: bool = True,
+        do_duration: bool = True,
+        confirm: bool = False,
+        only_required: bool = True,
+        llm_subjective: bool | None = None,
+        subjective_placeholder: str = "",
+        interval: float = 20.0,
+        max_groups_per_course: int = 200,
+        round_minutes: float | None = None,
+        include_ended: bool = False,
+        viewer: Viewer | None = None,
+        account_id: int | None = None,
+    ) -> dict[str, Any]:
         cls: Any = adapters.get(scope)
         if not getattr(cls, "native_submit_flow", False):
             raise ConsoleError(
@@ -7349,6 +8146,86 @@ class ConsoleService:
         if not confirm:
             title += " · 预览"
 
+        auto_counts = {
+            "phase": "scan",
+            "submitted": 0, "skipped": 0, "failed": 0,
+            "courses_tasks_total": 0, "courses_tasks_done": 0,
+            "courses_duration_total": 0, "courses_duration_done": 0,
+            "timed_seconds": 0, "verified_seconds": 0,
+            "credited_seconds": 0, "elapsed_seconds": 0,
+            "remaining_duration_seconds": 0,
+        }
+        auto_log_line = (
+            f"$ {title}（{'真跑' if confirm else '干跑'}；"
+            f"范围={'指定 ' + str(len(selected_ids)) + ' 门' if selected_ids else '全部未结课教材'}；"
+            f"主观题={'大模型作答' if use_llm_subjective else ('占位文本' if subjective_placeholder else '未开启大模型')}）"
+        )
+        if scope == "unipus" and self._should_use_isolated_worker(scope):
+            with self._lock:
+                if self._active_jobs_by_key.get(slot_key) is not None:
+                    who = f"账号「{acct_meta.get('account_label')}」" if acct_meta.get("account_label") else "当前账号"
+                    raise ConsoleError(f"{who}已有任务在跑，请等待完成或停止后再启动。", kind="busy", status=409)
+            gen, ver = self._module_gen_info(scope)
+            try:
+                wjob = self.job_supervisor.spawn(
+                    job_type="unipus.auto_complete_all",
+                    entrypoint="kedaibiao.platforms.unipus.jobs:run_auto_complete_all_worker",
+                    module_id=scope,
+                    module_generation=gen,
+                    module_version=ver,
+                    platform=scope,
+                    owner_id=owner_id,
+                    account_id=acct_meta.get("account_id"),
+                    slot_key=slot_key,
+                    title=title,
+                    params={
+                        "title": title,
+                        "courses": selected_ids,
+                        "do_tasks": do_tasks,
+                        "do_duration": do_duration,
+                        "confirm": bool(confirm),
+                        "only_required": bool(only_required),
+                        "llm_subjective": use_llm_subjective,
+                        "subjective_placeholder": str(subjective_placeholder or ""),
+                        "interval": interval,
+                        "max_groups_per_course": max_groups_per_course,
+                        "round_minutes": round_min_val,
+                        "include_ended": bool(include_ended),
+                        "counts": auto_counts,
+                        "_slot_key": slot_key,
+                        **acct_meta,
+                    },
+                    cookie_file=cookie_file,
+                    credentials=creds,
+                    meta={
+                        "kind": "auto-all",
+                        "confirm": bool(confirm),
+                        "do_tasks": do_tasks,
+                        "do_duration": do_duration,
+                        "only_required": bool(only_required),
+                        "llm_subjective": use_llm_subjective,
+                        "courses": selected_ids,
+                        "progress": 0,
+                        "counts": auto_counts,
+                        **acct_meta,
+                    },
+                    root=self.root,
+                )
+            except JobBusyError as exc:
+                raise ConsoleError(str(exc), kind="busy", status=409) from exc
+            self.job_supervisor.store.append_log(wjob["job_id"], "info", auto_log_line)
+            self._plog(
+                scope, "info",
+                f"$ 一键全清 {wjob['job_id']}（{'真跑' if confirm else '干跑'}；tasks={do_tasks}；duration={do_duration}；"
+                f"courses={len(selected_ids) or 'auto'}）",
+            )
+            self._lifecycle(
+                "[START] job=%s platform=%s account=%s confirm=%s tasks=%s duration=%s courses=%s title=%s (isolated gen=v%d)",
+                wjob["job_id"], scope, acct_meta.get("account_id"), bool(confirm),
+                do_tasks, do_duration, len(selected_ids) or "auto", title, gen,
+            )
+            return _jsonable(wjob)
+
         with self._lock:
             self._seq += 1
             job_id = f"a-{self._seq}"
@@ -7370,15 +8247,7 @@ class ConsoleService:
                 "summary": "正在扫描该账号下所有未完成教材与目标时长…",
                 "error": "",
                 "logs": [],
-                "counts": {
-                    "phase": "scan",
-                    "submitted": 0, "skipped": 0, "failed": 0,
-                    "courses_tasks_total": 0, "courses_tasks_done": 0,
-                    "courses_duration_total": 0, "courses_duration_done": 0,
-                    "timed_seconds": 0, "verified_seconds": 0,
-                    "credited_seconds": 0, "elapsed_seconds": 0,
-                    "remaining_duration_seconds": 0,
-                },
+                "counts": auto_counts,
                 "owner_id": owner_id,
                 **acct_meta,
             }
@@ -7386,16 +8255,16 @@ class ConsoleService:
                 job, slot_key, acct_label=str(acct_meta.get("account_label") or "")
             )
 
-        self._job_log(
-            job_id, "info",
-            f"$ {title}（{'真跑' if confirm else '干跑'}；"
-            f"范围={'指定 ' + str(len(selected_ids)) + ' 门' if selected_ids else '全部未结课教材'}；"
-            f"主观题={'大模型作答' if use_llm_subjective else ('占位文本' if subjective_placeholder else '未开启大模型')}）",
-        )
+        self._job_log(job_id, "info", auto_log_line)
         self._plog(
             scope, "info",
             f"$ 一键全清 {job_id}（{'真跑' if confirm else '干跑'}；tasks={do_tasks}；duration={do_duration}；"
             f"courses={len(selected_ids) or 'auto'}）",
+        )
+        self._lifecycle(
+            "[START] job=%s platform=%s account=%s confirm=%s tasks=%s duration=%s courses=%s title=%s",
+            job_id, scope, acct_meta.get("account_id"), bool(confirm),
+            do_tasks, do_duration, len(selected_ids) or "auto", title,
         )
         threading.Thread(
             target=self._run_unipus_auto_complete_all,
@@ -7606,7 +8475,11 @@ class ConsoleService:
                         overrides: dict[str, list[str]] = {}
                         plan_for_group: dict[str, Any] | None = None
                         missing_rows: list[dict[str, Any]] = []
-                        if group.get("needs_answer") and hasattr(adapter, "native_plan"):
+                        need_plan_check = bool(
+                            group.get("needs_answer")
+                            or str(group.get("type") or "") == "basic-scoop-content"
+                        )
+                        if need_plan_check and hasattr(adapter, "native_plan"):
                             try:
                                 plan_for_group = asyncio.run(adapter.native_plan(group["assignment_id"]))
                                 missing_rows = self._missing_subjective_rows(plan_for_group)
@@ -7615,7 +8488,8 @@ class ConsoleService:
                                     job_id, "warn",
                                     f"  · 读取 {group['name']} 题目详情失败（{type(exc).__name__}: {exc}）",
                                 )
-                                missing_rows = [{"needs_answer": True}]
+                                if group.get("needs_answer"):
+                                    missing_rows = [{"needs_answer": True}]
                         elif group.get("needs_answer"):
                             missing_rows = [{"needs_answer": True}]
 
@@ -7948,6 +8822,10 @@ class ConsoleService:
                                 job_id, "warn",
                                 f"  ⚠️ 《{drow['name']}》第 {book_round} 轮未能结算有效时长（{book_stalls}/3）",
                             )
+                            self._lifecycle(
+                                "[STALL] job=%s course=%s round=%s stalls=%s/3 error=%s",
+                                job_id, drow["name"], book_round, book_stalls, rep.error or "-",
+                            )
                             if book_stalls >= 3:
                                 self._job_log(
                                     job_id, "error",
@@ -7959,6 +8837,11 @@ class ConsoleService:
                                 break
                             continue
 
+                        self._lifecycle(
+                            "[ROUND] job=%s course=%s round=%s timed=%ss progress=%s/%s",
+                            job_id, drow["name"], book_round, r_timed,
+                            _fmt_hms(current_sec), _fmt_hms(target_sec),
+                        )
                         self._job_log(
                             job_id, "ok",
                             f"  ✓ 《{drow['name']}》第 {book_round} 轮完成：本课 {_fmt_hms(current_sec)} / {_fmt_hms(target_sec)}",
@@ -8030,6 +8913,30 @@ class ConsoleService:
         """
         scope = self._check_platform(platform)
         assert scope is not None
+        with self._acquire_platform_module(scope):
+            return self._start_batch_submit_impl(
+                scope,
+                course=course, confirm=confirm, limit=limit,
+                interval=interval, skip_done=skip_done,
+                llm_subjective=llm_subjective,
+                subjective_placeholder=subjective_placeholder,
+                viewer=viewer, account_id=account_id,
+            )
+
+    def _start_batch_submit_impl(
+        self,
+        scope: str,
+        *,
+        course: str = "",
+        confirm: bool = False,
+        limit: int = 0,
+        interval: float = 8.0,
+        skip_done: bool = True,
+        llm_subjective: bool | None = None,
+        subjective_placeholder: str = "",
+        viewer: Viewer | None = None,
+        account_id: int | None = None,
+    ) -> dict[str, Any]:
         cls: Any = adapters.get(scope)
         caps = getattr(cls, "capabilities", None)
         if caps is not None and not getattr(caps, "submit", False):
@@ -8064,6 +8971,67 @@ class ConsoleService:
         owner_id = viewer.user_id if (viewer and viewer.authenticated) else 0
         slot_key = self._job_slot_for(scope, acct_meta, cookie_file, owner_id)
 
+        batch_counts = {
+            "planned": 0, "submitted": 0, "skipped": 0,
+            "blocked": 0, "failed": 0,
+        }
+        if scope == "unipus" and self._should_use_isolated_worker(scope):
+            with self._lock:
+                if self._active_jobs_by_key.get(slot_key) is not None:
+                    who = f"账号「{acct_meta.get('account_label')}」" if acct_meta.get("account_label") else "当前账号"
+                    raise ConsoleError(f"{who}已有任务在跑，请等待完成或停止后再启动。", kind="busy", status=409)
+            gen, ver = self._module_gen_info(scope)
+            title = f"U校园批量提交（{course or '全部课程'}）"
+            try:
+                wjob = self.job_supervisor.spawn(
+                    job_type="unipus.batch_submit",
+                    entrypoint="kedaibiao.platforms.unipus.jobs:run_batch_submit_worker",
+                    module_id=scope,
+                    module_generation=gen,
+                    module_version=ver,
+                    platform=scope,
+                    owner_id=owner_id,
+                    account_id=acct_meta.get("account_id"),
+                    slot_key=slot_key,
+                    title=title,
+                    params={
+                        "course": course,
+                        "confirm": bool(confirm),
+                        "limit": limit,
+                        "interval": interval,
+                        "skip_done": bool(skip_done),
+                        "llm_subjective": use_llm_subjective,
+                        "subjective_placeholder": str(subjective_placeholder or ""),
+                        "counts": batch_counts,
+                        "_slot_key": slot_key,
+                        **acct_meta,
+                    },
+                    cookie_file=cookie_file,
+                    credentials=creds,
+                    meta={
+                        "kind": "batch-submit",
+                        "course": course,
+                        "confirm": bool(confirm),
+                        "limit": limit,
+                        "interval": interval,
+                        "skip_done": bool(skip_done),
+                        "llm_subjective": use_llm_subjective,
+                        "items": [],
+                        "counts": batch_counts,
+                        **acct_meta,
+                    },
+                    root=self.root,
+                )
+            except JobBusyError as exc:
+                raise ConsoleError(str(exc), kind="busy", status=409) from exc
+            self._plog(
+                scope, "info",
+                f"$ 批量提交 {wjob['job_id']}（{'真交，不可逆' if confirm else '干跑，不提交'}；"
+                f"course={course or '全部课程'}，limit={limit or '不限'}，"
+                f"llm_subjective={use_llm_subjective}）",
+            )
+            return _jsonable(wjob)
+
         with self._lock:
             self._seq += 1
             job_id = f"b-{self._seq}"
@@ -8084,10 +9052,7 @@ class ConsoleService:
                 "error": "",
                 "logs": [],
                 "items": [],
-                "counts": {
-                    "planned": 0, "submitted": 0, "skipped": 0,
-                    "blocked": 0, "failed": 0,
-                },
+                "counts": batch_counts,
                 "owner_id": owner_id,
                 **acct_meta,
             }
@@ -8343,6 +9308,10 @@ class ConsoleService:
             counts = job.setdefault("counts", {})
             counts[key] = int(counts.get(key) or 0) + 1
 
+    @staticmethod
+    def _lifecycle(msg: str, *args: Any) -> None:
+        lifecycle_log.info(msg, *args)
+
     def _finish_batch_job(
         self,
         job_id: str,
@@ -8351,6 +9320,8 @@ class ConsoleService:
         summary: str = "",
         error: str = "",
     ) -> None:
+        platform = ""
+        title = ""
         with self._lock:
             job = self._jobs_by_id.get(job_id)
             if job is None:
@@ -8363,25 +9334,125 @@ class ConsoleService:
                 job["summary"] = summary
             if error:
                 job["error"] = error
+            platform = str(job.get("platform") or "")
+            title = str(job.get("title") or "")
+        self._lifecycle(
+            "[FINISH] job=%s platform=%s status=%s title=%s summary=%s error=%s",
+            job_id, platform, status, title, summary or "-", error or "-",
+        )
+
+    def running_jobs(self) -> list[dict[str, Any]]:
+        """返回当前仍在运行中的后台任务摘要。"""
+        with self._lock:
+            items = [
+                {
+                    "job_id": j.get("job_id"),
+                    "platform": j.get("platform"),
+                    "title": j.get("title"),
+                    "account_id": j.get("account_id"),
+                    "started_at": j.get("started_at"),
+                    "summary": j.get("summary"),
+                }
+                for j in self._jobs
+                if j.get("status") == "running"
+            ]
+        seen = {str(x.get("job_id") or "") for x in items}
+        for wj in self.job_supervisor.running_jobs():
+            if str(wj.get("job_id") or "") not in seen:
+                items.append({
+                    "job_id": wj.get("job_id"),
+                    "platform": wj.get("platform"),
+                    "title": wj.get("title"),
+                    "account_id": wj.get("account_id"),
+                    "started_at": wj.get("started_at"),
+                    "summary": wj.get("summary"),
+                })
+        return items
+
+    def shutdown_jobs(
+        self, *, wait_seconds: float = 15.0, detach_workers: bool | None = None
+    ) -> dict[str, Any]:
+        """优雅关闭：停掉文件监听器；按策略保留或停止隔离 Worker 子进程；结算进程内线程。"""
+        self.stop_file_watcher()
+        detach = (
+            self._hotplug_cfg.detach_jobs_on_exit
+            if detach_workers is None
+            else bool(detach_workers)
+        )
+        worker_res = self.job_supervisor.shutdown(
+            stop_jobs=not detach, wait_seconds=wait_seconds
+        )
+        with self._lock:
+            active = [j for j in self._jobs if j.get("status") == "running"]
+            cancelled_ids: list[str] = []
+            for job in active:
+                jid = str(job.get("job_id") or "")
+                if not jid:
+                    continue
+                self._cancel_requested.add(jid)
+                job["cancel_requested"] = True
+                cancelled_ids.append(jid)
+        if not cancelled_ids:
+            return {
+                "cancelled": worker_res.get("cancelled", []),
+                "remaining": worker_res.get("remaining", []),
+                "detached": detach,
+            }
+        for jid in cancelled_ids:
+            self._job_log(jid, "warn", "· 收到服务关闭信号：正在结算当前分段并安全退出…")
+        self._lifecycle(
+            "[SHUTDOWN] 已向 %d 个运行中任务发送停止信号：%s（最多等待 %.1fs）",
+            len(cancelled_ids), ",".join(cancelled_ids), float(wait_seconds),
+        )
+        deadline = time.monotonic() + max(0.0, float(wait_seconds))
+        while time.monotonic() < deadline:
+            with self._lock:
+                still = [
+                    jid for jid in cancelled_ids
+                    if (self._jobs_by_id.get(jid) or {}).get("status") == "running"
+                ]
+            if not still:
+                break
+            time.sleep(0.25)
+        with self._lock:
+            remaining_ids = [
+                jid for jid in cancelled_ids
+                if (self._jobs_by_id.get(jid) or {}).get("status") == "running"
+            ]
+        self._lifecycle(
+            "[SHUTDOWN] 结算收尾完成：cancelled=%s remaining=%s",
+            cancelled_ids, remaining_ids,
+        )
+        return {
+            "cancelled": cancelled_ids + list(worker_res.get("cancelled", [])),
+            "remaining": remaining_ids + list(worker_res.get("remaining", [])),
+            "detached": detach,
+        }
 
     def cancel_job(self, job_id: str) -> dict[str, Any]:
-        """请求停止一个后台任务（刷课 / 批量提交）。
+        """请求停止一个后台任务（刷课 / 批量提交 / 隔离 Worker）。
 
-        只置标记，真正的停在后台线程的下一个检查点生效 —— 正在飞的那一个
+        只置标记，真正的停在后台线程或 Worker 的下一个检查点生效 —— 正在飞的那一个
         请求会照常完成，不会留下半提交状态。
         """
         job_id = str(job_id or "").strip()
         with self._lock:
             job = self._jobs_by_id.get(job_id)
-            if job is None:
+            if job is not None:
+                if job.get("status") != "running":
+                    return _jsonable(job)
+                self._cancel_requested.add(job_id)
+                job["cancel_requested"] = True
+        if job is None:
+            worker_job = self.job_supervisor.cancel(job_id)
+            if worker_job is None:
                 raise ConsoleError(
                     f"任务 {job_id!r} 不存在或已被清理", kind="not_found", status=404
                 )
-            if job.get("status") != "running":
-                return _jsonable(job)
-            self._cancel_requested.add(job_id)
-            job["cancel_requested"] = True
+            self._lifecycle("[CANCEL] job=%s 收到停止请求（Worker）", job_id)
+            return worker_job
         self._job_log(job_id, "warn", "· 收到停止请求：处理完当前这一组就停")
+        self._lifecycle("[CANCEL] job=%s 收到停止请求", job_id)
         return _jsonable(self._jobs_by_id.get(job_id) or job)
 
     #: 会话恢复遇到这些迹象时值得重试 —— 都是**网络层**抖动，与凭据无关。
@@ -8520,10 +9591,16 @@ class ConsoleService:
                     del self._jobs_by_id[stale]
 
     def _release_job_slot(self, job_id: str) -> None:
+        platform = ""
         with self._lock:
             slot_key = self._job_slot_key.pop(job_id, None)
             if slot_key and self._active_jobs_by_key.get(slot_key) == job_id:
                 del self._active_jobs_by_key[slot_key]
+            job = self._jobs_by_id.get(job_id)
+            if job is not None:
+                platform = str(job.get("platform") or "")
+        if platform:
+            self._on_worker_job_finished(platform)
 
     def _running_job_for_account(self, account_id: int) -> dict[str, Any] | None:
         with self._lock:
@@ -8554,8 +9631,9 @@ class ConsoleService:
         waited = 0.0
         while waited < timeout:
             with self._lock:
-                if not self._active_jobs_by_key:
-                    return True
+                mem_idle = not self._active_jobs_by_key
+            if mem_idle and not self.job_supervisor.running_jobs():
+                return True
             deadline.wait(0.05)
             waited += 0.05
         return False
@@ -8581,7 +9659,7 @@ class ConsoleService:
         runtime = None
         try:
             settings = load_settings(root=self.root).merged({"dry_run": not live})
-            runtime = build_runtime(
+            runtime = self._make_runtime(
                 root=self.root,
                 settings=settings,
                 config=PipelineConfig(

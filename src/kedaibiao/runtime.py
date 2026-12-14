@@ -30,7 +30,7 @@ from kedaibiao.notify.base import (
     WebhookNotifier,
 )
 from kedaibiao.platforms.base import AdapterContext, PlatformAdapter
-from kedaibiao.tasks.answerer import BankAnswerer, ChainAnswerer, RuleAnswerer
+from kedaibiao.tasks.answerer import Answerer, BankAnswerer, ChainAnswerer, RuleAnswerer
 from kedaibiao.tasks.llm import build_llm_answerer
 from kedaibiao.tasks.pipeline import Pipeline, PipelineConfig, PipelineReport
 
@@ -39,8 +39,20 @@ log = logging.getLogger(__name__)
 NOTIFY_WEBHOOK_ENV = "KEDAIBIAO_NOTIFY_WEBHOOK_URL"
 
 
+class _EmptyAnswerer(Answerer):
+    """全部答题器模块都被禁用时的安全空占位实现。"""
+
+    name = "empty"
+
+    async def answer(self, questions: list[Any]) -> list[Any]:
+        return [self._empty(q) for q in questions]
+
+
 def build_notifier(
-    settings: Settings, *, environ: dict[str, str] | None = None
+    settings: Settings,
+    *,
+    environ: dict[str, str] | None = None,
+    module_manager: Any | None = None,
 ) -> Notifier:
     """按 ``notify`` 装配通知渠道。
 
@@ -51,6 +63,23 @@ def build_notifier(
     kind = (settings.notify or "console").strip().lower()
     if kind == "null":
         return NullNotifier()
+
+    if module_manager is not None:
+        if kind in ("webhook", "email"):
+            mod = module_manager.build_notifier(kind, env)
+            if mod is not None:
+                return mod
+            if module_manager.has_module(f"notify.{kind}") and not module_manager.is_active(f"notify.{kind}"):
+                log.warning("通知模块 notify.%s 已禁用，降级为控制台/静默", kind)
+            elif kind == "webhook" and not env.get(NOTIFY_WEBHOOK_ENV, ""):
+                log.warning("%s 未设置，webhook 通知降级为控制台", NOTIFY_WEBHOOK_ENV)
+            elif kind == "email":
+                log.warning("邮件通知缺少 KEDAIBIAO_SMTP_HOST / KEDAIBIAO_SMTP_TO，降级为控制台")
+        console_mod = module_manager.build_notifier("console", env)
+        if console_mod is not None:
+            return console_mod
+        return NullNotifier()
+
     if kind == "webhook":
         url = env.get(NOTIFY_WEBHOOK_ENV, "")
         if not url:
@@ -259,6 +288,7 @@ def build_runtime(
     environ: dict[str, str] | None = None,
     cookie_file: str | None = None,
     owner_id: int = 0,
+    module_manager: Any | None = None,
 ) -> Runtime:
     # 先算一次「本次认哪些环境变量」，配置与凭据共用同一份
     resolved_env = resolve_environ(root, environ=environ)
@@ -271,16 +301,21 @@ def build_runtime(
     except Exception:
         bank.close()
         raise
-    notifier = build_notifier(settings, environ=resolved_env)
+    notifier = build_notifier(settings, environ=resolved_env, module_manager=module_manager)
 
     # 答题链顺序：题库（最可靠）→ 大模型（会用外部 API，未配置则跳过）→ 规则兜底。
     # 规则放最后：它只会瞎猜，置信度刻意压低，用来避免「整份一题都不答」。
-    chain: list[Any] = [BankAnswerer(bank)]
-    llm = build_llm_answerer(resolved_env)
-    if llm is not None:
-        chain.append(llm)
-        log.info("大模型答题器已启用: %s", llm.config.describe())
-    chain.append(RuleAnswerer())
+    if module_manager is not None:
+        chain = module_manager.build_active_answerers(bank, resolved_env)
+        if not chain:
+            chain = [_EmptyAnswerer()]
+    else:
+        chain = [BankAnswerer(bank)]
+        llm = build_llm_answerer(resolved_env)
+        if llm is not None:
+            chain.append(llm)
+            log.info("大模型答题器已启用: %s", llm.config.describe())
+        chain.append(RuleAnswerer())
     answerer = ChainAnswerer(chain, min_confidence=settings.min_confidence)
     pipeline = Pipeline(
         answerer=answerer,

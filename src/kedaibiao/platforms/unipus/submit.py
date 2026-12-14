@@ -51,7 +51,9 @@
 
 from __future__ import annotations
 
+import html
 import json
+import re
 from dataclasses import dataclass, field
 from typing import Any, Iterable, Sequence
 
@@ -96,6 +98,66 @@ _KIND_OBJECTIVE = "objective"
 SUBJECTIVE_KINDS: frozenset[str] = frozenset(
     {"subjective", "discussion", "translation", "writing", "text-area", "essay"}
 )
+
+#: 开放式自评填空（内容层复用 fill-blank，但答案解析明确提示无固定答案）
+_OPEN_ENDED_ANALYSIS_MARKERS: tuple[str, ...] = (
+    "answers may vary",
+    "answer may vary",
+    "open-ended",
+    "参考答案略",
+    "无固定答案",
+    "答案略",
+    "self-assessment",
+)
+
+
+def _is_open_ended_fill_blank(question: Any, standard: Any) -> bool:
+    """判断是否为「开放式自评填空」（如 Self-assessment）。
+
+    仅在同时满足以下条件时放行，避免削弱对真正客观题缺答案的拦截：
+    1. ``question_kind(question) == "fill-blank"``；
+    2. ``standard`` 非空且所有子空均无标准答案；
+    3. ``child_count > 0`` 且 ``len(standard.children) == child_count``；
+    4. ``standard.raw.get("analysis")`` 明确包含开放式/无固定答案提示。
+    """
+    if question_kind(question) != "fill-blank" or standard is None:
+        return False
+    if _all_answers(standard):
+        return False
+    child_count = int(getattr(question, "child_count", 0) or 0)
+    if child_count <= 0:
+        return False
+    answer_children = tuple(getattr(standard, "children", ()) or ())
+    if len(answer_children) != child_count:
+        return False
+    raw = getattr(standard, "raw", None)
+    analysis = str(raw.get("analysis") or "") if isinstance(raw, dict) else ""
+    lowered = html.unescape(re.sub(r"<[^>]+>", " ", analysis)).lower()
+    return any(marker in lowered for marker in _OPEN_ENDED_ANALYSIS_MARKERS)
+
+
+def _open_ended_stem(question: Any) -> str:
+    """把题干和 ``inner.contents`` 里的 HTML 表格压成纯文本供大模型作答。"""
+    stem = str(getattr(question, "stem", "") or "").strip()
+    inner = getattr(question, "inner", None)
+    if not isinstance(inner, dict):
+        return stem
+    parts: list[str] = [stem] if stem else []
+    for block in inner.get("contents") or ():
+        if not isinstance(block, dict):
+            continue
+        raw_html = str(block.get("text") or "")
+        if not raw_html.strip():
+            continue
+        txt = re.sub(r"</t[dh]\s*>", " | ", raw_html, flags=re.I)
+        txt = re.sub(r"</(?:tr|p|div|li|h\d)\s*>|<br\s*/?>", "\n", txt, flags=re.I)
+        txt = re.sub(r"<[^>]+>", "", txt)
+        txt = html.unescape(txt).replace("\xa0", " ").replace("\u200b", " ")
+        lines = [" ".join(ln.split()).strip(" |") for ln in txt.splitlines()]
+        clean = "\n".join(ln for ln in lines if ln)
+        if clean and clean not in stem:
+            parts.append(clean)
+    return "\n".join(parts)
 
 
 class SubmitPayloadError(ValueError):
@@ -250,6 +312,7 @@ def build_judge_object(
     standard: Any = None,
     child_index: int = 0,
     self_report_scores: bool = False,
+    override_value: str | None = None,
 ) -> dict[str, Any]:
     """构造 ``thirdPartyJudges`` 的一个元素（facts §2 的题型分派表）。
 
@@ -352,7 +415,7 @@ def build_judge_object(
     # 客观题族 + subjective：5 个键完全相同（facts §2 表）
     values = _answers_of_child(standard, child_index)
     return {
-        "value": _comma_join(values),
+        "value": override_value if override_value is not None else _comma_join(values),
         "question_type": base["question_type"],
         "reply_type": base["reply_type"],
         "versions": versions,
@@ -415,7 +478,8 @@ def build_ques_data(
                     blockers.append(reason + "；该组不可提交")
 
         children = tuple(_answers_of_child(standard, slot) for slot in range(slots))
-        # 自拟内容（翻译/写作）：按 instanceId 覆盖逐子题文本。
+        open_ended_fill = _is_open_ended_fill_blank(question, standard)
+        # 自拟内容（翻译/写作/开放式自评填空）：按 instanceId 覆盖逐子题文本。
         # 只在服务端没有标准答案、且调用方给了文本时生效。
         override = (answer_overrides or {}).get(_instance_id(question))
         if override:
@@ -431,6 +495,8 @@ def build_ques_data(
                         [texts[slot]] if slot < len(texts) else []
                         for slot in range(slots)
                     )
+        elif open_ended_fill and not any(children) and subjective_placeholder:
+            children = tuple([subjective_placeholder] for _ in range(slots))
         answer_obj = build_answer_object(
             children=children,
             media_indexes=_media_indexes(question),
@@ -582,6 +648,12 @@ def build_submit_plan(
         has_scored = has_scored or kind in SCORED_TYPES
         child_count = int(getattr(question, "child_count", 0) or 0)
         slots = max(child_count, 1)
+        open_ended_fill = _is_open_ended_fill_blank(question, standard)
+        override_texts = [
+            str(item)
+            for item in ((answer_overrides or {}).get(_instance_id(question)) or ())
+            if str(item).strip()
+        ]
 
         provided = int(getattr(question, "item_count", 0) or 0)
         if provided and provided != contributed:
@@ -593,7 +665,10 @@ def build_submit_plan(
             row_warnings.append(message)
 
         if kind in OBJECTIVE_TYPES:
-            if standard is None or not _all_answers(standard):
+            if open_ended_fill:
+                if not override_texts and not subjective_placeholder:
+                    has_subjective_without_answer = True
+            elif standard is None or not _all_answers(standard):
                 blockers.append(
                     f"第 {index} 题（{kind}）没有服务端标准答案；"
                     "客观题必须原样转发标准答案（规格 §7.3），该组不可提交"
@@ -640,15 +715,24 @@ def build_submit_plan(
                 )
             else:
                 for slot in range(contributed):
+                    slot_override: str | None = None
+                    if open_ended_fill:
+                        if slot < len(override_texts):
+                            slot_override = override_texts[slot]
+                        elif subjective_placeholder:
+                            slot_override = subjective_placeholder
                     generated_judges.append(
                         build_judge_object(
                             question=question,
                             standard=standard,
                             child_index=slot,
                             self_report_scores=self_report_scores,
+                            override_value=slot_override,
                         )
                     )
 
+        full_stem = _open_ended_stem(question) if open_ended_fill else (getattr(question, "stem", "") or "")
+        needs_answer = (kind in SUBJECTIVE_KINDS) or open_ended_fill
         rows.append(
             {
                 "index": index,
@@ -660,11 +744,11 @@ def build_submit_plan(
                 # 给控制台干跑视图用的可读题面（表格里显示「这题是什么」）；
                 # full_stem 保留完整题面供大模型逐小题作答，避免多小题被 200 字截断。
                 "stem": (getattr(question, "stem", "") or "")[:200],
-                "full_stem": getattr(question, "stem", "") or "",
+                "full_stem": full_stem,
                 "answer": _comma_join(_all_answers(standard) if standard else ()),
                 "has_standard_answer": bool(standard and _all_answers(standard)),
-                "needs_answer": kind in SUBJECTIVE_KINDS,
-                "wants_text": kind in SUBJECTIVE_KINDS,
+                "needs_answer": needs_answer,
+                "wants_text": needs_answer,
                 "warnings": row_warnings,
             }
         )

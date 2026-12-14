@@ -111,6 +111,7 @@ class UnipusClient:
     #: 毫秒时间源，注入后 annotator token 可复现（纯函数化的最后一环）
     clock: Any = field(default=_system_clock_ms)
     session: UnipusSession = field(default_factory=UnipusSession)
+    last_login_error: str = ""
 
     # -- 请求层 -----------------------------------------------------------
 
@@ -229,6 +230,7 @@ class UnipusClient:
         避免把"链路坏了"伪装成"密码错了"。
         """
         self.session.clear()
+        self.last_login_error = ""
         try:
             first = await self.request(
                 UnipusApp.SSO,
@@ -249,6 +251,7 @@ class UnipusClient:
             raise
         except UnipusApiError as exc:
             # 不打印凭据，只打印平台的业务消息
+            self.last_login_error = f"{exc.message}（code={exc.code}）" if exc.code else str(exc)
             self.logger.warning("U校园登录被拒: %s", exc)
             return False
 

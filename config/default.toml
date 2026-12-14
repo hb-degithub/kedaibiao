@@ -48,3 +48,12 @@
 # limit = 0                # 0 = 不限
 # kinds = ""               # 空 = 全部；或 course,homework,exam,practice
 # enabled = true
+
+# ---- 模块热插拔与后台子进程隔离（见 docs/hotplug-architecture.md）----
+# [hotplug]
+# watch = false                  # 是否自动监听源码变更并热重载（开发态建议 true）
+# watch_interval = 1.0           # 文件扫描间隔（秒）
+# watch_debounce = 0.4           # 保存防抖窗口（秒）
+# worker_mode = "subprocess"     # subprocess（独立子进程）| in_process（兼容模式）
+# detach_jobs_on_exit = true     # 主控退出时默认保留运行中 Worker 继续工作
+# disabled_modules = []          # 启动时默认禁用的模块 ID 列表
