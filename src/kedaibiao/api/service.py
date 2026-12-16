@@ -1090,6 +1090,85 @@ class ConsoleService:
 
     # -- 只读接口 ---------------------------------------------------------
 
+    def _collect_job_stats(
+        self,
+        scope: str | None = None,
+        owner: int | None = None,
+    ) -> tuple[dict[str, int], dict[str, dict[str, int]]]:
+        """汇总控制台后台任务统计（SQLite jobs 表 + 进程内非 pipeline 内存任务）。
+
+        排除 ``pipeline.run``（老跑批已在 ``runs`` 表逐作业落库），避免与 ``runs`` 双重计数；
+        把 ``done`` 与 ``succeeded`` 统一归入 ``succeeded``，``cancelled``/``stopped`` 归入 ``cancelled``。
+        """
+        def _empty_bucket() -> dict[str, int]:
+            return {
+                "total": 0, "succeeded": 0, "failed": 0, "cancelled": 0, "running": 0,
+            }
+
+        def _norm_status(raw: Any) -> str:
+            s = str(raw or "").strip().lower()
+            if s in ("succeeded", "done", "ok"):
+                return "succeeded"
+            if s in ("failed", "error"):
+                return "failed"
+            if s in ("cancelled", "canceled", "stopped"):
+                return "cancelled"
+            if s in ("running", "pending"):
+                return "running"
+            return "failed"
+
+        rows: list[dict[str, Any]] = []
+        seen_ids: set[str] = set()
+
+        with self._lock:
+            mem_jobs = list(self._jobs)
+        for j in mem_jobs:
+            jid = str(j.get("job_id") or "")
+            jtype = str(j.get("job_type") or "")
+            jkind = str(j.get("kind") or "")
+            # start_run 产生的传统跑批任务没有 kind（或 job_type == pipeline.run），已在 runs 表计数
+            if jtype == "pipeline.run" or (not jtype and not jkind):
+                continue
+            plat = str(j.get("platform") or "")
+            if scope and plat != scope:
+                continue
+            if owner is not None and j.get("owner_id") != owner:
+                continue
+            if jid:
+                seen_ids.add(jid)
+            rows.append({
+                "job_id": jid,
+                "platform": plat,
+                "status": j.get("status"),
+            })
+
+        try:
+            db_rows = self.job_supervisor.job_stats_rows(
+                platform=scope, owner_id=owner, exclude_pipeline=True
+            )
+        except Exception:  # noqa: BLE001
+            db_rows = []
+        for r in db_rows:
+            jid = str(r.get("job_id") or "")
+            if jid and jid in seen_ids:
+                continue
+            if jid:
+                seen_ids.add(jid)
+            rows.append(r)
+
+        overall = _empty_bucket()
+        by_platform: dict[str, dict[str, int]] = {}
+        for r in rows:
+            plat = str(r.get("platform") or "")
+            st = _norm_status(r.get("status"))
+            overall["total"] += 1
+            overall[st] += 1
+            if plat:
+                b = by_platform.setdefault(plat, _empty_bucket())
+                b["total"] += 1
+                b[st] += 1
+        return overall, by_platform
+
     def overview(
         self, platform: str | None = None, *, owner_id: int | None = None,
         viewer: Viewer | None = None,
@@ -1107,17 +1186,33 @@ class ConsoleService:
         run_counts: dict[str, int] = {
             "total": 0, "succeeded": 0, "failed": 0, "skipped": 0, "running": 0,
         }
+        sub_counts: dict[str, int] = {"total": 0, "ok": 0, "failed": 0}
 
         if exists:
-            def collect(handle: Any) -> tuple[dict[str, Any], dict[str, int]]:
+            def collect(handle: Any) -> tuple[dict[str, Any], dict[str, int], dict[str, int]]:
                 return (
                     handle.bank.stats(scope, owner_id=owner),
                     handle.store.status_counts(platform=scope, owner_id=owner),
+                    handle.store.submission_counts(platform=scope, owner_id=owner),
                 )
 
-            bank_stats, run_counts = self._read(collect)
+            bank_stats, run_counts, sub_counts = self._read(collect)
             for key in ("total", "succeeded", "failed", "skipped", "running"):
                 run_counts.setdefault(key, 0)
+
+        job_counts, _ = self._collect_job_stats(scope=scope, owner=owner)
+        activity = {
+            "total": run_counts["total"] + job_counts["total"],
+            "succeeded": run_counts["succeeded"] + job_counts["succeeded"],
+            "failed": run_counts["failed"] + job_counts["failed"],
+            "skipped": run_counts["skipped"],
+            "cancelled": job_counts["cancelled"],
+            "running": run_counts["running"] + job_counts["running"],
+            "runs_total": run_counts["total"],
+            "jobs_total": job_counts["total"],
+            "submissions": sub_counts["total"],
+            "submit_ok": sub_counts["ok"],
+        }
 
         bound = self._with_accounts(
             lambda st: {a.platform for a in st.list_for(owner)}
@@ -1142,6 +1237,9 @@ class ConsoleService:
             "llm": self.llm_status(),
             "bank": bank_stats,
             "runs": run_counts,
+            "jobs": job_counts,
+            "submissions": sub_counts,
+            "activity": activity,
         }
 
     def platforms(self) -> dict[str, Any]:
@@ -1208,6 +1306,7 @@ class ConsoleService:
         """跨平台对比。**刻意不接受 platform 参数** —— 它本身就是横向视图。
 
         归属仍然隔离：普通用户只统计自己的数据。
+        同时合并 runs、submissions、控制台后台 jobs 与题库统计，与工作台 KPI 口径完全一致。
         """
         owner = (viewer or Viewer()).owner_filter(owner_id)
         registered = adapters.names()
@@ -1215,41 +1314,102 @@ class ConsoleService:
             "total": 0, "graded": 0, "correct": 0, "accuracy": None,
             "ungraded": 0, "by_source": {}, "by_platform": {},
         }
-        if not self._db_path().is_file():
-            return {
-                "bank": empty_bank,
-                "platforms": [_blank_platform_row(name) for name in registered],
-            }
+        job_overall, job_by_platform = self._collect_job_stats(scope=None, owner=owner)
 
-        def collect(handle: Any) -> tuple[Any, Any, Any]:
-            return (
-                handle.bank.stats(owner_id=owner),
-                handle.bank.platform_stats(owner_id=owner),
-                handle.store.platform_stats(owner_id=owner),
-            )
+        if self._db_path().is_file():
+            def collect(handle: Any) -> tuple[Any, Any, Any]:
+                return (
+                    handle.bank.stats(owner_id=owner),
+                    handle.bank.platform_stats(owner_id=owner),
+                    handle.store.platform_stats(owner_id=owner),
+                )
 
-        bank, question_rows, run_rows = self._read(collect)
+            bank, question_rows, run_rows = self._read(collect)
+        else:
+            bank, question_rows, run_rows = empty_bank, [], []
 
         questions = {row["platform"]: row for row in question_rows}
         runs = {row["platform"]: row for row in run_rows}
 
         # 先按注册顺序铺一遍，保证「没有数据的平台」也出现在对比表里
         order = list(registered)
-        for name in list(runs) + list(questions):
+        for name in list(runs) + list(job_by_platform) + list(questions):
             if name and name not in order:
                 order.append(name)
 
         platforms = []
+        summary = {
+            "total": 0,
+            "succeeded": 0,
+            "failed": 0,
+            "skipped": 0,
+            "cancelled": 0,
+            "running": 0,
+            "runs_total": 0,
+            "jobs_total": 0,
+            "submissions": 0,
+            "submit_ok": 0,
+            "questions": int(bank.get("total") or 0),
+        }
         for name in order:
             row = _blank_platform_row(name)
-            row.update({k: v for k, v in runs.get(name, {}).items() if k != "platform"})
+            r = runs.get(name, {})
+            j = job_by_platform.get(name, {})
+            r_tot = int(r.get("total") or 0)
+            r_ok = int(r.get("succeeded") or 0)
+            r_fail = int(r.get("failed") or 0)
+            r_skip = int(r.get("skipped") or 0)
+            r_run = int(r.get("running") or 0)
+            j_tot = int(j.get("total") or 0)
+            j_ok = int(j.get("succeeded") or 0)
+            j_fail = int(j.get("failed") or 0)
+            j_can = int(j.get("cancelled") or 0)
+            j_run = int(j.get("running") or 0)
+            subs = int(r.get("submissions") or 0)
+            sub_ok = int(r.get("submit_ok") or 0)
+
+            row.update({
+                "runs_total": r_tot,
+                "runs_succeeded": r_ok,
+                "runs_failed": r_fail,
+                "runs_skipped": r_skip,
+                "jobs_total": j_tot,
+                "jobs_succeeded": j_ok,
+                "jobs_failed": j_fail,
+                "jobs_cancelled": j_can,
+                "jobs_running": j_run,
+                "total": r_tot + j_tot,
+                "succeeded": r_ok + j_ok,
+                "failed": r_fail + j_fail,
+                "skipped": r_skip,
+                "cancelled": j_can,
+                "running": r_run + j_run,
+                "submissions": subs,
+                "submit_ok": sub_ok,
+            })
             q = questions.get(name)
             if q:
                 row["questions"] = q["questions"]
                 row["accuracy"] = q["accuracy"]
             platforms.append(row)
 
-        return {"bank": bank, "platforms": platforms}
+            summary["total"] += row["total"]
+            summary["succeeded"] += row["succeeded"]
+            summary["failed"] += row["failed"]
+            summary["skipped"] += row["skipped"]
+            summary["cancelled"] += row["cancelled"]
+            summary["running"] += row["running"]
+            summary["runs_total"] += r_tot
+            summary["jobs_total"] += j_tot
+            summary["submissions"] += subs
+            summary["submit_ok"] += sub_ok
+
+        return {
+            "bank": bank,
+            "jobs": job_overall,
+            "summary": summary,
+            "platforms": platforms,
+        }
 
     # -- 定时跑批 ---------------------------------------------------------
 
@@ -1448,13 +1608,17 @@ class ConsoleService:
             return {"events": list(self._events[-_clamp(limit, 1, EVENT_HISTORY):])}
 
     def jobs(
-        self, platform: str | None = None, *, viewer: Viewer | None = None
+        self,
+        platform: str | None = None,
+        *,
+        owner_id: int | None = None,
+        viewer: Viewer | None = None,
     ) -> dict[str, Any]:
         scope = self._check_platform(platform)
         viewer = viewer or Viewer()
+        owner = viewer.owner_filter(owner_id)
         with self._lock:
             items = [_jsonable(j) for j in reversed(self._jobs)]
-        owner = viewer.user_id if (viewer.authenticated and not viewer.is_superadmin) else None
         worker_items = self.job_supervisor.list_jobs(platform=scope, owner_id=owner, limit=JOB_HISTORY)
         seen_ids = {str(j.get("job_id") or "") for j in items}
         for wj in worker_items:
@@ -1462,8 +1626,8 @@ class ConsoleService:
                 items.append(wj)
         if scope:
             items = [j for j in items if j.get("platform") == scope]
-        if viewer.authenticated and not viewer.is_superadmin:
-            items = [j for j in items if j.get("owner_id") == viewer.user_id]
+        if owner is not None:
+            items = [j for j in items if j.get("owner_id") == owner]
         items.sort(key=lambda j: str(j.get("started_at") or ""), reverse=True)
         running_ids = [j["job_id"] for j in items if j.get("status") == "running"]
         return {
@@ -2643,6 +2807,132 @@ class ConsoleService:
         }
 
     @staticmethod
+    def _format_hms(seconds: int) -> str:
+        s = max(0, int(seconds))
+        h, rem = divmod(s, 3600)
+        m, sec = divmod(rem, 60)
+        return f"{h:02d}:{m:02d}:{sec:02d}"
+
+    @staticmethod
+    def _record_console_submission(
+        store: Any,
+        platform: str,
+        *,
+        assignment_id: str,
+        ok: bool,
+        score: float | None = None,
+        message: str = "",
+        raw: dict[str, Any] | None = None,
+        owner_id: int = 0,
+    ) -> None:
+        """统一控制台写操作提交留痕（失败不影响真实提交结果）。"""
+        if store is None or not assignment_id:
+            return
+        try:
+            store.record_submission(
+                platform,
+                SubmissionResult(
+                    assignment_id=str(assignment_id),
+                    ok=bool(ok),
+                    score=float(score) if isinstance(score, (int, float)) else None,
+                    message=str(message or "")[:2000],
+                    raw=dict(raw or {}),
+                ),
+                owner_id=int(owner_id or 0),
+            )
+        except Exception:  # noqa: BLE001 - 留痕失败绝不能把已提交变成异常
+            log.debug("记录控制台提交留痕失败: %s/%s", platform, assignment_id, exc_info=True)
+
+    @staticmethod
+    def _record_console_bank(
+        bank: Any,
+        platform: str,
+        answers: Sequence[Any],
+        *,
+        owner_id: int = 0,
+    ) -> None:
+        """控制台真提交成功后把已作答题目沉淀进题库（失败不影响提交结果）。"""
+        if bank is None or not answers:
+            return
+        for ans in answers:
+            question = getattr(ans, "question", None)
+            if question is None:
+                continue
+            try:
+                if hasattr(ans, "is_empty") and ans.is_empty():
+                    continue
+                bank.upsert(
+                    question,
+                    ans,
+                    correct=None,
+                    platform=platform,
+                    owner_id=int(owner_id or 0),
+                )
+            except Exception:  # noqa: BLE001
+                log.debug("控制台题库回填失败: %s", platform, exc_info=True)
+
+    def _persist_unipus_progress_from_summary(
+        self, account_id: int | None, summary: dict[str, Any]
+    ) -> None:
+        """把 U校园「一键统计」拿到的最新任务点与近实时时长同步写回账号进度快照。"""
+        if not account_id or not isinstance(summary, dict):
+            return
+        rows = summary.get("courses")
+        if not isinstance(rows, list):
+            return
+        points_done = 0
+        points_total = 0
+        total_study_seconds = 0
+        has_study_duration = False
+        course_rows: list[dict[str, Any]] = []
+        for r in rows:
+            if not isinstance(r, dict):
+                continue
+            c_done = int(r.get("finish_points") or 0)
+            c_tot = int(r.get("total_points") or 0)
+            points_done += c_done
+            points_total += c_tot
+            c_sec_raw = r.get("current_seconds")
+            c_sec = int(c_sec_raw) if isinstance(c_sec_raw, (int, float)) else None
+            c_dur = self._format_hms(c_sec) if c_sec is not None else ""
+            if c_sec is not None:
+                has_study_duration = True
+                total_study_seconds += c_sec
+            course_rows.append({
+                "id": str(r.get("course_id") or ""),
+                "name": str(r.get("name") or r.get("course_id") or ""),
+                "progress_pct": round(c_done / c_tot * 100) if c_tot > 0 else 0,
+                "progress_text": f"{c_done}/{c_tot}",
+                "done": c_done,
+                "total": c_tot,
+                "activated": r.get("activated"),
+                "study_duration": c_dur,
+                "study_seconds": c_sec,
+            })
+        payload = {
+            "ok": True,
+            "synced_at": str(summary.get("scanned_at") or _now()),
+            "error": "",
+            "course_count": len(course_rows),
+            "assignment_total": 0,
+            "assignment_done": 0,
+            "assignment_pending": 0,
+            "assignment_overdue": 0,
+            "points_done": points_done,
+            "points_total": points_total,
+            "points_label": "任务点",
+            "progress_pct": round(points_done / points_total * 100) if points_total > 0 else None,
+            "study_seconds": total_study_seconds if has_study_duration else None,
+            "courses": course_rows,
+        }
+        try:
+            self._with_accounts(
+                lambda st: st.save_progress(int(account_id), payload)
+            )
+        except Exception:  # noqa: BLE001
+            log.debug("回写 U校园账号进度快照失败: account=%s", account_id, exc_info=True)
+
+    @staticmethod
     def _parse_hms_seconds(text: Any) -> int | None:
         raw = str(text or "").strip()
         m = re.match(r"^(\d+):(\d{1,2}):(\d{1,2})$", raw)
@@ -2719,10 +3009,11 @@ class ConsoleService:
                 has_study_duration = False
 
                 # 1. U校园：课程本身带 finish_point_num / total_point_num，
-                #    再按班读一次 native_grade_ledger 就能拿到每本教材的必修学习时长。
+                #    同时读取成绩账本 + 近实时 studyRecord 并取较大值，与「一键统计」保持同口径。
                 if scope == "unipus":
                     points_label = "任务点"
                     dur_by_class_book: dict[str, dict[str, tuple[str, int]]] = {}
+                    sr_sec_by_cid: dict[str, int] = {}
                     seen_classes: set[str] = set()
                     for c in courses:
                         raw = c.raw if isinstance(c.raw, dict) else {}
@@ -2751,6 +3042,15 @@ class ConsoleService:
                                             bucket[bname] = (bdur, bsec)
                             except Exception:  # noqa: BLE001
                                 log.debug("读取 U校园成绩账本失败（跳过时长）", exc_info=True)
+
+                    if hasattr(adapter, "native_study_record"):
+                        for c in courses:
+                            try:
+                                sr = await adapter.native_study_record(c)
+                                if isinstance(sr, dict) and isinstance(sr.get("summary_seconds"), (int, float)):
+                                    sr_sec_by_cid[str(c.remote_id)] = int(round(float(sr["summary_seconds"])))
+                            except Exception:  # noqa: BLE001
+                                pass
 
                     for c in courses:
                         raw = c.raw if isinstance(c.raw, dict) else {}
@@ -2782,6 +3082,10 @@ class ConsoleService:
                                 if bname and book_title and (bname in book_title or book_title in bname):
                                     study_text, study_sec = pair
                                     break
+                        sr_sec = sr_sec_by_cid.get(str(c.remote_id))
+                        if sr_sec is not None and (study_sec is None or sr_sec > study_sec):
+                            study_sec = sr_sec
+                            study_text = self._format_hms(study_sec)
                         if study_sec is not None:
                             has_study_duration = True
                             total_study_seconds += study_sec
@@ -3710,7 +4014,12 @@ class ConsoleService:
                         cancel=lambda: self._cancelled(job_id),
                     )
                 )
-                self._chaoxing_finish(job_id, result, confirm=confirm)
+                self._chaoxing_finish(
+                    job_id, result, confirm=confirm,
+                    store=getattr(runtime, "store", None),
+                    owner_id=viewer.user_id if (viewer and viewer.authenticated) else 0,
+                    assignment_id=str(params.get("exam_id") or params.get("relation_id") or params.get("title") or course.remote_id),
+                )
             else:
                 result = asyncio.run(
                     adapter.automation.run_section_quiz(
@@ -3725,7 +4034,12 @@ class ConsoleService:
                         on_page=on_page,
                     )
                 )
-                self._chaoxing_finish(job_id, result, confirm=confirm)
+                self._chaoxing_finish(
+                    job_id, result, confirm=confirm,
+                    store=getattr(runtime, "store", None),
+                    owner_id=viewer.user_id if (viewer and viewer.authenticated) else 0,
+                    assignment_id=str(params.get("chapter") or course.remote_id),
+                )
             self._finish_batch_job(job_id, "done", summary=self._chaoxing_summary(job_id))
         except Exception as exc:  # noqa: BLE001 - 失败要落在任务里，而不是吞掉
             message = f"{type(exc).__name__}: {exc}"
@@ -3748,7 +4062,16 @@ class ConsoleService:
                     runtime.close()
             self._release_job_slot(job_id)
 
-    def _chaoxing_finish(self, job_id: str, result: dict[str, Any], *, confirm: bool) -> None:
+    def _chaoxing_finish(
+        self,
+        job_id: str,
+        result: dict[str, Any],
+        *,
+        confirm: bool,
+        store: Any = None,
+        owner_id: int = 0,
+        assignment_id: str = "",
+    ) -> None:
         """把作答结果写进 job：逐题信息、分数、是否交卷。"""
         items = result.get("items") or []
         self._job_update(
@@ -3760,6 +4083,17 @@ class ConsoleService:
             summary=result.get("summary", ""),
             submit_note=result.get("submit_note") or "",
         )
+        if confirm and store is not None:
+            self._record_console_submission(
+                store,
+                "chaoxing",
+                assignment_id=assignment_id or job_id,
+                ok=bool(result.get("submitted")),
+                score=result.get("score") if isinstance(result.get("score"), (int, float)) else None,
+                message=str(result.get("score_text") or result.get("submit_note") or result.get("summary") or ""),
+                raw={"submitted": bool(result.get("submitted")), "item_count": len(items)},
+                owner_id=owner_id,
+            )
         for item in items:
             mark = "ok" if item.get("answer") else "warn"
             self._job_log(
@@ -4615,7 +4949,7 @@ class ConsoleService:
             )
             result = asyncio.run(loop.run(rid=rid, topic=topic, initial_essay=essay))
 
-            # 落库每一轮
+            # 落库每一轮（同时把实际提交轮次记进 submissions，便于跨平台统计对齐）
             if runtime.store is not None:
                 owner = viewer.user_id if (viewer and viewer.authenticated) else 0
                 for rec in result.attempts:
@@ -4626,6 +4960,17 @@ class ConsoleService:
                         )
                     except Exception:  # noqa: BLE001
                         log.debug("记录尝试失败", exc_info=True)
+                    if int(getattr(rec, "attempt", 0) or 0) >= 1:
+                        self._record_console_submission(
+                            runtime.store,
+                            platform,
+                            assignment_id=f"{rid}#{rec.attempt}",
+                            ok=bool(rec.eid or rec.graded),
+                            score=rec.score,
+                            message=f"批改网第 {rec.attempt} 轮交稿（{rec.raw_state or '已提交'}）",
+                            raw={"rid": rid, "eid": rec.eid, "attempt": rec.attempt},
+                            owner_id=owner,
+                        )
 
             with self._lock:
                 job = self._jobs_by_id[job_id]
@@ -5130,6 +5475,16 @@ class ConsoleService:
                 else:
                     result = await adapter.native_submit(assignment_id)
                 result.setdefault("title", target.title)
+                self._record_console_submission(
+                    runtime.store,
+                    platform,
+                    assignment_id=assignment_id,
+                    ok=bool(result.get("ok", result.get("accepted", True))),
+                    score=result.get("score") if isinstance(result.get("score"), (int, float)) else None,
+                    message=str(result.get("message") or target.title or ""),
+                    raw={"code": result.get("code"), "score_pct": result.get("score_pct"), "server_finish": result.get("server_finish")},
+                    owner_id=owner_id,
+                )
                 if "kind" not in result:
                     result.update(_submit_result_envelope(result, assignment_id))
                 return result
@@ -5231,6 +5586,10 @@ class ConsoleService:
             if runtime.store is not None:
                 runtime.store.record_submission(
                     platform, result, owner_id=owner_id
+                )
+            if result.ok:
+                self._record_console_bank(
+                    getattr(runtime, "bank", None), platform, answers, owner_id=owner_id
                 )
             plan["submitted"] = True
             plan["ok"] = result.ok
@@ -5441,6 +5800,10 @@ class ConsoleService:
                     store.record_submission(PINCO, result, owner_id=owner_id)
                 except Exception:  # noqa: BLE001 - 留痕失败不该把「已提交」变成 500
                     log.warning("品课提交留痕失败：%s", assignment_id, exc_info=True)
+            if result.ok:
+                self._record_console_bank(
+                    getattr(runtime, "bank", None), PINCO, answers, owner_id=owner_id
+                )
             answered = sum(1 for answer in answers if not answer.is_empty())
             return {
                 "platform": PINCO,
@@ -6654,6 +7017,16 @@ class ConsoleService:
                             )
                         counts["submitted"] += 1
                         rate_limited = 0
+                        self._record_console_submission(
+                            getattr(runtime, "store", None),
+                            platform,
+                            assignment_id=str(group.get("assignment_id") or ""),
+                            ok=bool(result.get("ok", result.get("accepted", True))),
+                            score=result.get("score") if isinstance(result.get("score"), (int, float)) else None,
+                            message=f"刷课提交：{group.get('name') or ''}",
+                            raw={"code": result.get("code"), "score_pct": result.get("score_pct")},
+                            owner_id=owner_id,
+                        )
                         self._job_log(
                             job_id, "ok",
                             f"✓ 已提交 {group['name']}：code={result.get('code')!r}",
@@ -8026,6 +8399,9 @@ class ConsoleService:
                         include_exams=bool(matched_itest),
                     )
                 )
+                self._persist_unipus_progress_from_summary(
+                    acct_meta.get("account_id"), summary
+                )
                 return _jsonable({
                     "platform": scope,
                     **acct_meta,
@@ -8522,6 +8898,16 @@ class ConsoleService:
                             else:
                                 res = asyncio.run(adapter.native_submit(group["assignment_id"]))
                             counts["submitted"] += 1
+                            self._record_console_submission(
+                                getattr(runtime, "store", None),
+                                platform,
+                                assignment_id=str(group.get("assignment_id") or ""),
+                                ok=bool(res.get("ok", res.get("accepted", True))),
+                                score=res.get("score") if isinstance(res.get("score"), (int, float)) else None,
+                                message=f"一键全清：{crow.get('name') or ''} · {group.get('name') or ''}",
+                                raw={"code": res.get("code"), "score_pct": res.get("score_pct")},
+                                owner_id=owner_id,
+                            )
                             self._job_log(
                                 job_id, "ok",
                                 f"  ✓ 已提交 {group['name']}：code={res.get('code')!r}",
@@ -9137,6 +9523,9 @@ class ConsoleService:
                         confirm=confirm, skip_done=skip_done, interval=interval,
                         llm_subjective=llm_subjective,
                         subjective_placeholder=subjective_placeholder,
+                        store=getattr(runtime, "store", None),
+                        platform=platform,
+                        owner_id=owner_id,
                     )
                     if limit and processed >= limit:
                         break
@@ -9176,6 +9565,9 @@ class ConsoleService:
         interval: float,
         llm_subjective: bool = False,
         subjective_placeholder: str = "",
+        store: Any = None,
+        platform: str = "",
+        owner_id: int = 0,
     ) -> None:
         """处理一个任务组：读状态 → 干跑计划 →（确认后）真交。"""
         assignment_id = str(getattr(assignment, "remote_id", "") or "")
@@ -9286,6 +9678,16 @@ class ConsoleService:
             return
 
         self._bump(job_id, "submitted")
+        self._record_console_submission(
+            store,
+            platform or str(getattr(adapter, "name", "") or "unipus"),
+            assignment_id=assignment_id,
+            ok=bool(result.get("ok", result.get("accepted", True))),
+            score=result.get("score") if isinstance(result.get("score"), (int, float)) else None,
+            message=f"批量提交：{title}",
+            raw={"code": result.get("code"), "score_pct": result.get("score_pct"), "server_finish": result.get("server_finish")},
+            owner_id=owner_id,
+        )
         self._job_log(
             job_id, "ok",
             f"✓ 已提交 {title}：code={result.get('code')!r} "
@@ -9726,10 +10128,21 @@ def _blank_platform_row(name: str) -> dict[str, Any]:
     """
     return {
         "platform": name,
+        "runs_total": 0,
+        "runs_succeeded": 0,
+        "runs_failed": 0,
+        "runs_skipped": 0,
+        "jobs_total": 0,
+        "jobs_succeeded": 0,
+        "jobs_failed": 0,
+        "jobs_cancelled": 0,
+        "jobs_running": 0,
         "total": 0,
         "succeeded": 0,
         "failed": 0,
         "skipped": 0,
+        "cancelled": 0,
+        "running": 0,
         "submissions": 0,
         "submit_ok": 0,
         "questions": 0,

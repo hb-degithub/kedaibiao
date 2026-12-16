@@ -568,6 +568,80 @@ class TestStatistics(ServiceTestBase):
         self.assertEqual(rows[GOOD]["accuracy"], 1.0)
         self.assertEqual(rows[GOOD]["submissions"], 1)
 
+    def test_statistics_and_overview_sync_runs_jobs_and_submission_only_platforms(self) -> None:
+        from kedaibiao.bank.store import ProgressStore
+        from kedaibiao.core.models import RunRecord, RunStatus
+
+        store = ProgressStore(self.root / "api.db")
+        # 平台 GOOD 只有 1 条 skipped run，没有 submission
+        r1 = store.start_run(RunRecord(platform=GOOD, assignment_id="a1"), owner_id=1)
+        store.finish_run(r1, RunStatus.SKIPPED)
+        # 平台 NOSUBMIT 没有 run，但有 2 条 submission（1 成功 1 失败）
+        store.record_submission(NOSUBMIT, SubmissionResult(assignment_id="s1", ok=True), owner_id=1)
+        store.record_submission(NOSUBMIT, SubmissionResult(assignment_id="s2", ok=False), owner_id=1)
+        store.close()
+
+        # jobs 表写入 2 条控制台后台任务（done 与 succeeded 均应归为 succeeded）
+        # 以及 1 条 pipeline.run（已在 runs 表计数，不应双重计数）
+        jstore = self.service.job_supervisor.store
+        for jid, plat, jtype, final_status in (
+            ("job-u1", GOOD, "unipus.auto_complete_all", "done"),
+            ("job-i1", NOSUBMIT, "itest.auto", "succeeded"),
+            ("job-p1", GOOD, "pipeline.run", "succeeded"),
+        ):
+            jstore.create_job(
+                job_id=jid,
+                module_id=plat,
+                job_type=jtype,
+                module_generation=1,
+                module_version="v1",
+                platform=plat,
+                owner_id=1,
+                account_id=None,
+                slot_key=f"slot-{jid}",
+                title=jid,
+                entrypoint="dummy:fn",
+                meta={},
+            )
+            jstore.finish_job(jid, status=final_status)
+
+        ov = self.service.overview()
+        st = self.service.statistics()
+        act = ov["activity"]
+        summary = st["summary"]
+
+        # 工作台概览 activity 与跨平台统计 summary 必须完全一致
+        for key in ("total", "succeeded", "failed", "skipped", "cancelled", "running", "submissions", "submit_ok"):
+            self.assertEqual(act[key], summary[key], f"overview vs statistics 不一致: {key}")
+
+        # 1 条 run (skipped) + 2 条非 pipeline job (done + succeeded) = 3
+        self.assertEqual(act["total"], 3)
+        self.assertEqual(act["succeeded"], 2)
+        self.assertEqual(act["skipped"], 1)
+        self.assertEqual(act["failed"], 0)
+        self.assertEqual(act["submissions"], 2)
+        self.assertEqual(act["submit_ok"], 1)
+        self.assertEqual(
+            act["succeeded"] + act["failed"] + act["skipped"] + act["cancelled"] + act["running"],
+            act["total"],
+        )
+
+        rows = {r["platform"]: r for r in st["platforms"]}
+        # 无跑批记录的平台也必须完整保留提交数与后台任务数
+        self.assertEqual(rows[NOSUBMIT]["submissions"], 2)
+        self.assertEqual(rows[NOSUBMIT]["submit_ok"], 1)
+        self.assertEqual(rows[NOSUBMIT]["jobs_total"], 1)
+        self.assertEqual(rows[NOSUBMIT]["succeeded"], 1)
+        self.assertEqual(rows[GOOD]["runs_total"], 1)
+        self.assertEqual(rows[GOOD]["jobs_total"], 1)
+        self.assertEqual(rows[GOOD]["total"], 2)
+
+        # 超管按 owner_id 筛选 jobs 必须与其他统计接口一致
+        from kedaibiao.api.service import Viewer
+        super_viewer = Viewer(user_id=1, is_superadmin=True, username="admin")
+        self.assertEqual(len(self.service.jobs(owner_id=1, viewer=super_viewer)["jobs"]), 3)
+        self.assertEqual(len(self.service.jobs(owner_id=999, viewer=super_viewer)["jobs"]), 0)
+
 
 class TestSettingsView(ServiceTestBase):
     def test_shape_and_no_secrets(self) -> None:

@@ -408,6 +408,19 @@ class JobSupervisor:
     def active_counts_by_module(self) -> dict[str, dict[int, int]]:
         return self.store.active_counts_by_module()
 
+    def job_stats_rows(
+        self,
+        *,
+        platform: str | None = None,
+        owner_id: int | None = None,
+        exclude_pipeline: bool = True,
+    ) -> list[dict[str, Any]]:
+        return self.store.job_stats_rows(
+            platform=platform,
+            owner_id=owner_id,
+            exclude_pipeline=exclude_pipeline,
+        )
+
     def wait_for_idle(self, timeout: float = 15.0) -> bool:
         deadline = time.monotonic() + max(0.0, float(timeout))
         while time.monotonic() < deadline:

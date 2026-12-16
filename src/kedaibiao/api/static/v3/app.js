@@ -546,6 +546,56 @@ function stopAllBackgroundPolling() {
 
 let activeJobDrawerSync = null;
 
+let _lastLiveSyncAt = 0;
+let _liveSyncInFlight = null;
+
+async function syncLiveState({ force = false, rerenderCurrent = false } = {}) {
+  const now = Date.now();
+  if (!force && now - _lastLiveSyncAt < 1500) { return; }
+  if (_liveSyncInFlight) { return _liveSyncInFlight; }
+  _lastLiveSyncAt = now;
+  const startSeq = state.seq;
+  _liveSyncInFlight = (async () => {
+    try {
+      const [ovRes, jobRes, acctRes] = await Promise.all([
+        client.get('/api/overview').catch(() => null),
+        client.get('/api/jobs').catch(() => null),
+        client.get('/api/accounts').catch(() => null),
+      ]);
+      if (ovRes) { state.overview = ovRes; }
+      if (jobRes && Array.isArray(jobRes.jobs)) { state.jobs = jobRes.jobs; }
+      if (acctRes && Array.isArray(acctRes.accounts)) { state.accounts = acctRes.accounts; }
+      renderShell();
+      if (rerenderCurrent && state.seq === startSeq) {
+        const view = state.route.view;
+        if (view === 'hub') {
+          paintHubView($('main-content'));
+        } else if (view === 'accounts') {
+          renderAccountsView($('main-content'));
+        } else if (view === 'jobs' || view === 'bank') {
+          renderCurrentView();
+        }
+      } else if (state.seq === startSeq && state.route.view === 'hub') {
+        paintHubView($('main-content'));
+      } else if (state.seq === startSeq && state.route.view === 'jobs' && state.route.tab === 'active') {
+        refreshActiveJobsListDom();
+      }
+      if (state.jobs.some((j) => j.status === 'running')) { startJobPolling(); }
+    } finally {
+      _liveSyncInFlight = null;
+    }
+  })();
+  return _liveSyncInFlight;
+}
+
+function formatActivitySub(act) {
+  const parts = [`成功 ${act.succeeded ?? 0}`, `失败 ${act.failed ?? 0}`];
+  if (act.skipped) { parts.push(`跳过 ${act.skipped}`); }
+  if (act.cancelled) { parts.push(`取消 ${act.cancelled}`); }
+  if (act.submissions) { parts.push(`提交 ${act.submissions}`); }
+  return parts.join(' · ');
+}
+
 function startJobPolling() {
   if (state.pollTimer) { return; }
   state.pollTimer = setInterval(async () => {
@@ -556,12 +606,14 @@ function startJobPolling() {
       return;
     }
     let anyFinished = false;
+    const finishedPlatforms = new Set();
     for (const r of running) {
       try {
         const fresh = await client.getJob(r.job_id);
         Object.assign(r, fresh);
         if (fresh.status !== 'running') {
           anyFinished = true;
+          if (r.platform) { finishedPlatforms.add(r.platform); }
           const tone = isJobSuccess(fresh.status) ? 'ok' : (isJobStopped(fresh.status) ? 'warn' : 'danger');
           toast(`${r.title || r.job_id}：${fresh.summary || jobStatusText(fresh.status)}`, tone);
         }
@@ -569,7 +621,11 @@ function startJobPolling() {
     }
     // 轮询期间只做局部更新（底部任务条、日志抽屉、任务列表容器、多账号卡片运行条），绝不重建顶栏下拉框或整页 DOM
     renderJobDock();
-    if (anyFinished) { renderShell(); }
+    if (anyFinished) {
+      for (const pf of finishedPlatforms) { client.clearCache(pf); }
+      renderShell();
+      syncLiveState({ force: true, rerenderCurrent: true });
+    }
     if (activeJobDrawerSync) { activeJobDrawerSync(); }
     refreshActiveJobsListDom();
     refreshAccountRunningHostsDom();
@@ -792,6 +848,12 @@ function openJobLogDrawer(job) {
 /* ================================================================ 视图 1：工作台 (Hub) */
 
 function renderHubView(root) {
+  paintHubView(root);
+  syncLiveState();
+}
+
+function paintHubView(root) {
+  if (!root) { return; }
   clear(root);
 
   const head = el('div', 'page-header');
@@ -816,14 +878,14 @@ function renderHubView(root) {
   const expiredCount = state.accounts.filter((a) => a.is_active && a.last_login_ok === false).length;
   const runningCount = state.jobs.filter((j) => j.status === 'running').length;
   const bank = state.overview?.bank || {};
-  const runs = state.overview?.runs || {};
+  const act = state.overview?.activity || state.overview?.runs || {};
 
   const kpis = el('div', 'kpi-grid');
   [
     { label: '已就绪平台', val: `${activeCount} / ${state.platforms.length}`, sub: expiredCount ? `${expiredCount} 个会话已过期` : '账号状态良好' },
     { label: '进行中任务', val: String(runningCount), sub: runningCount > 1 ? '多账号并发运行中，底部可一键切换' : (runningCount ? '底部任务条可随时查看' : '当前空闲') },
     { label: '题库沉淀', val: String(bank.total ?? '—'), sub: bank.accuracy != null ? `判分准确率 ${(bank.accuracy * 100).toFixed(1)}%` : '每次作答自动入库' },
-    { label: '累计执行', val: String(runs.total ?? '—'), sub: `成功 ${runs.succeeded ?? 0} · 失败 ${runs.failed ?? 0}` },
+    { label: '累计执行', val: String(act.total ?? '—'), sub: formatActivitySub(act) },
   ].forEach((k) => {
     const c = el('div', 'kpi-card');
     append(c, el('span', 'kpi-label', k.label), el('span', 'kpi-value mono', k.val), el('span', 'kpi-sub', k.sub));
@@ -1983,10 +2045,11 @@ async function renderJobsView(root, seq) {
       { flush: true },
     ));
     refreshActiveJobsListDom();
+    syncLiveState();
     return;
   }
 
-  const host = el('div', '');
+  const host = el('div', 'stack-md');
   host.appendChild(card(null, skeleton(4)));
   root.appendChild(host);
 
@@ -2001,7 +2064,12 @@ async function renderJobsView(root, seq) {
       for (const r of runs) {
         const row = el('div', 'list-row');
         const ok = r.status === 'succeeded' || r.status === 'ok';
-        row.appendChild(statusDot(ok ? 'ok' : 'danger'));
+        const skipped = r.status === 'skipped';
+        const running = r.status === 'running';
+        const dotTone = ok ? 'ok' : (skipped ? 'warn' : (running ? 'pulse' : 'danger'));
+        const badgeTone = ok ? 'ok' : (skipped ? 'warn' : (running ? 'accent' : 'danger'));
+        const badgeText = ok ? '成功' : (skipped ? '跳过' : (running ? '运行中' : (r.status === 'failed' ? '失败' : r.status)));
+        row.appendChild(statusDot(dotTone));
         const main = el('div', 'list-main');
         const tl = el('div', 'list-title-line');
         tl.appendChild(el('span', 'list-title', r.assignment_id || `#${r.id}`));
@@ -2012,7 +2080,7 @@ async function renderJobsView(root, seq) {
         if (r.attempts) { meta.appendChild(el('span', '', `尝试 ${r.attempts} 次`)); }
         if (r.error || r.note) { meta.appendChild(el('span', '', r.error || r.note)); }
         append(main, tl, meta);
-        append(row, main, el('div', 'list-side', pill(ok ? '成功' : r.status, ok ? 'ok' : 'danger')));
+        append(row, main, el('div', 'list-side', pill(badgeText, badgeTone)));
         list.appendChild(row);
       }
       host.appendChild(card(`运行记录 (${runs.length})`, list, { flush: true }));
@@ -2042,6 +2110,26 @@ async function renderJobsView(root, seq) {
       const res = await client.getStatistics();
       if (seq !== state.seq) { return; }
       clear(host);
+      if (res?.summary && state.overview) {
+        state.overview.activity = res.summary;
+        if (res.bank) { state.overview.bank = res.bank; }
+        renderShell();
+      }
+      const sum = res?.summary || null;
+      if (sum) {
+        const kpis = el('div', 'kpi-grid');
+        [
+          { label: '累计执行', val: String(sum.total ?? 0), sub: `后台任务 ${sum.jobs_total ?? 0} · 跑批 ${sum.runs_total ?? 0}` },
+          { label: '成功 / 失败', val: `${sum.succeeded ?? 0} / ${sum.failed ?? 0}`, sub: `跳过 ${sum.skipped ?? 0} · 取消 ${sum.cancelled ?? 0}` },
+          { label: '累计提交', val: String(sum.submissions ?? 0), sub: `成功提交 ${sum.submit_ok ?? 0}` },
+          { label: '题库沉淀', val: String(sum.questions ?? res?.bank?.total ?? 0), sub: res?.bank?.accuracy != null ? `判分准确率 ${(res.bank.accuracy * 100).toFixed(1)}%` : '每次作答自动入库' },
+        ].forEach((k) => {
+          const c = el('div', 'kpi-card');
+          append(c, el('span', 'kpi-label', k.label), el('span', 'kpi-value mono', k.val), el('span', 'kpi-sub', k.sub));
+          kpis.appendChild(c);
+        });
+        host.appendChild(kpis);
+      }
       const rows = Array.isArray(res?.platforms) ? res.platforms
         : (Array.isArray(res?.by_platform) ? res.by_platform : []);
       if (!rows.length) {
@@ -2049,16 +2137,22 @@ async function renderJobsView(root, seq) {
       } else {
         host.appendChild(card('跨平台运行统计', renderTable([
           { key: 'platform', label: '平台' },
+          { key: 'jobs_total', label: '后台任务', mono: true },
+          { key: 'runs_total', label: '跑批记录', mono: true },
           { key: 'total', label: '总执行', mono: true },
           { key: 'succeeded', label: '成功', mono: true },
           { key: 'failed', label: '失败', mono: true },
+          { key: 'skipped_cancelled', label: '跳过/取消', mono: true },
           { key: 'submissions', label: '提交数', mono: true },
           { key: 'questions', label: '题库数', mono: true },
           { key: 'accuracy', label: '准确率', mono: true },
         ], rows.map((r) => ({
           ...r,
           platform: platformLabel(r.platform),
+          jobs_total: r.jobs_total ?? 0,
+          runs_total: r.runs_total ?? 0,
           total: r.total ?? r.runs ?? 0,
+          skipped_cancelled: (r.skipped ?? 0) + (r.cancelled ?? 0),
           questions: r.questions ?? r.bank_total ?? 0,
           accuracy: r.accuracy != null ? `${(Number(r.accuracy) * 100).toFixed(1)}%` : '—',
         }))), { flush: true }));
@@ -2103,6 +2197,10 @@ async function renderBankView(root, seq) {
   try {
     const b = await client.getBank(state.filters.bankPlatform || '');
     if (seq !== state.seq) { return; }
+    if (!state.filters.bankPlatform && state.overview) {
+      state.overview.bank = b;
+      renderShell();
+    }
     clear(host);
 
     const kpis = el('div', 'kpi-grid');

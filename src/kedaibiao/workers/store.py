@@ -374,5 +374,29 @@ class JobStore(SqliteStore):
             counts.setdefault(mid, {})[gen] = int(row["cnt"])
         return counts
 
+    def job_stats_rows(
+        self,
+        *,
+        platform: str | None = None,
+        owner_id: int | None = None,
+        exclude_pipeline: bool = True,
+    ) -> list[dict[str, Any]]:
+        """返回用于统计汇总的最小任务字段（job_id / platform / job_type / status / owner_id）。"""
+        clauses: list[str] = []
+        args: list[Any] = []
+        if platform:
+            clauses.append("platform=?")
+            args.append(platform)
+        if owner_id is not None:
+            clauses.append("owner_id=?")
+            args.append(int(owner_id))
+        if exclude_pipeline:
+            clauses.append("job_type != 'pipeline.run'")
+        where = f"WHERE {' AND '.join(clauses)}" if clauses else ""
+        return self.fetchall(
+            f"SELECT job_id, platform, job_type, status, owner_id FROM jobs {where}",
+            args,
+        )
+
 
 __all__ = ["JobBusyError", "JobStore", "MAX_CONCURRENT_JOBS"]

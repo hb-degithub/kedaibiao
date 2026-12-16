@@ -626,14 +626,19 @@ class ProgressStore(SqliteStore):
         return counts
 
     def platform_stats(self, *, owner_id: int | None = ANY_OWNER) -> list[dict[str, Any]]:
-        """各平台的成败对比，供「统计」页用。"""
+        """各平台的成败与提交对比，供「统计」页用。
+
+        取 runs 与 submissions 两个表的平台并集：避免只走控制台直交（如东软/品课/U校园）
+        而没有跑批记录的平台在统计页丢失提交数。
+        """
         where, args = _filters(owner_id)
         runs = self.fetchall(
             f"""SELECT platform,
                        COUNT(*) AS total,
                        SUM(CASE WHEN status='succeeded' THEN 1 ELSE 0 END) AS succeeded,
                        SUM(CASE WHEN status='failed'    THEN 1 ELSE 0 END) AS failed,
-                       SUM(CASE WHEN status='skipped'   THEN 1 ELSE 0 END) AS skipped
+                       SUM(CASE WHEN status='skipped'   THEN 1 ELSE 0 END) AS skipped,
+                       SUM(CASE WHEN status='running'   THEN 1 ELSE 0 END) AS running
                 FROM runs{where} GROUP BY platform ORDER BY total DESC""",
             args,
         )
@@ -645,19 +650,54 @@ class ProgressStore(SqliteStore):
             sub_args,
         )
         sub_map = {
-            r["platform"]: {"submissions": r["total"], "submit_ok": r["ok"]} for r in subs
+            r["platform"]: {"submissions": r["total"] or 0, "submit_ok": r["ok"] or 0}
+            for r in subs
         }
-        return [
-            {
-                "platform": r["platform"],
-                "total": r["total"],
+        run_map = {
+            r["platform"]: {
+                "total": r["total"] or 0,
                 "succeeded": r["succeeded"] or 0,
                 "failed": r["failed"] or 0,
                 "skipped": r["skipped"] or 0,
-                **sub_map.get(r["platform"], {"submissions": 0, "submit_ok": 0}),
+                "running": r["running"] or 0,
             }
             for r in runs
+        }
+        order = list(run_map.keys())
+        for plat in sub_map:
+            if plat not in run_map:
+                order.append(plat)
+        return [
+            {
+                "platform": plat,
+                **run_map.get(
+                    plat,
+                    {"total": 0, "succeeded": 0, "failed": 0, "skipped": 0, "running": 0},
+                ),
+                **sub_map.get(plat, {"submissions": 0, "submit_ok": 0}),
+            }
+            for plat in order
         ]
+
+    def submission_counts(
+        self, *, platform: str | None = None, owner_id: int | None = ANY_OWNER
+    ) -> dict[str, int]:
+        """提交记录汇总，供概览与统计页对齐口径。"""
+        where, args = _filters(owner_id, platform)
+        row = self.fetchone(
+            f"""SELECT COUNT(*) AS total,
+                       SUM(CASE WHEN ok=1 THEN 1 ELSE 0 END) AS ok,
+                       SUM(CASE WHEN ok=0 THEN 1 ELSE 0 END) AS failed
+                FROM submissions{where}""",
+            args,
+        )
+        if row is None:
+            return {"total": 0, "ok": 0, "failed": 0}
+        return {
+            "total": int(row["total"] or 0),
+            "ok": int(row["ok"] or 0),
+            "failed": int(row["failed"] or 0),
+        }
 
     def recent_submissions(
         self, limit: int = 50, *, platform: str | None = None,

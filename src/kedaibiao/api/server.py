@@ -439,7 +439,7 @@ class ConsoleHandler(BaseHTTPRequestHandler):
         if path == "/api/events":
             return self._json(200, svc.events(self._int_param("limit", 100)))
         if path == "/api/jobs":
-            return self._json(200, svc.jobs(scope, viewer=viewer))
+            return self._json(200, svc.jobs(scope, owner_id=self._owner_param(), viewer=viewer))
         if path.startswith("/api/essays/jobs/"):
             return self._json(200, svc.grade_job(path[len("/api/essays/jobs/") :]))
         if path.startswith("/api/jobs/"):
