@@ -263,6 +263,11 @@ export class ConsoleClient {
   chaoxingPointer(payload) { return this.post('/api/platforms/chaoxing/pointer', payload); }
   markJobHuman(jobId) { return this.post(`/api/jobs/${encodeURIComponent(jobId)}/human`, {}); }
 
+  wjxInspect(payload) { return this.post('/api/wjx/inspect', payload); }
+  wjxPlan(payload) { return this.post('/api/wjx/plan', payload); }
+  wjxStartJob(payload) { return this.post('/api/wjx/jobs', payload); }
+  wjxPointer(payload) { return this.post('/api/wjx/pointer', payload); }
+
   startItestAuto(examId, accountId = null) {
     const body = { exam_id: examId };
     if (accountId != null) { body.account_id = accountId; }

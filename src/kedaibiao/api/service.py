@@ -4374,6 +4374,231 @@ class ConsoleService:
                 return False
         return False
 
+    # -- 问卷星（wjx）：读取题目结构 / 多题型作答 / 人工接管填表 ---------
+
+    def wjx_inspect(
+        self,
+        url: str,
+        *,
+        cookie: str = "",
+        prefer_browser: bool = False,
+    ) -> dict[str, Any]:
+        """读取问卷星链接的完整题目结构（只读，绝不提交）。"""
+        from kedaibiao.platforms.wjx.parser import WjxUrlError  # noqa: PLC0415
+        from kedaibiao.platforms.wjx.runner import load_survey  # noqa: PLC0415
+
+        try:
+            survey = _run_coro_sync(
+                load_survey(url, cookie_header=cookie, prefer_browser=prefer_browser)
+            )
+        except WjxUrlError as exc:
+            raise ConsoleError(str(exc), kind="bad_request", status=400) from exc
+        except Exception as exc:  # noqa: BLE001
+            log.exception("读取问卷星题目失败")
+            raise ConsoleError(
+                f"读取问卷星失败：{type(exc).__name__}: {exc}",
+                kind=PLATFORM_ERROR,
+                status=502,
+            ) from exc
+        return _jsonable(survey.to_dict())
+
+    def wjx_plan(
+        self,
+        survey_payload: dict[str, Any],
+        *,
+        mode: str = "survey",
+        instruction: str = "",
+    ) -> dict[str, Any]:
+        """按题型为问卷星生成作答计划；无法完成的题目全部标记 needs_human 交给用户。"""
+        from kedaibiao.platforms.wjx.parser import WjxSurvey  # noqa: PLC0415
+        from kedaibiao.platforms.wjx.solver import plan_answers  # noqa: PLC0415
+        from kedaibiao.tasks.llm import LLMAnswerer, LLMConfig  # noqa: PLC0415
+
+        if not isinstance(survey_payload, dict) or not survey_payload.get("questions"):
+            raise ConsoleError("缺少已解析的问卷题目结构（请先读取题目）", kind="bad_request", status=400)
+        survey = WjxSurvey.from_dict(survey_payload)
+        cfg = LLMConfig.from_env(self._llm_environ())
+        llm = LLMAnswerer(cfg) if cfg.enabled else None
+        try:
+            plan = _run_coro_sync(
+                plan_answers(
+                    survey,
+                    llm=llm,
+                    instruction=instruction,
+                    mode=mode,
+                )
+            )
+        except Exception as exc:  # noqa: BLE001
+            log.exception("生成问卷星作答计划失败")
+            raise ConsoleError(
+                f"生成问卷作答计划失败：{type(exc).__name__}: {exc}",
+                kind=PLATFORM_ERROR,
+                status=502,
+            ) from exc
+        return _jsonable(plan.to_dict())
+
+    def start_wjx_job(
+        self,
+        payload: dict[str, Any],
+        *,
+        viewer: Viewer | None = None,
+    ) -> dict[str, Any]:
+        """启动问卷星填表任务（默认干跑；遇人工题或智能验证暂停交由用户接管）。"""
+        from kedaibiao.platforms.wjx.parser import WjxSurvey, WjxUrlError, validate_wjx_url  # noqa: PLC0415
+        from kedaibiao.platforms.wjx.solver import merge_human_answers  # noqa: PLC0415
+
+        raw_survey = payload.get("survey")
+        if not isinstance(raw_survey, dict) or not raw_survey.get("questions"):
+            raise ConsoleError("缺少问卷结构 survey（请先读取题目结构）", kind="bad_request", status=400)
+        try:
+            clean_url = validate_wjx_url(str(payload.get("url") or raw_survey.get("url") or ""))
+        except WjxUrlError as exc:
+            raise ConsoleError(str(exc), kind="bad_request", status=400) from exc
+
+        survey = WjxSurvey.from_dict({**raw_survey, "url": clean_url})
+        answers = payload.get("answers") if isinstance(payload.get("answers"), dict) else {}
+        others = payload.get("other_texts") if isinstance(payload.get("other_texts"), dict) else {}
+        confirm = _truthy(payload.get("confirm"))
+        cookie = str(payload.get("cookie") or "").strip()
+
+        plan = merge_human_answers(
+            survey,
+            answers,
+            other_by_qid={str(k): str(v) for k, v in others.items()},
+        )
+        if confirm and plan.required_missing_count > 0:
+            missing_nums = "、".join(
+                f"第{it.topic}题"
+                for it in plan.items
+                if it.required and it.needs_human and not it.page_manual
+            )
+            raise ConsoleError(
+                f"还有 {plan.required_missing_count} 道必填题未填写（{missing_nums}），请补齐后再提交。",
+                kind="bad_request",
+                status=400,
+            )
+
+        job_id = uuid.uuid4().hex[:12]
+        owner_id = viewer.user_id if (viewer and viewer.authenticated) else 0
+        job: dict[str, Any] = {
+            "job_id": job_id,
+            "kind": "wjx-fill",
+            "platform": "wjx",
+            "title": f"问卷星 · {(survey.title or '问卷')[:28]}（{'提交' if confirm else '干跑'}）",
+            "status": "running",
+            "started_at": _now(),
+            "finished_at": None,
+            "logs": [],
+            "has_live": False,
+            "human": "",
+            "submitted": False,
+            "score_text": "",
+            "manual": [],
+            "failed": [],
+            "summary": "正在打开问卷页面…",
+            "error": "",
+            "owner_id": owner_id,
+        }
+        with self._lock:
+            self._jobs.insert(0, job)
+            self._jobs_by_id[job_id] = job
+            self._jobs = self._jobs[:50]
+
+        thread = threading.Thread(
+            target=self._run_wjx_job,
+            args=(job_id, survey, plan, confirm, cookie),
+            name=f"wjx-{job_id}",
+            daemon=True,
+        )
+        thread.start()
+        return _jsonable(job)
+
+    def _run_wjx_job(
+        self,
+        job_id: str,
+        survey: Any,
+        plan: Any,
+        confirm: bool,
+        cookie: str,
+    ) -> None:
+        from kedaibiao.platforms.wjx.runner import run_fill_session  # noqa: PLC0415
+
+        loop: asyncio.AbstractEventLoop | None = None
+        live_task: asyncio.Task[Any] | None = None
+
+        def emit(level: str, message: str) -> None:
+            self._job_log(job_id, level, message)
+
+        def on_page(page: Any) -> None:
+            nonlocal live_task
+            if loop is None:
+                return
+            info = self._chaoxing_live.setdefault(
+                job_id, {"page": page, "loop": loop, "frame": None, "at": 0.0}
+            )
+            info["page"] = page
+            info["loop"] = loop
+            self._job_update(job_id, has_live=True)
+            if live_task is None or live_task.done():
+                live_task = loop.create_task(self._chaoxing_live_loop(job_id, page))
+
+        async def human_gate(kind: str, message: str) -> bool:
+            return await self._chaoxing_wait_human(job_id, kind, message)
+
+        async def runner() -> dict[str, Any]:
+            nonlocal loop
+            loop = asyncio.get_running_loop()
+            try:
+                return await run_fill_session(
+                    survey,
+                    plan,
+                    confirm=confirm,
+                    cookie_header=cookie,
+                    emit=emit,
+                    human_gate=human_gate,
+                    on_page=on_page,
+                    cancel=lambda: self._cancelled(job_id),
+                )
+            finally:
+                if live_task is not None:
+                    live_task.cancel()
+                    with contextlib.suppress(BaseException):
+                        await live_task
+                self._chaoxing_live.pop(job_id, None)
+                self._job_update(job_id, has_live=False, human="")
+
+        try:
+            result = asyncio.run(runner())
+            status = (
+                "cancelled"
+                if self._cancelled(job_id)
+                else ("succeeded" if result.get("ok") else "failed")
+            )
+            self._job_update(
+                job_id,
+                status=status,
+                finished_at=_now(),
+                submitted=bool(result.get("submitted")),
+                score_text=str(result.get("score_text") or ""),
+                manual=result.get("manual") or [],
+                failed=result.get("failed") or [],
+                summary=str(result.get("summary") or ""),
+                error="" if status == "succeeded" else str(result.get("summary") or ""),
+            )
+        except Exception as exc:  # noqa: BLE001
+            log.exception("问卷星填表任务失败: %s", job_id)
+            err = f"{type(exc).__name__}: {exc}"
+            self._job_log(job_id, "error", f"执行失败：{err}")
+            self._job_update(
+                job_id,
+                status="failed",
+                finished_at=_now(),
+                summary=err,
+                error=err,
+            )
+        finally:
+            self._cancel_requested.discard(job_id)
+
     def _chaoxing_summary(self, job_id: str) -> str:
         with self._lock:
             job = self._jobs_by_id.get(job_id)

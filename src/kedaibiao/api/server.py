@@ -355,7 +355,7 @@ class ConsoleHandler(BaseHTTPRequestHandler):
                 return self._json(200, {"ok": False, "error": "当前页面没有滑块验证码"})
             return self._json(200, {"ok": True, **info})
 
-        if path == "/api/platforms/chaoxing/live":
+        if path in ("/api/platforms/chaoxing/live", "/api/wjx/live"):
             query = parse_qs(urlparse(self.path).query)
             job_id = (query.get("job") or [""])[0]
             frame = svc.chaoxing_live(job_id) if job_id else None
@@ -739,7 +739,7 @@ class ConsoleHandler(BaseHTTPRequestHandler):
                 return self._error(404, f"没有这个路由: {path}", "not_found")
             return self._json(200, self.service.cancel_job(job_id))
 
-        if path == "/api/platforms/chaoxing/pointer":
+        if path in ("/api/platforms/chaoxing/pointer", "/api/wjx/pointer"):
             payload = self._body_json()
             if not isinstance(payload, dict):
                 raise ConsoleError("请求体必须是 JSON 对象", kind="bad_request", status=400)
@@ -749,6 +749,31 @@ class ConsoleHandler(BaseHTTPRequestHandler):
                 float(payload.get("nx") or 0.0),
                 float(payload.get("ny") or 0.0),
             ))
+
+        # -- 问卷星（wjx）：读取题目结构 / AI 多题型作答 / 人工接管填表 --
+        if path == "/api/wjx/inspect":
+            payload = self._body_json()
+            if not isinstance(payload, dict):
+                raise ConsoleError("请求体必须是 JSON 对象", kind="bad_request", status=400)
+            return self._json(200, self.service.wjx_inspect(
+                str(payload.get("url") or ""),
+                cookie=str(payload.get("cookie") or ""),
+                prefer_browser=bool(payload.get("prefer_browser")),
+            ))
+        if path == "/api/wjx/plan":
+            payload = self._body_json()
+            if not isinstance(payload, dict):
+                raise ConsoleError("请求体必须是 JSON 对象", kind="bad_request", status=400)
+            return self._json(200, self.service.wjx_plan(
+                payload.get("survey") if isinstance(payload.get("survey"), dict) else {},
+                mode=str(payload.get("mode") or "survey"),
+                instruction=str(payload.get("instruction") or ""),
+            ))
+        if path == "/api/wjx/jobs":
+            payload = self._body_json()
+            if not isinstance(payload, dict):
+                raise ConsoleError("请求体必须是 JSON 对象", kind="bad_request", status=400)
+            return self._json(202, self.service.start_wjx_job(payload, viewer=viewer))
 
         if path.startswith("/api/jobs/") and path.endswith("/human"):
             job_id = path[len("/api/jobs/") : -len("/human")].strip("/")

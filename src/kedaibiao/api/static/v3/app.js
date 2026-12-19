@@ -8,7 +8,7 @@
  *   5. 账号与设置 (settings) —— 平台账号（智能向导）| 大模型配置 | 系统与定时任务 | 用户管理(超管)
  */
 
-import { ConsoleClient } from './api.js?v=26';
+import { ConsoleClient } from './api.js?v=27';
 import {
   $, el, clear, append, btn, safeActionBtn, pill, statusDot,
   progressBar, widthClass, renderBars, card, emptyState, skeleton, field,
@@ -315,7 +315,7 @@ function parseHash() {
   if (parts[0] === 'jobs') {
     return { view: 'jobs', platform: null, tab: parts[1] || 'active', courseFilter: '' };
   }
-  if (parts[0] === 'bank' || parts[0] === 'hub' || parts[0] === 'accounts') {
+  if (parts[0] === 'bank' || parts[0] === 'hub' || parts[0] === 'accounts' || parts[0] === 'wjx') {
     return { view: parts[0], platform: null, tab: '', courseFilter: '' };
   }
   return { view: 'hub', platform: null, tab: '', courseFilter: '' };
@@ -394,9 +394,25 @@ function renderShell() {
     pNav.appendChild(item);
   }
 
+  // 平台列表下方附加「问卷星」独立工具入口（免账号、按链接解析并支持人工接管）
+  const wjxRunning = runningJobsOfPlatform('wjx');
+  const wjxActive = state.route.view === 'wjx';
+  const wjxItem = el('button', `plat-nav-item ${wjxActive ? 'active' : ''}`);
+  wjxItem.type = 'button';
+  append(
+    wjxItem,
+    statusDot(wjxRunning.length ? 'pulse' : 'ok'),
+    el('span', 'truncate', '问卷星'),
+  );
+  if (wjxRunning.length) {
+    wjxItem.appendChild(el('span', 'plat-nav-running', `${wjxRunning.length} 运行中`));
+  }
+  wjxItem.addEventListener('click', () => navigate('wjx'));
+  pNav.appendChild(wjxItem);
+
   const bc = $('topbar-breadcrumb');
   clear(bc);
-  const titleMap = { hub: '工作台', accounts: '多账号管理', jobs: '任务与记录', bank: '题库', settings: '设置' };
+  const titleMap = { hub: '工作台', accounts: '多账号管理', jobs: '任务与记录', bank: '题库', settings: '设置', wjx: '问卷星' };
   if (state.route.view === 'platform') {
     const tabMap = { assignments: '待办与作业', courses: '课程与刷课', attendance: '考勤签到' };
     append(
@@ -3091,6 +3107,13 @@ function renderCurrentView() {
     renderJobsView(root, seq);
   } else if (state.route.view === 'bank') {
     renderBankView(root, seq);
+  } else if (state.route.view === 'wjx') {
+    import('./workspaces/wjx.js?v=1').then((mod) => {
+      if (state.seq !== seq) { return; }
+      mod.renderWjxView(root, { client, trackJob });
+    }).catch((e) => {
+      toast((e && e.message) || '加载问卷星工作区失败', 'danger');
+    });
   } else if (state.route.view === 'settings') {
     renderSettingsView(root, seq);
   }
@@ -3122,6 +3145,7 @@ function renderPaletteItems(query) {
     { label: '账号管理 / 绑定新账号', tag: '设置', run: () => navigate('settings', { tab: 'accounts' }) },
     { label: '大模型 (LLM) 配置', tag: '设置', run: () => navigate('settings', { tab: 'llm' }) },
     { label: '模块热插拔与热重载管理', tag: '设置', run: () => navigate('settings', { tab: 'modules' }) },
+    { label: '问卷星 · 读取题目 / 多题型作答 / 人工接管', tag: 'wjx', run: () => navigate('wjx') },
     ...state.platforms.flatMap((p) => [
       { label: `${p.display_name || p.name} · 待办与作业`, tag: p.name, run: () => navigate('platform', { platform: p.name, tab: 'assignments' }) },
       { label: `${p.display_name || p.name} · 课程与刷课`, tag: p.name, run: () => navigate('platform', { platform: p.name, tab: 'courses' }) },
