@@ -202,37 +202,90 @@ def _itest_fill_blocking(
         return result
 
 
-async def _itest_exams(adapter: Any, params: dict[str, Any]) -> dict[str, Any]:
-    """考试列表（比通用 assignments 多带起止/时长/考试码）。"""
-    name = getattr(adapter, "name", "itest")
-    exams = await adapter.client().list_exams()
-    rows = [
+def _itest_exam_rows(exams: list[Any]) -> list[dict[str, Any]]:
+    return [
         {
             "exam_id": e.exam_id,
             "title": e.title or "—",
-            "status": "已交卷" if e.finished else "未完成",
+            "status": e.status_text or ("已交卷" if e.finished else "未完成"),
+            "score": e.score_text or e.score_note or "—",
+            "submitted_at": e.submitted_at or "—",
             "start": e.start_at or "—",
             "end": e.end_at or "—",
             "duration": e.duration or "—",
         }
         for e in exams
     ]
+
+
+async def _itest_exams(adapter: Any, params: dict[str, Any]) -> dict[str, Any]:
+    """考试列表（含待完成与历史已完成，带成绩与交卷时间）。"""
+    name = getattr(adapter, "name", "itest")
+    scope = str(params.get("scope") or "all").strip().lower()
+    history_arg: bool | None
+    if scope in ("todo", "pending", "0", "false"):
+        history_arg = False
+        scope_label = "待完成"
+    elif scope in ("history", "done", "1", "true"):
+        history_arg = True
+        scope_label = "历史已完成"
+    else:
+        history_arg = None
+        scope_label = "全部"
+    client = adapter.client()
+    try:
+        exams = await client.list_exams(history=history_arg)
+    except TypeError:  # 兼容旧单测里的简化替身
+        exams = await client.list_exams()
+    rows = _itest_exam_rows(exams)
     return table(
         platform=name,
         action="exams",
         label="考试",
-        title=f"考试列表（{len(rows)} 场）",
-        note="只读。取卷需要进答题窗口（会开始计时），本工具不代为进入。",
+        title=f"考试列表 · {scope_label}（{len(rows)} 场）",
+        note="只读。包含待完成与历史已交卷考试及成绩；取卷需要进答题窗口（会开始计时）。",
         columns=[
             column("exam_id", "考试号", mono=True),
             column("title", "名称"),
             column("status", "状态"),
+            column("score", "成绩", mono=True),
+            column("submitted_at", "交卷时间", mono=True),
             column("start", "开始"),
             column("end", "结束"),
             column("duration", "时长"),
         ],
         rows=rows,
-        empty_hint="当前没有可参加的考试。",
+        empty_hint="当前没有可显示的考试。",
+    )
+
+
+async def _itest_history(adapter: Any, params: dict[str, Any]) -> dict[str, Any]:
+    """历史考试记录与成绩（只读）。"""
+    name = getattr(adapter, "name", "itest")
+    client = adapter.client()
+    if hasattr(client, "list_history_exams"):
+        exams = await client.list_history_exams()
+    else:
+        exams = await client.list_exams(history=True)
+    rows = _itest_exam_rows(exams)
+    scored = [e for e in exams if getattr(e, "score", None) is not None]
+    return table(
+        platform=name,
+        action="history",
+        label="历史记录与成绩",
+        title=f"历史考试记录（共 {len(rows)} 场，已出分 {len(scored)} 场）",
+        note="只读。来自 iTEST 历史考试接口（history=true），自动翻页并解析成绩与交卷时间。",
+        columns=[
+            column("exam_id", "考试号", mono=True),
+            column("title", "名称"),
+            column("status", "状态"),
+            column("score", "成绩", mono=True),
+            column("submitted_at", "交卷时间", mono=True),
+            column("end", "截止时间"),
+            column("duration", "时长"),
+        ],
+        rows=rows,
+        empty_hint="暂无历史考试记录。",
     )
 
 
@@ -493,13 +546,16 @@ async def _itest_submit(adapter: Any, params: dict[str, Any]) -> dict[str, Any]:
 
     finish = None
     try:
-        exams = await adapter.client().list_exams()
+        try:
+            exams = await adapter.client().list_exams(history=None)
+        except TypeError:
+            exams = await adapter.client().list_exams()
         entry = next((e for e in exams if e.exam_id == exam_id), None)
         finish = (entry.raw or {}).get("finish") if entry else None
     except Exception:  # noqa: BLE001 - 查询失败不影响交卷结果本身
         log.debug("交卷后复核考试列表失败", exc_info=True)
 
-    server_ok = finish in (1, "1")
+    server_ok = finish in (1, 2, "1", "2")
     title = (
         "已交卷"
         if server_ok
@@ -542,9 +598,21 @@ def get_actions() -> tuple[tuple[ActionSpec, Handler], ...]:
                 platform="itest",
                 name="exams",
                 label="考试列表",
-                description="当前账号可参加的考试（只读）",
+                description="当前账号的考试列表（只读，含待完成与历史成绩）",
+                params=(
+                    ActionParam("scope", "范围", hint="all（默认全部）/ todo（待完成）/ history（历史）"),
+                ),
             ),
             _itest_exams,
+        ),
+        (
+            ActionSpec(
+                platform="itest",
+                name="history",
+                label="历史记录与成绩",
+                description="读取 iTEST 已完成/已结束历史考试记录与成绩（只读）",
+            ),
+            _itest_history,
         ),
         (
             ActionSpec(

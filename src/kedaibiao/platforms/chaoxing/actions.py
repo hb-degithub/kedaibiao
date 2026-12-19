@@ -177,9 +177,12 @@ async def _chaoxing_study(adapter: Any, params: dict[str, Any]) -> dict[str, Any
 
 
 async def _chaoxing_exams(adapter: Any, params: dict[str, Any]) -> dict[str, Any]:
-    """考试 / 作业列表（只读），含状态、截止时间与已回显的分数。"""
+    """考试 / 作业列表（只读），含状态、截止时间、提交时间与成绩（含结果页补查）。"""
     course = await _chaoxing_course(adapter, params)
-    items = await adapter.automation.list_exams(course)
+    if hasattr(adapter, "list_course_exams"):
+        items = await adapter.list_course_exams(course, enrich_scores=True)
+    else:
+        items = await adapter.automation.list_exams(course)
     rows = [
         {
             "title": item.title,
@@ -187,7 +190,8 @@ async def _chaoxing_exams(adapter: Any, params: dict[str, Any]) -> dict[str, Any
                 item.status, item.status
             ),
             "end_time": item.end_time_text or "—",
-            "score": item.score_text or "—",
+            "submit_time": getattr(item, "submit_time", "") or "—",
+            "score": item.score_text or getattr(item, "score_note", "") or "—",
             "mobile": "只允许手机APP" if item.mobile_only else "",
             "exam_id": item.exam_id,
         }
@@ -198,12 +202,13 @@ async def _chaoxing_exams(adapter: Any, params: dict[str, Any]) -> dict[str, Any
         action="exams",
         label="考试 / 作业",
         title=f"{course.name} · {len(items)} 场",
-        note="只读。做考试用 exam 动作（exam_id 就是这里的值，默认干跑）。",
+        note="只读。已自动补查已完成考试的结果页成绩；做考试用 exam 动作（exam_id 就是这里的值，默认干跑）。",
         columns=[
             column("title", "名称"),
             column("status", "状态"),
-            column("end_time", "截止"),
             column("score", "分数"),
+            column("submit_time", "提交时间", mono=True),
+            column("end_time", "截止"),
             column("mobile", "限制"),
             column("exam_id", "考试号", mono=True),
         ],

@@ -43,6 +43,18 @@ WORK_LIST_URL_TEMPLATES: tuple[str, ...] = (
     "?courseId={courseid}&classId={clazzid}&cpi={cpi}&ut=s&enc={enc}",
 )
 
+#: 课程页「考试」tab 背后的列表接口（实测纯 HTTP GET 即可返回完整列表，支持 pageNum 分页）。
+EXAM_LIST_URL_TEMPLATE: str = (
+    "https://mooc1.chaoxing.com/exam-ans/mooc2/exam/exam-list"
+    "?courseid={courseid}&clazzid={clazzid}&cpi={cpi}&enc={enc}&status=0&pageNum={page}&ut=s"
+)
+
+#: 已交卷考试的结果/查看页（实测纯 HTTP GET 可读取本次成绩/最终成绩、提交时间与重考次数）。
+EXAM_LOOK_URL_TEMPLATE: str = (
+    "https://mooc1.chaoxing.com/exam-ans/exam/test/look"
+    "?courseId={courseid}&classId={clazzid}&examId={exam_id}&examAnswerId={relation_id}&cpi={cpi}"
+)
+
 #: 判断「拿到的页面是不是登录页」的特征串。用于在解析出 0 条时区分
 #: 「这门课确实没作业」和「登录态失效了」—— 两者都表现为空列表，但处理方式相反。
 LOGIN_MARKERS: tuple[str, ...] = (

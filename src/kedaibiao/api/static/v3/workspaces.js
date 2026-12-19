@@ -18,7 +18,7 @@ import {
 
 export { openUnipusBrushDrawer, openUnipusAccountPendingDrawer } from './workspaces/unipus.js?v=27';
 export { openPigaiDrawer, openPigaiLookupDrawer } from './workspaces/pigai.js?v=27';
-export { openChaoxingDrawer } from './workspaces/chaoxing.js?v=28';
+export { openChaoxingDrawer } from './workspaces/chaoxing.js?v=29';
 export { openItestAutoDrawer } from './workspaces/itest.js?v=28';
 export { openNeusoftStudyDrawer } from './workspaces/neusoft.js?v=29';
 export { openPincoPlanDrawer } from './workspaces/pinco.js?v=29';

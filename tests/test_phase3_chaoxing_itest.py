@@ -97,7 +97,7 @@ class TestPhase3ChaoxingAndItestModules(unittest.TestCase):
                 ["chaoxing.exam", "chaoxing.quiz", "chaoxing.study"],
             )
         with mgr.acquire("itest") as it_gen:
-            self.assertEqual(len(it_gen.bundle.actions), 6)
+            self.assertEqual(len(it_gen.bundle.actions), 7)
             self.assertEqual(
                 [h.job_type for h in it_gen.bundle.job_handlers],
                 ["itest.auto"],

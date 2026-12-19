@@ -406,6 +406,27 @@ class PigaiAdapter(PlatformAdapter):
         for row in finished_rows:
             if row.rid in merged:
                 continue  # 理论上互斥；真撞了以未完成为准
+            score_val = row.score
+            score_raw = (row.score_raw or "").strip()
+            score_note = ""
+            # 列表里在截止前会显示「未截止」，但作文详情页通常已有实时评分；
+            # 顺手补查一次（失败或离线单测未提供详情响应时静默回退到 score_raw）。
+            if (
+                score_val is None
+                and row.eid
+                and score_raw == protocol.UNPUBLISHED_SCORE_MARKER
+            ):
+                score_note = score_raw
+                try:
+                    essay_detail = await self.fetch_essay_detail(row.rid, row.eid)
+                    if essay_detail.score is not None:
+                        score_val = essay_detail.score
+                except Exception:  # noqa: BLE001 - 详情补查失败不影响列表展示
+                    pass
+            if score_val is not None:
+                score_text = f"{score_val:g} 分"
+            else:
+                score_text = score_raw
             merged[row.rid] = Assignment(
                 remote_id=row.rid,
                 title=row.title,
@@ -419,7 +440,10 @@ class PigaiAdapter(PlatformAdapter):
                     "eid": row.eid,
                     "genre": row.genre,
                     "submitted_at": row.submitted_at,
+                    "score": score_val,
+                    "score_text": score_text,
                     "score_raw": row.score_raw,
+                    **({"score_note": score_note} if score_note else {}),
                     "submit_count": row.submit_count,
                 },
             )

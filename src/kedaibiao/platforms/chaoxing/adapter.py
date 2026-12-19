@@ -366,9 +366,141 @@ class ChaoxingAdapter(PlatformAdapter):
         # 就用浏览器读一次考试列表 —— 这样控制台「作业」页才不是空的。
         return await self._assignments_from_exam_list(course)
 
+    async def fetch_exam_list_http(self, course: Course) -> list[Any] | None:
+        """通过纯 HTTP GET 读取课程「考试」列表（支持多页分页），失败返回 ``None`` 以便回退浏览器。"""
+        from kedaibiao.platforms.chaoxing import quiz as quiz_mod  # noqa: PLC0415
+
+        raw = course.raw or {}
+        courseid = str(raw.get("courseid", "") or "")
+        clazzid = str(raw.get("clazzid", "") or "")
+        cpi = str(raw.get("cpi", "") or "")
+        enc = str(raw.get("enc", "") or "")
+        if not courseid:
+            return None
+
+        url1 = endpoints.EXAM_LIST_URL_TEMPLATE.format(
+            courseid=courseid, clazzid=clazzid, cpi=cpi, enc=enc, page=1
+        )
+        status, body = await self._get(url1)
+        if status != 200 or not body:
+            return None
+        # 先解析再判登录页：exam-list 正常页的 JS/模板里含有 "login" 子串，
+        # 直接用 LOGIN_MARKERS 预判会误伤正常页面。
+        items = quiz_mod.parse_exam_list(body)
+        if not items:
+            if "bottomList" in body or "暂无考试" in body or "暂无数据" in body:
+                return []
+            if parsing.looks_like_login(body, endpoints.LOGIN_MARKERS):
+                self._probe_ok = False
+                raise ChaoxingLoginError(
+                    f"拉取 {course.name!r} 的考试列表时返回登录页 —— 会话已失效。"
+                )
+            return None
+
+        total_pages = quiz_mod.parse_exam_list_total_pages(body)
+        seen: set[tuple[str, str, str]] = {
+            (it.exam_id, it.relation_id, it.title) for it in items
+        }
+        for page_num in range(2, total_pages + 1):
+            url_p = endpoints.EXAM_LIST_URL_TEMPLATE.format(
+                courseid=courseid,
+                clazzid=clazzid,
+                cpi=cpi,
+                enc=enc,
+                page=page_num,
+            )
+            st_p, body_p = await self._get(url_p)
+            if st_p != 200 or not body_p:
+                break
+            page_items = quiz_mod.parse_exam_list(body_p)
+            if not page_items:
+                break
+            for it in page_items:
+                key = (it.exam_id, it.relation_id, it.title)
+                if key not in seen:
+                    seen.add(key)
+                    items.append(it)
+        return items
+
+    async def fetch_exam_look(
+        self, course: Course, exam_id: str, relation_id: str
+    ) -> dict[str, Any]:
+        """纯 HTTP GET 读取已完成考试的结果页（``exam/test/look``），提取成绩与提交时间。"""
+        from kedaibiao.platforms.chaoxing import quiz as quiz_mod  # noqa: PLC0415
+
+        raw = course.raw or {}
+        url = endpoints.EXAM_LOOK_URL_TEMPLATE.format(
+            courseid=str(raw.get("courseid", "") or ""),
+            clazzid=str(raw.get("clazzid", "") or ""),
+            exam_id=str(exam_id or ""),
+            relation_id=str(relation_id or ""),
+            cpi=str(raw.get("cpi", "") or ""),
+        )
+        status, body = await self._get(url)
+        if status != 200 or not body:
+            return {}
+        # 结果页正常 JS 里也可能包含 "login" 字样，这里只认强登录页特征
+        if parsing.looks_like_login(body, ("请输入密码", "用户登录", "passport2.chaoxing.com")):
+            return {}
+        return quiz_mod.parse_exam_look(body)
+
+    async def enrich_exam_scores(
+        self, course: Course, items: list[Any], *, concurrency: int = 4
+    ) -> None:
+        """为列表页未直接回显分数的已完成考试补查 ``exam/test/look`` 成绩。"""
+        targets = [
+            it
+            for it in items
+            if it.status == "done"
+            and it.score is None
+            and it.exam_id
+            and it.relation_id
+        ]
+        if not targets:
+            return
+        sem = asyncio.Semaphore(max(1, concurrency))
+
+        async def _one(item: Any) -> None:
+            async with sem:
+                try:
+                    info = await self.fetch_exam_look(
+                        course, item.exam_id, item.relation_id
+                    )
+                except Exception:  # noqa: BLE001 - 单场补查失败不影响列表
+                    self.log.debug(
+                        "学习通结果页补查成绩失败 exam_id=%s", item.exam_id, exc_info=True
+                    )
+                    return
+                if not info:
+                    return
+                if info.get("score") is not None:
+                    item.score = info["score"]
+                    item.score_text = str(info.get("score_text") or "")
+                elif info.get("score_note") and not item.score_note:
+                    item.score_note = str(info["score_note"])
+                if info.get("submit_time") and not item.submit_time:
+                    item.submit_time = str(info["submit_time"])
+                if info.get("attempts_remaining") is not None and item.attempts_left is None:
+                    item.attempts_left = int(info["attempts_remaining"])
+                if info.get("attempts_text") and not item.attempts_text:
+                    item.attempts_text = str(info["attempts_text"])
+
+        await asyncio.gather(*(_one(item) for item in targets))
+
+    async def list_course_exams(
+        self, course: Course, *, enrich_scores: bool = True
+    ) -> list[Any]:
+        """读取某门课的考试列表（优先纯 HTTP + 多页分页，失败回退 Playwright），并补查已完成成绩。"""
+        items = await self.fetch_exam_list_http(course)
+        if items is None:
+            items = await self.automation.list_exams(course)
+        if enrich_scores and items:
+            await self.enrich_exam_scores(course, items)
+        return items
+
     async def _assignments_from_exam_list(self, course: Course) -> list[Assignment]:
         """把课程页「考试」tab 里的作业/测验/考试映射成 ``Assignment``。"""
-        items = await self.automation.list_exams(course)
+        items = await self.list_course_exams(course, enrich_scores=True)
         out: list[Assignment] = []
         for item in items:
             if not item.title:
@@ -399,6 +531,8 @@ class ChaoxingAdapter(PlatformAdapter):
                         "mobile_only": item.mobile_only,
                         "score": item.score,
                         "score_text": item.score_text,
+                        "score_note": item.score_note,
+                        "submit_time": item.submit_time,
                         "end_time_text": item.end_time_text,
                         "action": item.action,
                         "exam_id": item.exam_id,
@@ -590,6 +724,18 @@ class ChaoxingAutomation:
         from kedaibiao.platforms.chaoxing.study import CARDS_URL  # noqa: PLC0415
 
         course_id, clazz_id, cpi = self._ids(course)
+        # 已交卷场次优先走纯 HTTP 读取 exam/test/look（毫秒级，避免每次开 Chromium）
+        if action == "exam" and exam_id and relation_id:
+            try:
+                http_look = await self.adapter.fetch_exam_look(course, exam_id, relation_id)
+            except Exception:  # noqa: BLE001 - HTTP 异常回退浏览器
+                http_look = {}
+            if http_look and any(
+                http_look.get(k)
+                for k in ("score_text", "score_note", "submit_time", "attempts_text")
+            ):
+                http_look["kind"] = "exam"
+                return http_look
         async with PwBrowser(self._config()) as browser:
             page = await self._page(browser)
             if action == "exam":
@@ -597,7 +743,7 @@ class ChaoxingAutomation:
                     raise ValueError("exam 需要 exam_id")
                 if relation_id:
                     # 已交卷的场次：考试须知会跳结果页，只有在「结果页」上能看到
-                    # 「允许重考 N 次，已重考 M 次」这句。
+                    # 成绩与「允许重考 N 次，已重考 M 次」。
                     look = (
                         "https://mooc1.chaoxing.com/exam-ans/exam/test/look"
                         f"?courseId={course_id}&classId={clazz_id}"
@@ -605,8 +751,10 @@ class ChaoxingAutomation:
                     )
                     await page.goto(look, timeout=60000)
                     await asyncio.sleep(2.2)
+                    html = await page.html()
                     text = await page.text("body")
-                    data = quiz_mod.parse_exam_notes(await page.html())
+                    data = quiz_mod.parse_exam_notes(html)
+                    data.update(quiz_mod.parse_exam_look(html))
                     data.update(quiz_mod.parse_exam_attempts_text(text))
                     data["kind"] = "exam"
                     data["text"] = text[:400]
@@ -677,8 +825,10 @@ class ChaoxingAutomation:
                             )
                             await page.goto(look, timeout=60000)
                             await asyncio.sleep(1.8)
+                            html = await page.html()
                             text = await page.text("body")
-                            data = quiz_mod.parse_exam_notes(await page.html())
+                            data = quiz_mod.parse_exam_notes(html)
+                            data.update(quiz_mod.parse_exam_look(html))
                             data.update(quiz_mod.parse_exam_attempts_text(text))
                         else:
                             url = (

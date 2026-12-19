@@ -573,6 +573,35 @@ async def _list_assignments_maybe_with_state(adapter: Any, course: Any) -> list[
     return list(await adapter.list_assignments(course))
 
 
+def _assignment_score(raw: dict[str, Any]) -> str:
+    """把各平台原始字段里的成绩统一成可读文案。
+
+    优先级：``score_text`` → 数值 ``score`` → ``score_raw``（批改网）→ ``score_note``（未公布原因）。
+    """
+    score_text = str(raw.get("score_text") or "").strip()
+    if score_text:
+        return score_text
+    score_val = raw.get("score")
+    if score_val not in (None, ""):
+        if isinstance(score_val, (int, float)):
+            return f"{float(score_val):g} 分"
+        text = str(score_val).strip()
+        if text:
+            try:
+                num = float(text)
+                return f"{num:g} 分"
+            except ValueError:
+                return text
+    score_raw = str(raw.get("score_raw") or "").strip()
+    if score_raw:
+        try:
+            num = float(score_raw)
+            return f"{num:g} 分"
+        except ValueError:
+            return score_raw
+    return str(raw.get("score_note") or "").strip()
+
+
 def _assignment_row(
     item: Any, *, course_name: str, raw: dict[str, Any], with_state: bool
 ) -> dict[str, Any]:
@@ -587,7 +616,10 @@ def _assignment_row(
         "kind": _KIND_LABEL.get(item.kind, item.kind.value),
         "deadline": _fmt_deadline(item.deadline) or "—",
         "state": _assignment_state(item, with_state=with_state),
-        "score": str(raw.get("score_text") or ""),
+        "score": _assignment_score(raw),
+        "score_note": str(raw.get("score_note") or ""),
+        "submitted_at": str(raw.get("submitted_at") or raw.get("submit_time") or ""),
+        "report_url": str(raw.get("report_url") or ""),
         # 让前端知道这行能不能重考 / 还剩几次（不额外开页面）
         "retake": bool(raw.get("retake")),
         "retake_exam_id": str(raw.get("retake_exam_id") or ""),
@@ -780,11 +812,12 @@ async def _generic_assignment_detail(adapter: Any, params: dict[str, Any]) -> di
 
     # 先在所有课程里把这个作业找出来
     target = None
+    target_course = None
     course_name = ""
     for course in await adapter.list_courses():
         for item in await adapter.list_assignments(course):
             if item.remote_id == assignment_id:
-                target, course_name = item, course.name
+                target, target_course, course_name = item, course, course.name
                 break
         if target is not None:
             break
@@ -792,8 +825,64 @@ async def _generic_assignment_detail(adapter: Any, params: dict[str, Any]) -> di
         raise ActionInputError(f"在 {name} 里找不到作业 {assignment_id!r}")
 
     questions = list(target.questions)
-    if not questions and getattr(adapter.capabilities, "fetch_questions", False):
-        questions = await adapter.fetch_questions(target)
+    if (
+        not questions
+        and getattr(adapter.capabilities, "fetch_questions", False)
+        and not getattr(adapter, "native_submit_flow", False)
+    ):
+        try:
+            questions = await adapter.fetch_questions(target)
+        except Exception:  # noqa: BLE001 - 部分平台仅支持原生取题
+            questions = []
+
+    raw = dict(target.raw) if isinstance(target.raw, dict) else {}
+    sections: list[dict[str, Any]] = []
+
+    # 批改网：已提交作文顺带读取评分详情（总分 / 四维 / 总评），解决未截止或列表缺详情问题
+    pigai_detail = None
+    if name == "pigai" and raw.get("eid") and hasattr(adapter, "fetch_essay_detail"):
+        try:
+            pigai_detail = await adapter.fetch_essay_detail(
+                target.remote_id, str(raw["eid"])
+            )
+        except Exception:  # noqa: BLE001 - 详情补查失败不影响基本字段
+            pigai_detail = None
+        if pigai_detail is not None:
+            if pigai_detail.score is not None:
+                raw["score"] = pigai_detail.score
+                if pigai_detail.full_marks is not None:
+                    raw["score_text"] = f"{pigai_detail.score:g} / {pigai_detail.full_marks:g} 分"
+                else:
+                    raw["score_text"] = f"{pigai_detail.score:g} 分"
+
+    # 学习通：已完成考试顺带补查 exam/test/look 的详细成绩与作答耗时
+    chaoxing_look: dict[str, Any] = {}
+    if (
+        name == "chaoxing"
+        and target.finished
+        and target_course is not None
+        and raw.get("exam_id")
+        and raw.get("relation_id")
+        and hasattr(adapter, "fetch_exam_look")
+    ):
+        try:
+            chaoxing_look = await adapter.fetch_exam_look(
+                target_course, str(raw["exam_id"]), str(raw["relation_id"])
+            )
+        except Exception:  # noqa: BLE001
+            chaoxing_look = {}
+        if chaoxing_look:
+            if chaoxing_look.get("score") is not None:
+                raw["score"] = chaoxing_look["score"]
+                raw["score_text"] = str(chaoxing_look.get("score_text") or "")
+            elif chaoxing_look.get("score_note") and not raw.get("score_note"):
+                raw["score_note"] = str(chaoxing_look["score_note"])
+            for k in ("submit_time", "receive_time", "used_time", "submit_way", "attempts_text"):
+                if chaoxing_look.get(k) and not raw.get(k):
+                    raw[k] = chaoxing_look[k]
+
+    score_display = _assignment_score(raw)
+    submitted_at = str(raw.get("submitted_at") or raw.get("submit_time") or "").strip()
 
     fields = [
         {"label": "任务号", "value": target.remote_id},
@@ -805,18 +894,43 @@ async def _generic_assignment_detail(adapter: Any, params: dict[str, Any]) -> di
         # 那会把已提交的作业报成没做；显示「未核实」，让用户去勾「读取完成状态」。
         {"label": "状态", "value": (
             "未核实"
-            if (target.raw or {}).get("state_unconfirmed")
+            if raw.get("state_unconfirmed")
             else ("已完成" if target.finished else "未完成")
         )},
+        {"label": "成绩", "value": score_display or "—"},
         {"label": "进度", "value": f"{target.progress:.0%}"},
         {"label": "题目数", "value": len(questions)},
     ]
+    if submitted_at:
+        fields.append({"label": "提交时间", "value": submitted_at})
+    if raw.get("used_time"):
+        fields.append({"label": "考试用时", "value": str(raw["used_time"])})
+    if raw.get("submit_count") not in (None, ""):
+        fields.append({"label": "提交次数", "value": str(raw["submit_count"])})
+    if raw.get("attempts_text"):
+        fields.append({"label": "重考次数", "value": str(raw["attempts_text"])})
+    if raw.get("report_url"):
+        fields.append({"label": "成绩报告", "value": str(raw["report_url"])})
     # 平台自己的题型（目前 U校园提供：听力/词汇/阅读/翻译/写作/单元测验/口语/上传）
-    platform_type = (target.raw or {}).get("type_label") if isinstance(target.raw, dict) else None
+    platform_type = raw.get("type_label")
     if platform_type:
         fields.insert(4, {"label": "任务题型", "value": str(platform_type)})
 
-    sections: list[dict[str, Any]] = []
+    if pigai_detail is not None:
+        if pigai_detail.dimensions:
+            sections.append(
+                _table_section(
+                    "分项评分",
+                    [column("name", "维度"), column("ratio", "得分率")],
+                    [
+                        {"name": d.name, "ratio": f"{d.ratio:.0%}"}
+                        for d in pigai_detail.dimensions
+                    ],
+                )
+            )
+        if pigai_detail.overall_comment:
+            sections.append(text_section("总评", pigai_detail.overall_comment))
+
     if questions:
         rows = []
         for i, q in enumerate(questions):

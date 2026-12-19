@@ -353,9 +353,13 @@ class ExamItem:
     mobile_only: bool = False
     action: str = "unknown"  # goTest | viewExamAnswer | unknown
     raw_onclick: str = ""
-    #: 已完成条目列表里回显的分数（「重考 100 分」里的 100）
+    #: 已完成条目列表里回显的分数（「重考 100 分」里的 100）或结果页补查到的分数
     score: float | None = None
     score_text: str = ""
+    #: 无法显示分数时的平台原因（如「本试卷考后不允许查看」）
+    score_note: str = ""
+    #: 提交时间（来自结果页「提交时间：…」）
+    submit_time: str = ""
     #: 已完成但还能重考（行里挂着「重考」的 goTest）
     retake: bool = False
     retake_exam_id: str = ""
@@ -1501,3 +1505,92 @@ def parse_exam_attempts_text(text: str) -> dict[str, Any]:
         "attempts_remaining": remaining,
         "attempts_text": f"剩 {remaining} 次（允许 {allowed}，已重考 {used}）",
     }
+
+
+#: 考试列表页分页脚本里的总页数（``$("#page").paging({ currentPage: 1, pageNum: 2, ... })``）
+_EXAM_LIST_PAGENUM_RE = re.compile(r"\bpageNum\s*:\s*(\d+)")
+
+
+def parse_exam_list_total_pages(html: str) -> int:
+    """从考试列表页 HTML 里的分页初始化脚本抽出总页数（无分页返回 1）。"""
+    match = _EXAM_LIST_PAGENUM_RE.search(html or "")
+    if not match:
+        return 1
+    try:
+        pages = int(match.group(1))
+    except ValueError:
+        return 1
+    return max(1, min(pages, 20))
+
+
+#: 结果页（exam/test/look）的成绩与元数据匹配（实测 2026-12-19 核对）
+_LOOK_FINAL_SCORE_RE = re.compile(r"最终成绩\s*[:：]?\s*(\d+(?:\.\d+)?)\s*分?")
+_LOOK_ATTEMPT_SCORE_RE = re.compile(r"本次成绩\s*[:：]?\s*(\d+(?:\.\d+)?)\s*分?")
+_LOOK_GENERIC_SCORE_RE = re.compile(r"(?:得分|成绩)\s*[:：]?\s*(\d+(?:\.\d+)?)\s*分?")
+_LOOK_RECEIVE_TIME_RE = re.compile(
+    r"领取时间\s*[:：]\s*(\d{4}-\d{1,2}-\d{1,2}\s+\d{1,2}:\d{2}(?::\d{2})?)"
+)
+_LOOK_SUBMIT_TIME_RE = re.compile(
+    r"提交时间\s*[:：]\s*(\d{4}-\d{1,2}-\d{1,2}\s+\d{1,2}:\d{2}(?::\d{2})?)"
+)
+_LOOK_USED_TIME_RE = re.compile(r"考试用时\s*[:：]\s*([^\s提示]+(?:\s*分钟|\s*秒|\s*小时)?)")
+_LOOK_SUBMIT_WAY_RE = re.compile(r"提交方式\s*[:：]\s*([^\s]+)")
+_LOOK_HIDDEN_REASONS: tuple[tuple[str, str], ...] = (
+    ("本试卷考后不允许查看", "考后不允许查看"),
+    ("不允许查看试卷", "考后不允许查看"),
+    ("暂不公布成绩", "暂未公布成绩"),
+    ("待批阅", "待老师批阅"),
+    ("批阅中", "批阅中"),
+)
+
+
+def parse_exam_look(html: str) -> dict[str, Any]:
+    """解析已完成考试结果页（``exam/test/look``）里的成绩、提交时间与重考次数。
+
+    实测页面示例：
+    ``本次成绩95.0分 最终成绩95.0分 … 领取时间：2026-06-07 14:26 提交时间：2026-06-07 14:38``
+    当教师关闭成绩查看时，页面会出现「本试卷考后不允许查看」，此时 ``score`` 为 ``None``
+    并在 ``score_note`` 标明原因，避免误以为解析失败。
+    """
+    text = _node_text(_parse_html(html or ""))
+
+    def _num(pattern: re.Pattern[str]) -> float | None:
+        m = pattern.search(text)
+        if not m:
+            return None
+        try:
+            return float(m.group(1))
+        except ValueError:
+            return None
+
+    final_score = _num(_LOOK_FINAL_SCORE_RE)
+    attempt_score = _num(_LOOK_ATTEMPT_SCORE_RE)
+    score = final_score if final_score is not None else attempt_score
+    if score is None:
+        score = _num(_LOOK_GENERIC_SCORE_RE)
+    score_text = f"{score:g} 分" if score is not None else ""
+
+    score_note = ""
+    if score is None:
+        for marker, label in _LOOK_HIDDEN_REASONS:
+            if marker in text:
+                score_note = label
+                break
+
+    def _str(pattern: re.Pattern[str]) -> str:
+        m = pattern.search(text)
+        return m.group(1).strip() if m else ""
+
+    out: dict[str, Any] = {
+        "score": score,
+        "score_text": score_text,
+        "final_score": final_score,
+        "attempt_score": attempt_score,
+        "score_note": score_note,
+        "receive_time": _str(_LOOK_RECEIVE_TIME_RE),
+        "submit_time": _str(_LOOK_SUBMIT_TIME_RE),
+        "used_time": _str(_LOOK_USED_TIME_RE),
+        "submit_way": _str(_LOOK_SUBMIT_WAY_RE),
+    }
+    out.update(parse_exam_attempts_text(text))
+    return out

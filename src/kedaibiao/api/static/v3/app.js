@@ -202,6 +202,18 @@ function stateTone(s) {
   return '';
 }
 
+function formatScoreLabel(raw) {
+  const s = String(raw || '').trim();
+  if (!s || s === '—') { return ''; }
+  if (/^\d+(?:\.\d+)?$/.test(s)) { return `${s} 分`; }
+  return s;
+}
+
+function isNumericScore(raw) {
+  const s = String(raw || '').trim();
+  return /^\d+(?:\.\d+)?(?:\s*\/\s*\d+(?:\.\d+)?)?\s*分?$/.test(s);
+}
+
 function primaryActionMeta(platName, item) {
   const st = state.doneOverrides[`${platName}|${item.id}`] ? '已完成' : item.state;
   const done = isDoneState(st);
@@ -210,9 +222,12 @@ function primaryActionMeta(platName, item) {
   }
   switch (platName) {
     case 'itest':
+      if (done) {
+        return { label: '查看详情', cls: 'btn-ghost btn-sm', kind: 'inspect' };
+      }
       return {
-        label: done ? '一键作答' : '一键作答',
-        cls: done ? 'btn-soft btn-sm' : 'btn-primary btn-sm',
+        label: '一键作答',
+        cls: 'btn-primary btn-sm',
         kind: 'itest',
       };
     case 'pigai':
@@ -1404,12 +1419,18 @@ async function renderAssignmentsTab(host, platName, seq) {
         tLine.appendChild(el('span', 'list-title', item.title));
         if (item.kind) { tLine.appendChild(pill(item.kind)); }
         if (effectiveState && effectiveState !== '—') { tLine.appendChild(pill(effectiveState, tone)); }
-        if (item.score && item.score !== '—') { tLine.appendChild(pill(`${item.score} 分`, 'accent')); }
+        const scoreLabel = formatScoreLabel(item.score);
+        if (scoreLabel) {
+          tLine.appendChild(pill(scoreLabel, isNumericScore(scoreLabel) ? 'accent' : ''));
+        }
 
         const meta = el('div', 'list-meta');
         if (item.course) { meta.appendChild(el('span', '', item.course)); }
         if (item.deadline && item.deadline !== '—') {
           meta.appendChild(el('span', 'mono', `截止 ${item.deadline}`));
+        }
+        if (item.submitted_at && item.submitted_at !== '—') {
+          meta.appendChild(el('span', 'mono', `提交 ${item.submitted_at}`));
         }
         append(main, tLine, meta);
 
@@ -1627,24 +1648,43 @@ function openAssignmentDetailDrawer(platName, platLabel, list, index, onRefresh)
   const badges = el('div', 'row');
   if (item.kind) { badges.appendChild(pill(item.kind)); }
   if (effectiveState) { badges.appendChild(pill(effectiveState, stateTone(effectiveState))); }
-  if (item.score && item.score !== '—') { badges.appendChild(pill(`得分 ${item.score}`, 'accent')); }
+  const initialScore = formatScoreLabel(item.score);
+  if (initialScore) {
+    badges.appendChild(pill(isNumericScore(initialScore) ? `得分 ${initialScore}` : initialScore, isNumericScore(initialScore) ? 'accent' : ''));
+  }
   body.appendChild(badges);
 
-  body.appendChild(card('摘要', kvList([
+  const summaryRows = [
     ['所属课程', item.course],
     ['截止时间', item.deadline],
     ['当前状态', effectiveState],
-    ['成绩', item.score],
+    ['成绩', initialScore || '—'],
+    ...(item.submitted_at ? [['提交时间', item.submitted_at]] : []),
     ['任务编号', item.id],
-  ])));
+  ];
+  const summaryHost = el('div', '');
+  summaryHost.appendChild(card('摘要', kvList(summaryRows)));
+  body.appendChild(summaryHost);
 
   const remoteDetailHost = el('div', '');
-  if (platName === 'itest') {
+  const isDone = isDoneState(effectiveState);
+  if (platName === 'itest' && !isDone) {
     remoteDetailHost.appendChild(el('div', 'alert', 'iTEST 试卷需进入考场窗口后才能读取（会触发计时），请点右下角「一键作答」开始流程。'));
   } else {
     remoteDetailHost.appendChild(card('平台详情', skeleton(2)));
     client.getAssignmentDetail(platName, item.id).then((env) => {
       clear(remoteDetailHost);
+      // 若平台详情补查到了更新的成绩（如批改网未截止作文或学习通结果页），同步刷新摘要
+      const scoreField = Array.isArray(env?.fields) ? env.fields.find((f) => f && f.label === '成绩' && f.value && f.value !== '—') : null;
+      if (scoreField) {
+        const freshScore = formatScoreLabel(scoreField.value);
+        if (freshScore && freshScore !== initialScore) {
+          item.score = freshScore;
+          const updatedRows = summaryRows.map((pair) => (pair[0] === '成绩' ? ['成绩', freshScore] : pair));
+          clear(summaryHost);
+          summaryHost.appendChild(card('摘要', kvList(updatedRows)));
+        }
+      }
       remoteDetailHost.appendChild(card('平台详情', renderEnvelope(env)));
     }).catch(() => {
       clear(remoteDetailHost);

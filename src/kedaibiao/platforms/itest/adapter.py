@@ -156,14 +156,13 @@ class ItestAdapter(PlatformAdapter):
         ]
 
     async def list_assignments(self, course: Course) -> list[Assignment]:
-        exams = await self.client().list_exams()
+        exams = await self.client().list_exams(history=None)
         self._entry_cache = {e.exam_id: e for e in exams}
         out: list[Assignment] = []
         for exam in exams:
             deadline = _parse_time(exam.end_at)
             raw = exam.raw or {}
             finished = exam.finished
-            score = raw.get("score")
             judge = raw.get("canKaoshiJudgeBean") if isinstance(raw.get("canKaoshiJudgeBean"), dict) else {}
             out.append(
                 Assignment(
@@ -174,12 +173,18 @@ class ItestAdapter(PlatformAdapter):
                     deadline=deadline,
                     progress=1.0 if finished else 0.0,
                     finished=finished,
-                    url="",
+                    url=exam.report_url or "",
                     raw={
                         "finished": finished,
+                        "history": exam.history,
                         "can_enter": bool(judge.get("stuCanEnterKaoshi")),
-                        "status_text": str(judge.get("kaoshiStatusInfo") or ""),
-                        "score": score,
+                        "status_text": exam.status_text or str(judge.get("kaoshiStatusInfo") or ""),
+                        "score": exam.score,
+                        "score_text": exam.score_text,
+                        "score_note": exam.score_note,
+                        "started_at": exam.started_at,
+                        "submitted_at": exam.submitted_at,
+                        "report_url": exam.report_url,
                         "exam_code": exam.code,
                         "start_at": exam.start_at,
                         "end_at": exam.end_at,
@@ -363,7 +368,7 @@ class ItestAdapter(PlatformAdapter):
         try:
             import asyncio
 
-            entries = asyncio.run(self.client().list_exams())
+            entries = asyncio.run(self.client().list_exams(history=None))
             entry = next((e for e in entries if e.exam_id == exam_id), None)
             finish = (entry.raw or {}).get("finish") if entry else None
         except Exception:  # noqa: BLE001 - 复核失败不影响交卷结果本身
@@ -391,8 +396,8 @@ class ItestAdapter(PlatformAdapter):
         return ItestClient.window_url(answer_url)
 
     async def exam_meta(self, exam_id: str) -> ExamEntry | None:
-        """取某场考试的元信息（标题/起止/时长）。"""
-        if not self._entry_cache:
-            exams = await self.client().list_exams()
+        """取某场考试的元信息（标题/起止/时长/成绩）。"""
+        if not self._entry_cache or exam_id not in self._entry_cache:
+            exams = await self.client().list_exams(history=None)
             self._entry_cache = {e.exam_id: e for e in exams}
         return self._entry_cache.get(exam_id)

@@ -28,6 +28,7 @@ from __future__ import annotations
 
 import json
 import logging
+import re
 import urllib.parse
 from dataclasses import dataclass
 from typing import Any
@@ -81,7 +82,7 @@ class CaptchaRequired(ItestAuthError):
 
 @dataclass(slots=True)
 class ExamEntry:
-    """考试列表里的一条。"""
+    """考试列表里的一条（覆盖待完成与历史已完成）。"""
 
     exam_id: str
     title: str = ""
@@ -89,10 +90,23 @@ class ExamEntry:
     start_at: str = ""
     end_at: str = ""
     duration: str = ""
-    #: 是否已完成（平台的 finish=1）
+    #: 是否已完成（平台的 finish=1/2 且不可再进入）
     finished: bool = False
-    #: 交卷时间（平台给的 ms 时间戳，格式化成可读串）
+    #: 作答开始时间
+    started_at: str = ""
+    #: 交卷时间（平台给的 ms 时间戳或格式化串）
     submitted_at: str = ""
+    #: 成绩数值与可读文案（来自 canViewKaojuanJudgeBean.scoreText 或顶层 score）
+    score: float | None = None
+    score_text: str = ""
+    #: 无成绩时的原因说明（如「暂未公布成绩」）
+    score_note: str = ""
+    #: 平台展示的状态文案（如「进行中」「已交卷」「已结束」）
+    status_text: str = ""
+    #: 是否来自 history=True 历史列表
+    history: bool = False
+    #: 成绩报告页面链接（如有）
+    report_url: str = ""
     raw: dict[str, Any] | None = None
 
     def to_assignment_fields(self) -> dict[str, str]:
@@ -103,6 +117,8 @@ class ExamEntry:
             "start_at": self.start_at,
             "end_at": self.end_at,
             "duration": self.duration,
+            "score": self.score_text,
+            "submitted_at": self.submitted_at,
         }
 
 
@@ -148,10 +164,58 @@ def _exam_is_finished(item: dict[str, Any]) -> bool:
     return str(item.get("finish") or "0") not in ("0", "", "None", "False", "false")
 
 
-def parse_exam_list(payload: Any) -> list[ExamEntry]:
+_HREF_RE = re.compile(r'href\s*=\s*["\']([^"\']+)["\']', re.I)
+
+
+def _parse_exam_score(item: dict[str, Any], *, finished: bool) -> tuple[float | None, str, str]:
+    """从考试列表项里提取成绩。
+
+    实测（2026-12-19）：历史考试的分数不在顶层 ``score``（常为 ``null``），
+    而在 ``canViewKaojuanJudgeBean.scoreText``（如 ``"82"`` / ``"107.11"`` / ``"0"``）。
+    未公布成绩的已交卷场次该字段为空且 ``viewScore=False``，此时返回原因提示。
+    """
+    view = item.get("canViewKaojuanJudgeBean")
+    view = view if isinstance(view, dict) else {}
+    raw_score = view.get("scoreText")
+    if raw_score in (None, ""):
+        raw_score = item.get("score")
+    if raw_score not in (None, ""):
+        text = str(raw_score).strip()
+        if text:
+            try:
+                num = float(text)
+                return num, f"{num:g} 分", ""
+            except ValueError:
+                return None, text, ""
+    if finished:
+        if item.get("viewScore") is False or view.get("stuCanViewScore") is False:
+            return None, "", "暂未公布成绩"
+        reason = str(view.get("scoreReason") or "").strip()
+        if reason and reason != "成功交卷":
+            return None, "", reason
+    return None, "", ""
+
+
+def _parse_report_url(item: dict[str, Any]) -> str:
+    view = item.get("canViewKaojuanJudgeBean")
+    if not isinstance(view, dict):
+        return ""
+    html = str(view.get("kaojuanReason") or "")
+    match = _HREF_RE.search(html)
+    if not match:
+        return ""
+    href = match.group(1).strip()
+    if not href:
+        return ""
+    if href.startswith("http://") or href.startswith("https://"):
+        return href
+    return urllib.parse.urljoin(BASE + "/", href)
+
+
+def parse_exam_list(payload: Any, *, history: bool = False) -> list[ExamEntry]:
     """解析考试列表响应。
 
-    平台结构是 ``{"code":1,"rs":{"data":[...]}}``；字段名按调研记录取，
+    平台结构是 ``{"code":0|1,"rs":{"data":[...]}}``；字段名按调研与实测记录取，
     取不到就留空 —— **不猜同义字段之外的语义**。
     """
     if not isinstance(payload, dict):
@@ -176,18 +240,33 @@ def parse_exam_list(payload: Any) -> list[ExamEntry]:
             continue
         # 时长在平台上是分钟数（ksLimit=999 表示 999 分钟）
         minutes = _pick(item, "limitTime", "examTime", "ksLimit")
+        finished = _exam_is_finished(item)
+        score, score_text, score_note = _parse_exam_score(item, finished=finished)
+        judge = item.get("canKaoshiJudgeBean")
+        status_text = (
+            str(judge.get("kaoshiStatusInfo") or "").strip()
+            if isinstance(judge, dict)
+            else ""
+        )
         out.append(
             ExamEntry(
                 exam_id=exam_id,
                 title=_pick(item, "examName", "name", "title", "ksName"),
                 code=_pick(item, "examCode", "code"),
-                start_at=_format_ms(_pick(item, "restrictBeginTime", "beginTime",
-                                          "startTime", "beginDate")),
-                end_at=_format_ms(_pick(item, "restrictEndTime", "endTime",
-                                        "stopTime", "endDate")),
+                start_at=_format_ms(_pick(item, "restrictBeginTimeStr", "restrictBeginTime",
+                                          "beginTimeStr", "beginTime", "startTime", "beginDate")),
+                end_at=_format_ms(_pick(item, "restrictEndTimeStr", "restrictEndTime",
+                                        "endTimeStr", "endTime", "stopTime", "endDate")),
                 duration=f"{minutes} 分钟" if minutes.isdigit() else minutes,
-                finished=_exam_is_finished(item),
-                submitted_at=_format_ms(_pick(item, "ansSubmitTime")),
+                finished=finished,
+                started_at=_format_ms(_pick(item, "ansBeginTimeStr", "ansBeginTime")),
+                submitted_at=_format_ms(_pick(item, "ansSubmitTimeStr", "ansSubmitTime")),
+                score=score,
+                score_text=score_text,
+                score_note=score_note,
+                status_text=status_text,
+                history=bool(history),
+                report_url=_parse_report_url(item),
                 raw=item,
             )
         )
@@ -290,10 +369,17 @@ class ItestClient:
 
     # -- 只读接口 ---------------------------------------------------------
 
-    async def list_exams(self) -> list[ExamEntry]:
+    async def _fetch_exam_list_page(
+        self, *, history: bool, page: int, page_size: int
+    ) -> tuple[list[ExamEntry], int]:
+        body: dict[str, Any] = {
+            "history": bool(history),
+            "curPage": int(page),
+            "pageSize": int(page_size),
+        }
         resp = await self.http.post_json(
             f"{BASE}{EXAM_LIST_PATH}",
-            {},
+            body,
             headers=self._headers(json_body=True, referer=f"{BASE}{EXAM_PAGE_PATH}"),
         )
         if not resp.ok:
@@ -306,7 +392,86 @@ class ItestClient:
             raise ItestAuthError(
                 f"考试列表被拒：code={payload.get('code')} msg={payload.get('msg')!r}"
             )
-        return parse_exam_list(payload)
+        entries = parse_exam_list(payload, history=history)
+        rs = payload.get("rs")
+        total_page = 1
+        if isinstance(rs, dict):
+            raw_tp = rs.get("totalPage")
+            try:
+                if raw_tp is not None:
+                    total_page = max(1, int(raw_tp))
+            except (TypeError, ValueError):
+                total_page = 1
+        return entries, total_page
+
+    async def _fetch_exam_tab(
+        self, *, history: bool, page_size: int = 50, max_pages: int = 10
+    ) -> list[ExamEntry]:
+        out: list[ExamEntry] = []
+        seen: set[str] = set()
+        for page in range(1, max(1, max_pages) + 1):
+            entries, total_page = await self._fetch_exam_list_page(
+                history=history, page=page, page_size=page_size
+            )
+            added = 0
+            for item in entries:
+                if item.exam_id not in seen:
+                    seen.add(item.exam_id)
+                    out.append(item)
+                    added += 1
+            if page >= total_page or not entries or added == 0:
+                break
+        return out
+
+    async def list_exams(
+        self,
+        *,
+        history: bool | None = False,
+        page_size: int = 50,
+        max_pages: int = 10,
+    ) -> list[ExamEntry]:
+        """读取考试列表。
+
+        - ``history=False``（默认）：待完成 / 进行中考试；
+        - ``history=True``：已完成 / 已结束历史考试（含成绩与交卷时间）；
+        - ``history=None``：合并待完成与历史考试（按 ``exam_id`` 去重，待完成优先）。
+        """
+        if history is not None:
+            return await self._fetch_exam_tab(
+                history=bool(history), page_size=page_size, max_pages=max_pages
+            )
+        pending = await self._fetch_exam_tab(
+            history=False, page_size=page_size, max_pages=max_pages
+        )
+        done = await self._fetch_exam_tab(
+            history=True, page_size=page_size, max_pages=max_pages
+        )
+        merged: list[ExamEntry] = []
+        by_id: dict[str, int] = {}
+        for item in pending:
+            by_id[item.exam_id] = len(merged)
+            merged.append(item)
+        for item in done:
+            idx = by_id.get(item.exam_id)
+            if idx is None:
+                by_id[item.exam_id] = len(merged)
+                merged.append(item)
+            else:
+                # 同一考试若同时出现在两页，以信息更全（带成绩/已交卷）的一条为准
+                cur = merged[idx]
+                if (item.score_text and not cur.score_text) or (
+                    item.finished and not cur.finished
+                ):
+                    merged[idx] = item
+        return merged
+
+    async def list_history_exams(
+        self, *, page_size: int = 50, max_pages: int = 10
+    ) -> list[ExamEntry]:
+        """读取历史已完成/已结束考试列表（含成绩与交卷时间）。"""
+        return await self.list_exams(
+            history=True, page_size=page_size, max_pages=max_pages
+        )
 
     async def judge_entry(self, exam_id: str, exam_code: str = "") -> str:
         """换答题窗口 URL。**只签发令牌，不会开始考试**（调研已核验）。"""

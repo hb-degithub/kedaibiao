@@ -88,13 +88,17 @@ export function openChaoxingDrawer({ client, item, courseHint = '', account = nu
   };
   client.chaoxingMeta(metaPayload).then((m) => {
     clear(metaHost);
-    const rem = m.attempts_unlimited ? '不限' : (m.attempts_remaining != null ? `剩 ${m.attempts_remaining} 次` : (m.attempts_note || '—'));
-    metaHost.appendChild(kvList([
+    const rem = m.attempts_unlimited ? '不限' : (m.attempts_remaining != null ? `剩 ${m.attempts_remaining} 次` : (m.attempts_note || m.attempts_text || '—'));
+    const scoreVal = m.score_text || m.score_note || item.score || '';
+    const rows = [
       ['开始时间', m.start_text || '—'],
       ['截止时间', m.end_text || item.deadline || '—'],
       ['考试时长', m.duration_text || '—'],
       ['剩余次数', rem],
-    ]));
+    ];
+    if (scoreVal) { rows.push(['当前成绩', scoreVal]); }
+    if (m.submit_time) { rows.push(['最近提交', m.submit_time]); }
+    metaHost.appendChild(kvList(rows));
   }).catch(() => {
     clear(metaHost);
     metaHost.appendChild(el('div', 'small muted', '暂未读到考试元信息（可直接尝试干跑）。'));
