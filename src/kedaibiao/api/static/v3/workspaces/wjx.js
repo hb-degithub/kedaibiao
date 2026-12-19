@@ -297,7 +297,8 @@ export function renderWjxView(root, { client, trackJob }) {
   append(
     formWrap,
     field('问卷星链接', urlInp),
-    append(el('div', 'row'), field('作答模式', modeSel), field('作答偏好（可选）', prefInp)),
+    field('作答模式', modeSel),
+    field('作答偏好（可选）', prefInp),
     field('会话 Cookie（可选）', cookieInp),
     topActions,
   );
@@ -418,6 +419,19 @@ export function renderWjxView(root, { client, trackJob }) {
       append(header, leftTags, rightTags);
       box.appendChild(header);
       box.appendChild(el('div', 'q-stem', q.title));
+
+      // 展示题干/选项配图（通过本地安全代理 /api/wjx/image 加载，遵循严格 CSP）
+      const qImgs = Array.isArray(q.images) ? q.images : [];
+      if (qImgs.length) {
+        const imgRow = el('div', 'row');
+        for (const u of qImgs.slice(0, 6)) {
+          const im = el('img', 'captcha-img');
+          im.src = `/api/wjx/image?url=${encodeURIComponent(u)}`;
+          im.alt = `第 ${q.topic} 题配图`;
+          imgRow.appendChild(im);
+        }
+        box.appendChild(imgRow);
+      }
 
       const reasonText = (pItem && pItem.reason) || q.human_reason || '';
       if (reasonText && !q.page_manual && needsUser) {

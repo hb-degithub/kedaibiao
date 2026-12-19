@@ -355,6 +355,24 @@ class ConsoleHandler(BaseHTTPRequestHandler):
                 return self._json(200, {"ok": False, "error": "当前页面没有滑块验证码"})
             return self._json(200, {"ok": True, **info})
 
+        if path == "/api/wjx/image":
+            query = parse_qs(urlparse(self.path).query)
+            img_url = (query.get("url") or [""])[0]
+            from kedaibiao.platforms.wjx.solver import fetch_wjx_image_bytes  # noqa: PLC0415
+
+            fetched = fetch_wjx_image_bytes(img_url) if img_url else None
+            if fetched is None:
+                self._send(404, b"image not available", "text/plain")
+                return
+            mime, data = fetched
+            self.send_response(200)
+            self.send_header("Content-Type", mime)
+            self.send_header("Content-Length", str(len(data)))
+            self.send_header("Cache-Control", "private, max-age=300")
+            self.end_headers()
+            self.wfile.write(data)
+            return
+
         if path in ("/api/platforms/chaoxing/live", "/api/wjx/live"):
             query = parse_qs(urlparse(self.path).query)
             job_id = (query.get("job") or [""])[0]

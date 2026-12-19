@@ -3108,7 +3108,7 @@ function renderCurrentView() {
   } else if (state.route.view === 'bank') {
     renderBankView(root, seq);
   } else if (state.route.view === 'wjx') {
-    import('./workspaces/wjx.js?v=1').then((mod) => {
+    import('./workspaces/wjx.js?v=3').then((mod) => {
       if (state.seq !== seq) { return; }
       mod.renderWjxView(root, { client, trackJob });
     }).catch((e) => {

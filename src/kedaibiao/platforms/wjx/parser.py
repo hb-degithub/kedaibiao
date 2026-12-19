@@ -17,12 +17,14 @@ import re
 from dataclasses import dataclass, field
 from html.parser import HTMLParser
 from typing import Any
-from urllib.parse import urlparse
+from urllib.parse import urljoin, urlparse
 
 #: 允许访问的问卷星域名后缀（防止 SSRF 指向内网或无关站点）
 ALLOWED_WJX_HOSTS: tuple[str, ...] = (
     "wjx.cn",
+    "wjx.com",
     "wjx.top",
+    "wjx.net",
     "sojump.com",
     "sojump.cn",
 )
@@ -54,12 +56,15 @@ PAGE_MANUAL_KINDS: frozenset[str] = frozenset(
 
 #: 涉及个人真实身份/隐私的关键词（命中后默认交给用户自己填，不让 AI 编造）
 _PERSONAL_INFO_KEYWORDS: tuple[str, ...] = (
+    "基本信息",
+    "个人信息",
     "姓名",
     "真实姓名",
     "您的名字",
     "你的名字",
     "学号",
     "工号",
+    "员工编号",
     "手机号",
     "手机号码",
     "联系电话",
@@ -82,6 +87,7 @@ _PERSONAL_INFO_KEYWORDS: tuple[str, ...] = (
     "班级",
     "所在班级",
     "专业班级",
+    "部门",
 )
 
 #: 问卷被关闭/限权的常见提示文案
@@ -139,6 +145,7 @@ class WjxOption:
     label: str
     value: str = ""
     has_other_input: bool = False
+    images: list[str] = field(default_factory=list)
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -146,6 +153,7 @@ class WjxOption:
             "label": self.label,
             "value": self.value,
             "has_other_input": self.has_other_input,
+            "images": list(self.images),
         }
 
     @classmethod
@@ -155,6 +163,7 @@ class WjxOption:
             label=str(data.get("label") or ""),
             value=str(data.get("value") or ""),
             has_other_input=bool(data.get("has_other_input")),
+            images=[str(u) for u in (data.get("images") or [])],
         )
 
 
@@ -520,7 +529,19 @@ def _clean_title(raw: str) -> tuple[str, int | None]:
     return t, num
 
 
-def _extract_images(block: _Node) -> list[str]:
+def normalize_image_url(src: str, *, base_url: str = "https://www.wjx.cn/") -> str:
+    """规范化问卷星图片地址（兼容 ``//pubnew.paperol.cn/...`` 协议相对链接与站内相对路径）。"""
+    raw = (src or "").strip()
+    if not raw or raw.startswith("data:"):
+        return ""
+    if raw.startswith("//"):
+        return "https:" + raw
+    if raw.startswith(("http://", "https://")):
+        return raw
+    return urljoin(base_url or "https://www.wjx.cn/", raw)
+
+
+def _extract_images(block: _Node, *, base_url: str = "https://www.wjx.cn/") -> list[str]:
     imgs: list[str] = []
     for node in _walk(block):
         if node.tag == "img":
@@ -530,12 +551,15 @@ def _extract_images(block: _Node) -> list[str]:
                 or node.attrs.get("src")
                 or ""
             ).strip()
-            if src and not src.startswith("data:") and src not in imgs:
-                imgs.append(src)
+            norm = normalize_image_url(src, base_url=base_url)
+            if norm and norm not in imgs:
+                imgs.append(norm)
     return imgs
 
 
-def _parse_question_block(block: _Node, fallback_index: int, page: int) -> WjxQuestion | None:
+def _parse_question_block(
+    block: _Node, fallback_index: int, page: int, *, base_url: str = "https://www.wjx.cn/"
+) -> WjxQuestion | None:
     raw_type = (block.attrs.get("type") or "").strip()
     topic_attr = _opt_int(block.attrs.get("topic"))
     div_id = block.attrs.get("id") or ""
@@ -559,7 +583,7 @@ def _parse_question_block(block: _Node, fallback_index: int, page: int) -> WjxQu
         or _first_by_class(block, "req") is not None
         or (title_node is not None and "*" in _text(title_node)[:4])
     )
-    images = _extract_images(block)
+    images = _extract_images(block, base_url=base_url)
     block_text = _text(block)
 
     # 1) 显式不可自动完成的页面手动题型
@@ -702,7 +726,7 @@ def _parse_question_block(block: _Node, fallback_index: int, page: int) -> WjxQu
         or _has_class(n, "ui-radio")
     ]
     if checkboxes:
-        opts = _extract_choice_options(block, multi=True)
+        opts = _extract_choice_options(block, multi=True, base_url=base_url)
         if opts:
             return apply_human_policy(
                 WjxQuestion(
@@ -714,7 +738,7 @@ def _parse_question_block(block: _Node, fallback_index: int, page: int) -> WjxQu
                 )
             )
     if radios:
-        opts = _extract_choice_options(block, multi=False)
+        opts = _extract_choice_options(block, multi=False, base_url=base_url)
         if opts:
             return apply_human_policy(
                 WjxQuestion(
@@ -736,15 +760,7 @@ def _parse_question_block(block: _Node, fallback_index: int, page: int) -> WjxQu
     ]
     if text_inputs:
         if len(text_inputs) > 1:
-            blanks: list[str] = []
-            for idx, inp in enumerate(text_inputs, start=1):
-                lbl = (
-                    inp.attrs.get("placeholder")
-                    or inp.attrs.get("title")
-                    or inp.attrs.get("name")
-                    or f"第 {idx} 空"
-                ).strip()
-                blanks.append(lbl)
+            blanks = _extract_multi_fill_labels(block, text_inputs)
             return apply_human_policy(
                 WjxQuestion(
                     qid=qid, topic=topic, kind="multi_fill", title=title or f"第 {topic} 题",
@@ -772,7 +788,45 @@ def _parse_question_block(block: _Node, fallback_index: int, page: int) -> WjxQu
     )
 
 
-def _extract_choice_options(block: _Node, *, multi: bool) -> list[WjxOption]:
+def _extract_multi_fill_labels(block: _Node, text_inputs: list[_Node]) -> list[str]:
+    """为多项填空（type=9）提取每个空对应的行标签（如 ``<span class="itemTitleSpan">姓名：</span>``）。"""
+    tr_labels: list[str] = []
+    for node in _walk(block):
+        if node.tag != "tr":
+            continue
+        has_input = any(
+            n.tag == "textarea"
+            or (
+                n.tag == "input"
+                and (n.attrs.get("type") or "text").lower()
+                in ("text", "number", "tel", "email", "url", "search", "")
+            )
+            for n in _walk(node)
+        )
+        if not has_input:
+            continue
+        title_span = _first_by_class(node, "itemTitleSpan") or _first_by_class(node, "rowtitlediv")
+        first_td = next((n for n in _walk(node) if n.tag in ("td", "th")), None)
+        raw_lbl = (_text(title_span) or _text(first_td)).strip().rstrip("：:")
+        tr_labels.append(raw_lbl)
+
+    blanks: list[str] = []
+    for idx, inp in enumerate(text_inputs):
+        row_lbl = tr_labels[idx] if idx < len(tr_labels) else ""
+        lbl = (
+            row_lbl
+            or inp.attrs.get("placeholder")
+            or inp.attrs.get("title")
+            or inp.attrs.get("name")
+            or f"第 {idx + 1} 空"
+        ).strip().rstrip("：:")
+        blanks.append(lbl or f"第 {idx + 1} 空")
+    return blanks
+
+
+def _extract_choice_options(
+    block: _Node, *, multi: bool, base_url: str = "https://www.wjx.cn/"
+) -> list[WjxOption]:
     wrapper_cls = "ui-checkbox" if multi else "ui-radio"
     input_type = "checkbox" if multi else "radio"
     wrappers = [n for n in _walk(block) if _has_class(n, wrapper_cls)]
@@ -787,7 +841,8 @@ def _extract_choice_options(block: _Node, *, multi: bool) -> list[WjxOption]:
             lbl_node = _first_by_class(wrap, "label") or next(
                 (n for n in _walk(wrap) if n.tag == "label"), None
             )
-            label = _text(lbl_node) or _text(wrap)
+            opt_imgs = _extract_images(wrap, base_url=base_url)
+            label = _text(lbl_node) or _text(wrap) or (f"图片选项 {idx}" if opt_imgs else "")
             has_other = any(
                 n.tag == "input" and (n.attrs.get("type") or "text").lower() == "text"
                 for n in _walk(wrap)
@@ -795,7 +850,13 @@ def _extract_choice_options(block: _Node, *, multi: bool) -> list[WjxOption]:
             val = (inp.attrs.get("value") if inp else "") or str(idx)
             if label:
                 options.append(
-                    WjxOption(index=len(options) + 1, label=label, value=val, has_other_input=has_other)
+                    WjxOption(
+                        index=len(options) + 1,
+                        label=label,
+                        value=val,
+                        has_other_input=has_other,
+                        images=opt_imgs,
+                    )
                 )
         return options
 
@@ -809,7 +870,8 @@ def _extract_choice_options(block: _Node, *, multi: bool) -> list[WjxOption]:
         if inp is None:
             continue
         lbl_node = next((n for n in _walk(li) if n.tag == "label"), None)
-        label = _text(lbl_node) or _text(li)
+        opt_imgs = _extract_images(li, base_url=base_url)
+        label = _text(lbl_node) or _text(li) or (f"图片选项 {len(options) + 1}" if opt_imgs else "")
         has_other = any(
             n.tag == "input" and (n.attrs.get("type") or "text").lower() == "text"
             for n in _walk(li)
@@ -821,6 +883,7 @@ def _extract_choice_options(block: _Node, *, multi: bool) -> list[WjxOption]:
                     label=label,
                     value=inp.attrs.get("value") or str(len(options) + 1),
                     has_other_input=has_other,
+                    images=opt_imgs,
                 )
             )
     if options:
@@ -978,7 +1041,7 @@ def parse_survey_html(html: str, *, url: str = "") -> WjxSurvey:
     max_page = 1
     for idx, (block, page) in enumerate(blocks, start=1):
         max_page = max(max_page, page)
-        parsed = _parse_question_block(block, idx, page)
+        parsed = _parse_question_block(block, idx, page, base_url=url or "https://www.wjx.cn/")
         if parsed is not None:
             questions.append(parsed)
 
@@ -1019,7 +1082,13 @@ EXTRACT_SURVEY_JS = r"""(() => {
     let title = clean(titleNode ? titleNode.innerText : '');
     title = title.replace(/^\*?\s*\d+\s*[.、．]\s*/, '').replace(/^\*\s*/, '').replace(/\s*\*$/, '').trim();
     const req = el.getAttribute('req') === '1' || !!el.querySelector('.req');
-    const imgs = Array.from(el.querySelectorAll('img')).map(i => i.getAttribute('data-original') || i.src).filter(u => u && !u.startsWith('data:'));
+    const normImg = (u) => {
+      const s = String(u || '').trim();
+      if (!s || s.startsWith('data:')) return '';
+      if (s.startsWith('//')) return location.protocol + s;
+      try { return new URL(s, location.href).href; } catch (e) { return s; }
+    };
+    const imgs = Array.from(el.querySelectorAll('img')).map(i => normImg(i.getAttribute('data-original') || i.getAttribute('data-src') || i.src)).filter(Boolean);
     const fs = el.closest('fieldset[id^="fieldset"], div.fieldset[id^="fieldset"]');
     const page = fs ? (parseInt((fs.id.match(/\d+/) || ['1'])[0], 10) || 1) : 1;
     const textAll = clean(el.innerText);
@@ -1132,7 +1201,12 @@ EXTRACT_SURVEY_JS = r"""(() => {
         const inputs = Array.from(el.querySelectorAll('textarea, input[type=text], input[type=number], input[type=tel], input[type=email], input:not([type])'));
         if (inputs.length > 1) {
           kind = 'multi_fill';
-          blanks = inputs.map((inp, i) => clean(inp.placeholder || inp.title || inp.name || ('第 ' + (i + 1) + ' 空')));
+          blanks = inputs.map((inp, i) => {
+            const tr = inp.closest('tr');
+            const span = tr && (tr.querySelector('.itemTitleSpan, .rowtitlediv') || tr.querySelector('td, th'));
+            const rowLbl = clean(span ? span.innerText : '').replace(/[：:]\s*$/, '');
+            return rowLbl || clean(inp.placeholder || inp.title || inp.name || ('第 ' + (i + 1) + ' 空'));
+          });
         } else if (inputs.length === 1) {
           kind = (inputs[0].tagName.toLowerCase() === 'textarea' || rawType === '2') ? 'textarea' : 'text';
         }

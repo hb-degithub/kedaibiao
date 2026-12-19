@@ -105,6 +105,10 @@ class TestWjxParser(unittest.TestCase):
             "https://www.wjx.cn/vm/abc123.aspx",
         )
         self.assertEqual(
+            validate_wjx_url("https://ks.wjx.com/vm/eFZZ7wt.aspx#"),
+            "https://ks.wjx.com/vm/eFZZ7wt.aspx#",
+        )
+        self.assertEqual(
             validate_wjx_url("ks.wjx.top/vj/xyz.aspx"),
             "https://ks.wjx.top/vj/xyz.aspx",
         )
@@ -167,6 +171,47 @@ class TestWjxParser(unittest.TestCase):
         s = parse_survey_html("<html><body><div>抱歉，该问卷已停止收集</div></body></html>")
         self.assertEqual(s.questions, [])
         self.assertIn("停止收集", s.blocked_reason)
+
+    def test_parse_real_type9_multi_fill_table_labels(self) -> None:
+        html = (
+            "<div class='field' topic='1' id='div1' req='1' type='9'>"
+            "<div class='field-label'><div class='topichtml'>基本信息：</div></div>"
+            "<table class='matrix-rating'><tbody>"
+            "<tr id='drv1_1t'><td><span class='itemTitleSpan'>姓名：</span></td></tr>"
+            "<tr id='drv1_1'><td><span class='itemTitleSpan'>姓名：</span></td>"
+            "<td><textarea id='q1_0' name='q1_0'></textarea></td></tr>"
+            "<tr id='drv1_2'><td><span class='itemTitleSpan'>部门：</span></td>"
+            "<td><textarea id='q1_1' name='q1_1'></textarea></td></tr>"
+            "<tr id='drv1_3'><td><span class='itemTitleSpan'>员工编号:</span></td>"
+            "<td><textarea id='q1_2' name='q1_2'></textarea></td></tr>"
+            "</tbody></table></div>"
+        )
+        s = parse_survey_html(html, url="https://ks.wjx.com/vm/test.aspx")
+        self.assertEqual(len(s.questions), 1)
+        q = s.questions[0]
+        self.assertEqual(q.kind, "multi_fill")
+        self.assertEqual(q.blanks, ["姓名", "部门", "员工编号"])
+        self.assertTrue(q.needs_human)
+        self.assertFalse(q.page_manual)
+
+    def test_parse_protocol_relative_images_and_ssrf_guard(self) -> None:
+        from kedaibiao.platforms.wjx.solver import fetch_wjx_image_bytes
+
+        html = (
+            "<div class='field' topic='1' id='div1' type='3'>"
+            "<div class='field-label'><div class='topichtml'>看图回答"
+            "<img src='//pubnew.paperol.cn/2026/fig1.png'></div></div>"
+            "<div class='ui-radio'><input type='radio' value='1'>"
+            "<div class='label'><img src='/upload/optA.png'></div></div>"
+            "</div>"
+        )
+        s = parse_survey_html(html, url="https://ks.wjx.com/vm/test.aspx")
+        q = s.questions[0]
+        self.assertIn("https://pubnew.paperol.cn/2026/fig1.png", q.images)
+        self.assertEqual(q.options[0].images, ["https://ks.wjx.com/upload/optA.png"])
+        # 内网/回环图片地址必须被代理拦截
+        self.assertIsNone(fetch_wjx_image_bytes("http://127.0.0.1:8765/secret.png"))
+        self.assertIsNone(fetch_wjx_image_bytes("http://localhost/secret.png"))
 
 
 class TestWjxSolverAndFiller(unittest.IsolatedAsyncioTestCase):
@@ -242,6 +287,23 @@ class TestWjxSolverAndFiller(unittest.IsolatedAsyncioTestCase):
         ok, _, _, reason = validate_answer_for_question(q8, 150)
         self.assertFalse(ok)
         self.assertIn("超出范围", reason)
+
+    async def test_solver_calls_llm_complete_interface(self) -> None:
+        """回归：LLMAnswerer 暴露的是 complete(system, user, max_tokens=...) 而非 _chat。"""
+        survey = parse_survey_html(SAMPLE_WJX_HTML, url="https://ks.wjx.com/vm/test.aspx")
+        calls: list[tuple[str, str, int]] = []
+
+        class FakeLLMAnswerer:
+            async def complete(self, system: str, user: str, *, max_tokens: int = 1200) -> str:
+                calls.append((system, user, max_tokens))
+                return json.dumps({"answers": [{"qid": "div1", "answer": 1, "confidence": 0.9}]})
+
+        plan = await plan_answers(survey, llm=FakeLLMAnswerer(), mode="exam")
+        self.assertTrue(calls)
+        self.assertGreaterEqual(calls[0][2], 4000)
+        q1 = next(it for it in plan.items if it.qid == "div1")
+        self.assertEqual(q1.answer, 1)
+        self.assertFalse(q1.needs_human)
 
 
 if __name__ == "__main__":

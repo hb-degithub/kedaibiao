@@ -13,11 +13,16 @@
 
 from __future__ import annotations
 
+import base64
+import ipaddress
 import json
 import logging
 import re
+import socket
+import urllib.request
 from dataclasses import dataclass, field
 from typing import Any
+from urllib.parse import urlparse
 
 from kedaibiao.platforms.wjx.parser import (
     PAGE_MANUAL_KINDS,
@@ -376,23 +381,35 @@ def _extract_json_object(raw: str) -> dict[str, Any]:
     m = _JSON_BLOCK_RE.search(text)
     if m:
         text = m.group(1).strip()
-    try:
-        obj = json.loads(text)
-        return obj if isinstance(obj, dict) else {}
-    except json.JSONDecodeError:
-        start = text.find("{")
-        end = text.rfind("}")
-        if start >= 0 and end > start:
-            try:
-                obj = json.loads(text[start : end + 1])
-                return obj if isinstance(obj, dict) else {}
-            except json.JSONDecodeError:
-                return {}
-        return {}
+    from kedaibiao.tasks.llm import _repair_json_escapes  # noqa: PLC0415
+
+    for candidate in (text, _repair_json_escapes(text)):
+        try:
+            obj = json.loads(candidate)
+            if isinstance(obj, dict):
+                return obj
+        except json.JSONDecodeError:
+            start = candidate.find("{")
+            end = candidate.rfind("}")
+            if start >= 0 and end > start:
+                try:
+                    obj = json.loads(candidate[start : end + 1])
+                    if isinstance(obj, dict):
+                        return obj
+                except json.JSONDecodeError:
+                    continue
+    return {}
 
 
 async def _call_llm_json(llm: Any, messages: list[dict[str, str]]) -> dict[str, Any]:
-    """兼容 LLMAnswerer._chat / 自定义 async callable。"""
+    """调用大模型接口：优先走 ``LLMAnswerer.complete(system, user)``，兼容单测可调用替身。"""
+    system_msg = next((m["content"] for m in messages if m.get("role") == "system"), "")
+    user_msg = "\n\n".join(m["content"] for m in messages if m.get("role") != "system")
+    if hasattr(llm, "complete"):
+        cfg_max = getattr(getattr(llm, "config", None), "max_tokens", None) or 0
+        max_tokens = max(4000, int(cfg_max))
+        raw = await llm.complete(system_msg, user_msg, max_tokens=max_tokens)
+        return _extract_json_object(str(raw or ""))
     if hasattr(llm, "_chat"):
         raw = await llm._chat(messages)
         return _extract_json_object(str(raw or ""))
@@ -404,6 +421,134 @@ async def _call_llm_json(llm: Any, messages: list[dict[str, str]]) -> dict[str, 
             return res
         return _extract_json_object(str(res or ""))
     return {}
+
+
+def fetch_wjx_image_bytes(
+    url: str, *, timeout: float = 15.0, max_bytes: int = 5 * 1024 * 1024
+) -> tuple[str, bytes] | None:
+    """安全拉取问卷星题目/选项配图（拒绝内网/回环地址与非图片响应，返回 ``(mime, bytes)``）。"""
+    raw = str(url or "").strip()
+    if raw.startswith("//"):
+        raw = "https:" + raw
+    parsed = urlparse(raw)
+    if parsed.scheme not in ("http", "https") or not parsed.hostname:
+        return None
+    host = parsed.hostname.lower().strip(".")
+    if host in ("localhost",) or host.endswith(".local"):
+        return None
+    try:
+        infos = socket.getaddrinfo(host, None)
+        for info in infos:
+            ip = ipaddress.ip_address(info[4][0])
+            if ip.is_private or ip.is_loopback or ip.is_link_local or ip.is_reserved or ip.is_multicast:
+                return None
+    except OSError:
+        return None
+
+    req = urllib.request.Request(
+        raw,
+        headers={
+            "User-Agent": (
+                "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
+                "(KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
+            ),
+            "Referer": "https://www.wjx.cn/",
+            "Accept": "image/*,*/*;q=0.8",
+        },
+    )
+    try:
+        with urllib.request.urlopen(req, timeout=timeout) as resp:  # noqa: S310 - 已拦截私网与非 http(s)
+            data = resp.read(max_bytes + 1)
+            if not data or len(data) > max_bytes:
+                return None
+            ctype = (resp.headers.get("Content-Type") or "").split(";", 1)[0].strip().lower()
+            if not ctype.startswith("image/"):
+                # 兜底按魔数识别
+                if data.startswith(b"\x89PNG"):
+                    ctype = "image/png"
+                elif data.startswith(b"\xff\xd8\xff"):
+                    ctype = "image/jpeg"
+                elif data.startswith((b"GIF87a", b"GIF89a")):
+                    ctype = "image/gif"
+                elif data[:4] == b"RIFF" and data[8:12] == b"WEBP":
+                    ctype = "image/webp"
+                else:
+                    return None
+            return ctype, data
+    except Exception:  # noqa: BLE001
+        log.debug("拉取问卷配图失败: %s", raw, exc_info=True)
+        return None
+
+
+async def _call_llm_multimodal_json(
+    llm: Any,
+    survey: WjxSurvey,
+    question: WjxQuestion,
+    *,
+    mode: str,
+    instruction: str,
+) -> dict[str, Any]:
+    """带图题专用多模态调用：把题干与选项配图以 base64 data URL 喂给视觉模型。"""
+    import asyncio  # noqa: PLC0415
+
+    messages = _build_batch_prompt(survey, [question], mode=mode, instruction=instruction)
+    system_msg = messages[0]["content"]
+    user_text = messages[1]["content"]
+
+    img_urls: list[tuple[str, str]] = []
+    seen_urls: set[str] = set()
+    for idx, u in enumerate(question.images, start=1):
+        if u and u not in seen_urls:
+            seen_urls.add(u)
+            img_urls.append((f"题干配图 {idx}", u))
+    for opt in question.options:
+        for u in opt.images:
+            if u and u not in seen_urls:
+                seen_urls.add(u)
+                img_urls.append((f"选项 {opt.index}（{opt.label}）配图", u))
+
+    content_parts: list[dict[str, Any]] = [{"type": "text", "text": user_text}]
+    loaded = 0
+    for desc, u in img_urls[:6]:
+        fetched = await asyncio.to_thread(fetch_wjx_image_bytes, u)
+        if not fetched:
+            continue
+        mime, body = fetched
+        b64 = base64.b64encode(body).decode("ascii")
+        content_parts.append({"type": "text", "text": f"[{desc}]"})
+        content_parts.append({"type": "image_url", "image_url": {"url": f"data:{mime};base64,{b64}"}})
+        loaded += 1
+
+    if loaded == 0:
+        return {}
+
+    cfg = getattr(llm, "config", None)
+    if cfg is not None and hasattr(llm, "_http"):
+        base_url, api_key = cfg.vision_endpoint()
+        model = cfg.vision_model_name() or cfg.model
+        headers = {
+            "Authorization": f"Bearer {api_key}",
+            "Content-Type": "application/json",
+            "User-Agent": getattr(cfg, "user_agent", "Mozilla/5.0"),
+        }
+        payload = {
+            "model": model,
+            "temperature": cfg.temperature,
+            "max_tokens": max(4000, int(getattr(cfg, "max_tokens", 0) or 0)),
+            "messages": [
+                {"role": "system", "content": system_msg},
+                {"role": "user", "content": content_parts},
+            ],
+        }
+        resp = await llm._http().post_json(f"{base_url}/chat/completions", payload, headers=headers)
+        if not resp.ok:
+            raise RuntimeError(f"视觉模型 HTTP {resp.status}: {resp.text()[:200]}")
+        data = resp.json()
+        choices = data.get("choices") or []
+        raw_content = ((choices[0].get("message") or {}).get("content") or "") if choices else ""
+        return _extract_json_object(str(raw_content))
+
+    return await _call_llm_json(llm, messages)
 
 
 async def plan_answers(
@@ -428,12 +573,17 @@ async def plan_answers(
     # 先确保每题的策略标记完整
     questions = [apply_human_policy(q) for q in survey.questions]
     auto_candidates = [q for q in questions if not q.needs_human]
+    image_candidates = [
+        q for q in auto_candidates
+        if q.images or any(o.images for o in q.options)
+    ]
+    text_candidates = [q for q in auto_candidates if q not in image_candidates]
 
     llm_results: dict[str, dict[str, Any]] = {}
     llm_error = ""
-    if llm is not None and auto_candidates:
-        for i in range(0, len(auto_candidates), max(1, batch_size)):
-            chunk = auto_candidates[i : i + batch_size]
+    if llm is not None and text_candidates:
+        for i in range(0, len(text_candidates), max(1, batch_size)):
+            chunk = text_candidates[i : i + batch_size]
             messages = _build_batch_prompt(
                 survey, chunk, mode=clean_mode, instruction=instruction
             )
@@ -442,6 +592,24 @@ async def plan_answers(
             except Exception as exc:  # noqa: BLE001 - 单批失败交给人工，不拖垮整份问卷
                 log.warning("问卷星大模型作答失败：%s", exc)
                 llm_error = f"大模型调用失败：{exc}"
+                continue
+            for row in parsed.get("answers") or []:
+                if isinstance(row, dict) and row.get("qid"):
+                    llm_results[str(row["qid"])] = row
+
+    if llm is not None and image_candidates:
+        for q in image_candidates:
+            try:
+                parsed = await _call_llm_multimodal_json(
+                    llm, survey, q, mode=clean_mode, instruction=instruction
+                )
+            except Exception as exc:  # noqa: BLE001
+                log.warning("问卷星带图题视觉作答失败 %s：%s", q.qid, exc)
+                llm_results[q.qid] = {
+                    "qid": q.qid,
+                    "answer": None,
+                    "reason": f"带图题视觉识别失败（{exc}），请查看配图后手动填写",
+                }
                 continue
             for row in parsed.get("answers") or []:
                 if isinstance(row, dict) and row.get("qid"):
