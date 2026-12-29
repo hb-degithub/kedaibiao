@@ -885,6 +885,211 @@ class XkTaskModesTest(unittest.TestCase):
                 self.assertNotIn("[专业选修课（限选课）选课] Python(003)", st["succeeded_courses"])
                 self.assertEqual(len(st["succeeded_courses"]), 1)
 
+    def test_feishu_two_stage_status_report_and_immediate_error_alerts(self) -> None:
+        """验证：到达时间点 X 时自动推送整体战报（含尝试/成功/未成功/原因），且任何报错无视间隔立即告警。"""
+        from datetime import datetime, timedelta
+
+        with tempfile.TemporaryDirectory() as tmp:
+            cards: list[tuple[str, str, str]] = []
+            mgr = NeusoftXkSessionManager(Path(tmp), on_notify=lambda t, b, tpl: cards.append((t, b, tpl)))
+            mgr.save_session(
+                1,
+                {
+                    "token": "tok-1",
+                    "username": "u1",
+                    "campus": "1",
+                    "batches": [{"code": "PE", "name": "体育俱乐部选课"}],
+                },
+            )
+            calls = 0
+
+            async def fake_bind(self_c: Any, bid: str) -> str:
+                return "1"
+
+            async def fake_select(self_c: Any, bid: str, tct: str, cid: str, sec: str) -> dict[str, Any]:
+                nonlocal calls
+                calls += 1
+                if calls == 1:
+                    raise RuntimeError("HTTP 504 Gateway Timeout")
+                if calls == 2:
+                    return {"ok": False, "code": 500, "msg": "本轮次选课暂未开始"}
+                if datetime.now() < switch_dt:
+                    return {"ok": False, "code": 500, "msg": "本轮次选课暂未开始"}
+                return {"ok": True, "code": 200, "msg": "选课成功"}
+
+            async def fake_enrolled(self_c: Any, bid: str, **kwargs: Any) -> list[dict[str, Any]]:
+                return []
+
+            switch_dt = (datetime.now() + timedelta(seconds=4)).replace(microsecond=0)
+            soon_x = switch_dt.strftime("%Y-%m-%d %H:%M:%S")
+            with (
+                patch.object(NeusoftXkClient, "bind_batch", fake_bind),
+                patch.object(NeusoftXkClient, "select_course", fake_select),
+                patch.object(NeusoftXkClient, "fetch_enrolled_in_batch", fake_enrolled),
+            ):
+                mgr.start_task(
+                    1,
+                    {
+                        "mode": "chain",
+                        "chain_strategy": "interleave",
+                        "until_success": True,
+                        "keep_alive": False,
+                        "rate_switch_at": soon_x,
+                        "rate_before_seconds": 0.3,
+                        "rate_after_seconds": 0.3,
+                        "feishu_report_enabled": True,
+                        "feishu_report_before_minutes": 60,
+                        "feishu_report_after_minutes": 5,
+                        "stages": [
+                            {
+                                "batch_id": "PE",
+                                "batch_name": "体育俱乐部选课",
+                                "teaching_class_type": "TYKC",
+                                "mode": "targeted",
+                                "target_count": 0,
+                                "targets": [{"clazz_id": "P1", "secret_val": "s1", "course_name": "羽毛球"}],
+                            }
+                        ],
+                    },
+                )
+                for _ in range(160):
+                    st = mgr.status(1)["task"]
+                    if st["status"] not in ("running", "paused"):
+                        break
+                    time.sleep(0.05)
+                self.assertEqual(mgr.status(1)["task"]["status"], "succeeded")
+                # 1. HTTP 504 异常立刻触发了橙色告警卡片
+                self.assertTrue(any("异常提醒" in t and "504" in b for t, b, _ in cards))
+                # 2. 到达时间点 X 时自动推送了包含尝试/成功/未成功与整体原因的战报卡片
+                report_cards = [b for t, b, _ in cards if "整体状态战报" in t]
+                self.assertEqual(len(report_cards), 1)
+                self.assertIn("累计尝试", report_cards[0])
+                self.assertIn("整体原因", report_cards[0])
+                self.assertIn("本轮次选课暂未开始", report_cards[0])
+
+    def test_early_open_before_x_accelerates_and_prunes_sibling_sections(self) -> None:
+        """验证：早于时间点 X 提前开选时立刻加速不睡 60s，且选上同门课 001 后自动剪除 002/003 不浪费黄金时间。"""
+        from datetime import datetime, timedelta
+
+        with tempfile.TemporaryDirectory() as tmp:
+            mgr = NeusoftXkSessionManager(Path(tmp))
+            mgr.save_session(
+                1,
+                {
+                    "token": "tok-1",
+                    "username": "u1",
+                    "campus": "1",
+                    "batches": [
+                        {"code": "MAJOR", "name": "专业选修课（限选课）选课"},
+                        {"code": "PE", "name": "体育俱乐部选课"},
+                    ],
+                },
+            )
+            selected_cids: list[str] = []
+            fetch_calls = 0
+
+            async def fake_bind(self_c: Any, bid: str) -> str:
+                return "1"
+
+            async def fake_fetch(self_c: Any, *args: Any, **kwargs: Any) -> list[dict[str, Any]]:
+                nonlocal fetch_calls
+                fetch_calls += 1
+                return []
+
+            pe_tries = 0
+
+            async def fake_select(self_c: Any, bid: str, tct: str, cid: str, sec: str) -> dict[str, Any]:
+                nonlocal pe_tries
+                selected_cids.append(cid)
+                if cid == "PY001":
+                    return {"ok": True, "code": 200, "msg": "选课成功"}
+                if cid == "NET002":
+                    return {"ok": True, "code": 200, "msg": "选课成功"}
+                if cid == "PE058":
+                    pe_tries += 1
+                    if pe_tries == 1:
+                        return {"ok": False, "code": 500, "msg": "本班人数已满"}
+                    return {"ok": True, "code": 200, "msg": "选课成功"}
+                return {"ok": False, "code": 500, "msg": "不应浪费请求到同课平行班"}
+
+            async def fake_enrolled(self_c: Any, bid: str, **kwargs: Any) -> list[dict[str, Any]]:
+                return []
+
+            future_x = (datetime.now() + timedelta(hours=1)).strftime("%Y-%m-%d %H:%M:%S")
+            t0 = time.monotonic()
+            with (
+                patch.object(NeusoftXkClient, "bind_batch", fake_bind),
+                patch.object(NeusoftXkClient, "fetch_courses", fake_fetch),
+                patch.object(NeusoftXkClient, "select_course", fake_select),
+                patch.object(NeusoftXkClient, "fetch_enrolled_in_batch", fake_enrolled),
+            ):
+                mgr.start_task(
+                    1,
+                    {
+                        "mode": "chain",
+                        "chain_strategy": "interleave",
+                        "until_success": True,
+                        "keep_alive": False,
+                        "click_interval_ms": 250,
+                        "batch_switch_interval_ms": 250,
+                        "rate_switch_at": future_x,
+                        "rate_before_seconds": 60,
+                        "rate_after_seconds": 0.25,
+                        "stages": [
+                            {
+                                "batch_id": "MAJOR",
+                                "batch_name": "专业选修课（限选课）选课",
+                                "teaching_class_type": "TJKC",
+                                "mode": "targeted",
+                                "target_count": 0,
+                                "targets": [
+                                    {"clazz_id": "PY001", "secret_val": "s1", "course_no": "C_PY", "course_name": "Python", "class_no": "001"},
+                                    {"clazz_id": "PY002", "secret_val": "s2", "course_no": "C_PY", "course_name": "Python", "class_no": "002"},
+                                    {"clazz_id": "PY003", "secret_val": "s3", "course_no": "C_PY", "course_name": "Python", "class_no": "003"},
+                                ],
+                            },
+                            {
+                                "batch_id": "MAJOR",
+                                "batch_name": "专业选修课（限选课）选课",
+                                "teaching_class_type": "TJKC",
+                                "mode": "targeted",
+                                "target_count": 0,
+                                "targets": [
+                                    {"clazz_id": "NET002", "secret_val": "s4", "course_no": "C_NET", "course_name": "互联网应用开发技术", "class_no": "002"},
+                                    {"clazz_id": "NET003", "secret_val": "s5", "course_no": "C_NET", "course_name": "互联网应用开发技术", "class_no": "003"},
+                                ],
+                            },
+                            {
+                                "batch_id": "PE",
+                                "batch_name": "体育俱乐部选课",
+                                "teaching_class_type": "TYKC",
+                                "mode": "targeted",
+                                "target_count": 0,
+                                "targets": [
+                                    {"clazz_id": "PE058", "secret_val": "s6", "course_no": "C_PE", "course_name": "体育（四）", "class_no": "058"},
+                                ],
+                            },
+                        ],
+                    },
+                )
+                for _ in range(120):
+                    st = mgr.status(1)["task"]
+                    if st["status"] not in ("running", "paused"):
+                        break
+                    time.sleep(0.05)
+                elapsed = time.monotonic() - t0
+                st = mgr.status(1)["task"]
+                self.assertEqual(st["status"], "succeeded")
+                self.assertEqual(len(st["succeeded_courses"]), 3)
+                # 绝不能因 future_x 而白睡 60 秒！
+                self.assertLess(elapsed, 5.0)
+                # 选上 PY001 和 NET002 后，绝不能再浪费请求打 PY002/PY003/NET003！
+                self.assertNotIn("PY002", selected_cids)
+                self.assertNotIn("PY003", selected_cids)
+                self.assertNotIn("NET003", selected_cids)
+                # 开选瞬间绝不能触发重型全表 fetch_courses
+                self.assertEqual(fetch_calls, 0)
+
 
 if __name__ == "__main__":
     unittest.main()

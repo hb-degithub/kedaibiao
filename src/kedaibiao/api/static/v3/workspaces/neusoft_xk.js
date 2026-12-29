@@ -269,6 +269,28 @@ export async function renderNeusoftXkTab(host, { client, isCurrentSeq }) {
   let chainStages = []; // 跨轮次接力阶段队列
   let planRestoredOnce = false;
   let savedPlanMeta = null;
+  // 提升到 renderWorkspace() 外部的持久化表单状态，切换子标签/切轮次/切分类绝不重置或误覆盖磁盘方案！
+  const planForm = {
+    chainStrategy: 'interleave', // 'interleave'（同开快速轮切） | 'serial'（顺序接力）
+    targetedQuota: 0, // 0=勾选的全抢，>0=备选志愿抢够 N 门即停
+    scheduled_start: '',
+    early_lead_minutes: 10,
+    rate_switch_at: '',
+    rate_before_seconds: 30,
+    rate_after_seconds: 1,
+    feishu_report_enabled: true,
+    feishu_report_at_switch: true,
+    feishu_report_before_minutes: 30,
+    feishu_report_after_minutes: 5,
+    poll_interval_ms: 2000,
+    click_interval_ms: 500,
+    until_success: true,
+    max_rounds: 50,
+    keep_alive: true,
+    keyword: '',
+  };
+  // 跨 renderWorkspace 保留已加载的轮次课程缓存，无需重复拉取
+  const batchCoursesCache = new Map();
 
   const loadStatus = async () => {
     stopNeusoftXkPolling();
@@ -782,6 +804,54 @@ export async function renderNeusoftXkTab(host, { client, isCurrentSeq }) {
     append(courseWrap, filterBar, courseTableHost);
     host.appendChild(card('二、可选课程筛选与实时余量', courseWrap));
 
+    // 首次进入工作区时，优先从服务端保存的方案恢复（跨设备/刷新/重登均不丢），其次回退 localStorage
+    const XK_PLAN_STORAGE_KEY = 'kedaibiao_xk_plan_v2';
+    if (!planRestoredOnce) {
+      planRestoredOnce = true;
+      let restored = (xkState?.plan && Object.keys(xkState.plan).length) ? xkState.plan : null;
+      if (!restored) {
+        try {
+          const raw = localStorage.getItem(XK_PLAN_STORAGE_KEY) || localStorage.getItem('kedaibiao_xk_plan_v1');
+          if (raw) { restored = JSON.parse(raw); }
+        } catch { /* ignore */ }
+      }
+      if (restored && typeof restored === 'object') {
+        savedPlanMeta = restored;
+        if (['targeted', 'any_available', 'swap', 'chain'].includes(restored.mode)) {
+          taskMode = restored.mode;
+        }
+        if (restored.chain_strategy || restored.strategy) {
+          planForm.chainStrategy = restored.chain_strategy || restored.strategy;
+        }
+        if (Array.isArray(restored.stages) && restored.stages.length) {
+          chainStages = restored.stages.map((s) => ({ ...s, _search: '' }));
+        }
+        if (Array.isArray(restored.targets) && restored.targets.length && !selectedIds.size) {
+          for (const t of restored.targets) {
+            if (t && t.clazz_id) { selectedIds.set(t.clazz_id, t); }
+          }
+        }
+        if (restored.target_count != null) { planForm.targetedQuota = Math.max(0, Number(restored.target_count) || 0); }
+        if (restored.swap_from && !swapFrom) { swapFrom = restored.swap_from; }
+        if (restored.swap_to && !swapTo) { swapTo = restored.swap_to; }
+        if (restored.scheduled_start != null) { planForm.scheduled_start = String(restored.scheduled_start || ''); }
+        if (restored.early_lead_minutes != null) { planForm.early_lead_minutes = Math.max(0, Number(restored.early_lead_minutes) || 0); }
+        if (restored.rate_switch_at != null) { planForm.rate_switch_at = String(restored.rate_switch_at || ''); }
+        if (restored.rate_before_seconds != null) { planForm.rate_before_seconds = Math.max(0.3, Number(restored.rate_before_seconds) || 30); }
+        if (restored.rate_after_seconds != null) { planForm.rate_after_seconds = Math.max(0.25, Number(restored.rate_after_seconds) || 1); }
+        if (restored.feishu_report_enabled !== undefined) { planForm.feishu_report_enabled = !!restored.feishu_report_enabled; }
+        if (restored.feishu_report_at_switch !== undefined) { planForm.feishu_report_at_switch = !!restored.feishu_report_at_switch; }
+        if (restored.feishu_report_before_minutes != null) { planForm.feishu_report_before_minutes = Math.max(0, Number(restored.feishu_report_before_minutes) || 0); }
+        if (restored.feishu_report_after_minutes != null) { planForm.feishu_report_after_minutes = Math.max(0, Number(restored.feishu_report_after_minutes) || 0); }
+        if (restored.poll_interval_ms != null) { planForm.poll_interval_ms = Number(restored.poll_interval_ms) || 2000; }
+        if (restored.click_interval_ms != null) { planForm.click_interval_ms = Number(restored.click_interval_ms) || 500; }
+        if (restored.until_success !== undefined) { planForm.until_success = !!restored.until_success; }
+        if (restored.max_rounds && Number(restored.max_rounds) > 0) { planForm.max_rounds = Number(restored.max_rounds); }
+        if (restored.keep_alive !== undefined) { planForm.keep_alive = !!restored.keep_alive; }
+        if (restored.keyword != null) { planForm.keyword = String(restored.keyword || ''); }
+      }
+    }
+
     // 4. 抢课 / 监控 / A→B 换课 / 跨轮次自动接力任务区
     const taskWrap = el('div', 'stack-md');
     const modeRow = el('div', 'row');
@@ -789,32 +859,58 @@ export async function renderNeusoftXkTab(host, { client, isCurrentSeq }) {
 
     const schedInp = makeDateTimeWheelPicker({
       title: '单轮次定时开抢时间',
+      value: planForm.scheduled_start,
       placeholder: '留空 = 立即开始（点击轮盘设定时）',
-      onChange: () => { if (typeof savePlanLocal === 'function') { savePlanLocal(); } },
+      onChange: (v) => { planForm.scheduled_start = v; if (typeof savePlanLocal === 'function') { savePlanLocal(); } },
     });
     const kwInp = el('input', 'input mono');
     kwInp.placeholder = '任意未满模式可选关键词过滤（如 篮球 / 艺术）';
+    kwInp.value = planForm.keyword;
     const pollMsInp = el('input', 'input mono');
-    pollMsInp.type = 'number'; pollMsInp.min = '1500'; pollMsInp.value = '2000';
+    pollMsInp.type = 'number'; pollMsInp.min = '1500'; pollMsInp.value = String(planForm.poll_interval_ms);
     const clickMsInp = el('input', 'input mono');
-    clickMsInp.type = 'number'; clickMsInp.min = '250'; clickMsInp.value = '500';
+    clickMsInp.type = 'number'; clickMsInp.min = '250'; clickMsInp.value = String(planForm.click_interval_ms);
     const maxRoundsInp = el('input', 'input mono');
-    maxRoundsInp.type = 'number'; maxRoundsInp.min = '0'; maxRoundsInp.max = '5000'; maxRoundsInp.value = '50';
+    maxRoundsInp.type = 'number'; maxRoundsInp.min = '0'; maxRoundsInp.max = '5000'; maxRoundsInp.value = String(planForm.max_rounds);
     const earlyLeadInp = el('input', 'input mono');
-    earlyLeadInp.type = 'number'; earlyLeadInp.min = '0'; earlyLeadInp.max = '240'; earlyLeadInp.value = '10';
+    earlyLeadInp.type = 'number'; earlyLeadInp.min = '0'; earlyLeadInp.max = '240'; earlyLeadInp.value = String(planForm.early_lead_minutes);
     const rateSwitchInp = makeDateTimeWheelPicker({
       title: '分时段变频时间点 X',
+      value: planForm.rate_switch_at,
       placeholder: '留空 = 不变速（点击轮盘选时间点 X）',
-      onChange: () => { if (typeof savePlanLocal === 'function') { savePlanLocal(); } },
+      onChange: (v) => { planForm.rate_switch_at = v; if (typeof savePlanLocal === 'function') { savePlanLocal(); } },
     });
     const rateBeforeInp = el('input', 'input mono');
-    rateBeforeInp.type = 'number'; rateBeforeInp.min = '0.5'; rateBeforeInp.max = '3600'; rateBeforeInp.step = '0.5'; rateBeforeInp.value = '30';
+    rateBeforeInp.type = 'number'; rateBeforeInp.min = '0.5'; rateBeforeInp.max = '3600'; rateBeforeInp.step = '0.5'; rateBeforeInp.value = String(planForm.rate_before_seconds);
     const rateAfterInp = el('input', 'input mono');
-    rateAfterInp.type = 'number'; rateAfterInp.min = '0.25'; rateAfterInp.max = '3600'; rateAfterInp.step = '0.25'; rateAfterInp.value = '1';
+    rateAfterInp.type = 'number'; rateAfterInp.min = '0.25'; rateAfterInp.max = '3600'; rateAfterInp.step = '0.25'; rateAfterInp.value = String(planForm.rate_after_seconds);
+
+    const feishuReportCb = el('input', '');
+    feishuReportCb.type = 'checkbox';
+    feishuReportCb.checked = planForm.feishu_report_enabled;
+    const feishuReportLbl = el('label', 'row small');
+    append(
+      feishuReportLbl,
+      feishuReportCb,
+      el('span', '', '开启飞书定时整体状态战报（任何报错/掉线永远实时告警，不受开关影响）'),
+    );
+    const feishuAtSwitchCb = el('input', '');
+    feishuAtSwitchCb.type = 'checkbox';
+    feishuAtSwitchCb.checked = planForm.feishu_report_at_switch;
+    const feishuAtSwitchLbl = el('label', 'row small');
+    append(
+      feishuAtSwitchLbl,
+      feishuAtSwitchCb,
+      el('span', '', '到达分时段变速时间点 X 时自动推送一次整体状态总结（含尝试/成功/未成功/原因汇总）'),
+    );
+    const feishuReportBeforeInp = el('input', 'input mono');
+    feishuReportBeforeInp.type = 'number'; feishuReportBeforeInp.min = '0'; feishuReportBeforeInp.max = '1440'; feishuReportBeforeInp.step = '1'; feishuReportBeforeInp.value = String(planForm.feishu_report_before_minutes);
+    const feishuReportAfterInp = el('input', 'input mono');
+    feishuReportAfterInp.type = 'number'; feishuReportAfterInp.min = '0'; feishuReportAfterInp.max = '1440'; feishuReportAfterInp.step = '0.5'; feishuReportAfterInp.value = String(planForm.feishu_report_after_minutes);
 
     const untilSuccessCb = el('input', '');
     untilSuccessCb.type = 'checkbox';
-    untilSuccessCb.checked = true;
+    untilSuccessCb.checked = planForm.until_success;
     const untilSuccessLbl = el('label', 'row small');
     append(untilSuccessLbl, untilSuccessCb, el('span', '', '关闭最大轮次限制（一直抢到成功为止，可随时点「停止任务」手动关闭）'));
 
@@ -822,7 +918,9 @@ export async function renderNeusoftXkTab(host, { client, isCurrentSeq }) {
     const maxRoundsWrap = el('div', 'row');
     const disableMaxRoundsBtn = btn('关闭轮次限制', 'btn-ghost btn-sm', () => {
       untilSuccessCb.checked = true;
+      planForm.until_success = true;
       syncParamVisibility();
+      savePlanLocal();
     });
     append(maxRoundsWrap, maxRoundsInp, disableMaxRoundsBtn);
     const maxRoundsField = field('最大轮次上限（填 0 或点右侧按钮=不限轮次）', maxRoundsWrap);
@@ -834,13 +932,10 @@ export async function renderNeusoftXkTab(host, { client, isCurrentSeq }) {
     untilSuccessCb.addEventListener('change', syncParamVisibility);
 
     const hbLbl = el('label', 'row small');
-    const hbCb = el('input', ''); hbCb.type = 'checkbox'; hbCb.checked = true;
+    const hbCb = el('input', ''); hbCb.type = 'checkbox'; hbCb.checked = planForm.keep_alive;
     append(hbLbl, hbCb, el('span', '', '开启双层自动保活（25 秒心跳 + 3 分钟会话续期；若仍掉线立刻推飞书告警，重登验证码后自动无缝续抢）'));
 
     // 双向持久化选课方案（后端服务端文件 + 浏览器 localStorage），刷新 / 重登 / 换手机电脑都不会清空
-    const XK_PLAN_STORAGE_KEY = 'kedaibiao_xk_plan_v2';
-    let chainStrategy = 'interleave'; // 'interleave'（同开快速轮切） | 'serial'（顺序接力）
-    let targetedQuota = 0; // 0=勾选的全抢，>0=备选志愿抢够 N 门即停
     const planSavedBadge = pill('', '');
     const updateSavedBadge = (iso) => {
       if (iso) {
@@ -853,40 +948,65 @@ export async function renderNeusoftXkTab(host, { client, isCurrentSeq }) {
       }
     };
 
-    const collectPlanSnapshot = () => ({
-      mode: taskMode,
-      chain_strategy: chainStrategy,
-      stages: chainStages.map((s) => ({
-        batch_id: s.batch_id || '',
-        batch_name: s.batch_name || '',
-        teaching_class_type: s.teaching_class_type || '',
-        mode: s.mode || 'targeted',
-        targets: s.targets || [],
-        target_count: Math.max(0, Number(s.target_count) || 0),
-        target_keywords: s.target_keywords || '',
-        keyword: s.keyword || s.target_keywords || '',
-        scheduled_start: s.scheduled_start || '',
-        end_time: s.end_time || '',
-        wait_for_open: false,
-        until_success: untilSuccessCb.checked,
-        max_rounds: untilSuccessCb.checked ? 0 : (Number(maxRoundsInp.value) || 50),
-      })),
-      targets: Array.from(selectedIds.values()),
-      target_count: targetedQuota,
-      swap_from: swapFrom,
-      swap_to: swapTo,
-      scheduled_start: schedInp.value.trim(),
-      early_lead_minutes: Math.max(0, Number(earlyLeadInp.value) || 0),
-      rate_switch_at: rateSwitchInp.value.trim(),
-      rate_before_seconds: Math.max(0.3, Number(rateBeforeInp.value) || 30),
-      rate_after_seconds: Math.max(0.25, Number(rateAfterInp.value) || 1),
-      poll_interval_ms: Number(pollMsInp.value) || 2000,
-      click_interval_ms: Number(clickMsInp.value) || 500,
-      until_success: untilSuccessCb.checked,
-      max_rounds: untilSuccessCb.checked ? 0 : (Number(maxRoundsInp.value) || 50),
-      keep_alive: hbCb.checked,
-      keyword: kwInp.value.trim(),
-    });
+    const syncPlanFormFromInputs = () => {
+      planForm.scheduled_start = schedInp.value.trim();
+      planForm.early_lead_minutes = Math.max(0, Number(earlyLeadInp.value) || 0);
+      planForm.rate_switch_at = rateSwitchInp.value.trim();
+      planForm.rate_before_seconds = Math.max(0.3, Number(rateBeforeInp.value) || 30);
+      planForm.rate_after_seconds = Math.max(0.25, Number(rateAfterInp.value) || 1);
+      planForm.feishu_report_enabled = feishuReportCb.checked;
+      planForm.feishu_report_at_switch = feishuAtSwitchCb.checked;
+      planForm.feishu_report_before_minutes = Math.max(0, Number(feishuReportBeforeInp.value) || 0);
+      planForm.feishu_report_after_minutes = Math.max(0, Number(feishuReportAfterInp.value) || 0);
+      planForm.poll_interval_ms = Number(pollMsInp.value) || 2000;
+      planForm.click_interval_ms = Number(clickMsInp.value) || 500;
+      planForm.until_success = untilSuccessCb.checked;
+      planForm.max_rounds = Number(maxRoundsInp.value) || 50;
+      planForm.keep_alive = hbCb.checked;
+      planForm.keyword = kwInp.value.trim();
+    };
+
+    const collectPlanSnapshot = () => {
+      syncPlanFormFromInputs();
+      return {
+        mode: taskMode,
+        chain_strategy: planForm.chainStrategy,
+        stages: chainStages.map((s) => ({
+          batch_id: s.batch_id || '',
+          batch_name: s.batch_name || '',
+          teaching_class_type: s.teaching_class_type || '',
+          mode: s.mode || 'targeted',
+          targets: s.targets || [],
+          target_count: Math.max(0, Number(s.target_count) || 0),
+          target_keywords: s.target_keywords || '',
+          keyword: s.keyword || s.target_keywords || '',
+          scheduled_start: s.scheduled_start || '',
+          end_time: s.end_time || '',
+          wait_for_open: false,
+          until_success: planForm.until_success,
+          max_rounds: planForm.until_success ? 0 : planForm.max_rounds,
+        })),
+        targets: Array.from(selectedIds.values()),
+        target_count: planForm.targetedQuota,
+        swap_from: swapFrom,
+        swap_to: swapTo,
+        scheduled_start: planForm.scheduled_start,
+        early_lead_minutes: planForm.early_lead_minutes,
+        rate_switch_at: planForm.rate_switch_at,
+        rate_before_seconds: planForm.rate_before_seconds,
+        rate_after_seconds: planForm.rate_after_seconds,
+        feishu_report_enabled: planForm.feishu_report_enabled,
+        feishu_report_at_switch: planForm.feishu_report_at_switch,
+        feishu_report_before_minutes: planForm.feishu_report_before_minutes,
+        feishu_report_after_minutes: planForm.feishu_report_after_minutes,
+        poll_interval_ms: planForm.poll_interval_ms,
+        click_interval_ms: planForm.click_interval_ms,
+        until_success: planForm.until_success,
+        max_rounds: planForm.until_success ? 0 : planForm.max_rounds,
+        keep_alive: planForm.keep_alive,
+        keyword: planForm.keyword,
+      };
+    };
 
     let autoSaveTimer = null;
     const persistPlan = async ({ silent = true } = {}) => {
@@ -912,58 +1032,13 @@ export async function renderNeusoftXkTab(host, { client, isCurrentSeq }) {
       autoSaveTimer = setTimeout(() => { persistPlan({ silent: true }); }, 600);
     };
 
-    // 首次进入工作区时，优先从服务端保存的方案恢复（跨设备/刷新/重登均不丢），其次回退 localStorage
-    if (!planRestoredOnce) {
-      planRestoredOnce = true;
-      let restored = (xkState?.plan && Object.keys(xkState.plan).length) ? xkState.plan : null;
-      if (!restored) {
-        try {
-          const raw = localStorage.getItem(XK_PLAN_STORAGE_KEY) || localStorage.getItem('kedaibiao_xk_plan_v1');
-          if (raw) { restored = JSON.parse(raw); }
-        } catch { /* ignore */ }
-      }
-      if (restored && typeof restored === 'object') {
-        savedPlanMeta = restored;
-        if (['targeted', 'any_available', 'swap', 'chain'].includes(restored.mode)) {
-          taskMode = restored.mode;
-        }
-        if (restored.chain_strategy || restored.strategy) {
-          chainStrategy = restored.chain_strategy || restored.strategy;
-        }
-        if (Array.isArray(restored.stages) && restored.stages.length) {
-          chainStages = restored.stages.map((s) => ({ ...s, _search: '' }));
-        }
-        if (Array.isArray(restored.targets) && restored.targets.length && !selectedIds.size) {
-          for (const t of restored.targets) {
-            if (t && t.clazz_id) { selectedIds.set(t.clazz_id, t); }
-          }
-        }
-        if (restored.target_count != null) { targetedQuota = Math.max(0, Number(restored.target_count) || 0); }
-        if (restored.swap_from && !swapFrom) { swapFrom = restored.swap_from; }
-        if (restored.swap_to && !swapTo) { swapTo = restored.swap_to; }
-        if (restored.scheduled_start != null) { schedInp.value = String(restored.scheduled_start || ''); }
-        if (restored.early_lead_minutes != null) { earlyLeadInp.value = String(restored.early_lead_minutes); }
-        if (restored.rate_switch_at != null) { rateSwitchInp.value = String(restored.rate_switch_at || ''); }
-        if (restored.rate_before_seconds != null) { rateBeforeInp.value = String(restored.rate_before_seconds); }
-        if (restored.rate_after_seconds != null) { rateAfterInp.value = String(restored.rate_after_seconds); }
-        if (restored.poll_interval_ms != null) { pollMsInp.value = String(restored.poll_interval_ms); }
-        if (restored.click_interval_ms != null) { clickMsInp.value = String(restored.click_interval_ms); }
-        if (restored.until_success !== undefined) { untilSuccessCb.checked = !!restored.until_success; }
-        if (restored.max_rounds && Number(restored.max_rounds) > 0) { maxRoundsInp.value = String(restored.max_rounds); }
-        if (restored.keep_alive !== undefined) { hbCb.checked = !!restored.keep_alive; }
-        if (restored.keyword != null) { kwInp.value = String(restored.keyword || ''); }
-      }
-    }
     updateSavedBadge(savedPlanMeta?.saved_at || xkState?.plan?.saved_at || '');
-    [earlyLeadInp, rateBeforeInp, rateAfterInp, pollMsInp, clickMsInp, maxRoundsInp, kwInp].forEach((inp) => {
+    [earlyLeadInp, rateBeforeInp, rateAfterInp, feishuReportBeforeInp, feishuReportAfterInp, pollMsInp, clickMsInp, maxRoundsInp, kwInp].forEach((inp) => {
       inp.addEventListener('change', savePlanLocal);
     });
-    [untilSuccessCb, hbCb].forEach((cb) => {
+    [untilSuccessCb, hbCb, feishuReportCb, feishuAtSwitchCb].forEach((cb) => {
       cb.addEventListener('change', savePlanLocal);
     });
-
-    // 按轮次缓存拉取到的课程，供多轮次灵活排课直接勾选（绝不自动默认乱塞课）
-    const batchCoursesCache = new Map();
     const makeEmptyStage = (preferredBid = '') => {
       const pickBatch = orderedBatches.find((b) => b.code === preferredBid)
         || orderedBatches.find((b) => b.can_select !== '0' && !chainStages.some((s) => s.batch_id === b.code))
@@ -1002,9 +1077,8 @@ export async function renderNeusoftXkTab(host, { client, isCurrentSeq }) {
       if (localLogs.length > 300) { localLogs.splice(0, localLogs.length - 300); }
       renderLogsBox(xkState?.task);
     };
+    let lastRenderedLogSig = '';
     const renderLogsBox = (t) => {
-      const wasNearBottom = taskLogHost.scrollHeight === 0
-        || (taskLogHost.scrollHeight - taskLogHost.scrollTop - taskLogHost.clientHeight) < 48;
       // 优先使用服务端持续累积的 activity_logs（保留多次启停与操作历史，绝不覆盖旧日志）
       const serverAct = Array.isArray(xkState?.activity_logs) ? xkState.activity_logs : [];
       const taskLogs = (t && Array.isArray(t.logs)) ? t.logs : [];
@@ -1015,6 +1089,17 @@ export async function renderNeusoftXkTab(host, { client, isCurrentSeq }) {
         const extra = localLogs.slice(-10).filter((x) => !tailSigs.has(`${x.time}|${x.text}`));
         if (extra.length) { merged = [...serverAct, ...extra]; }
       }
+      const headItem = merged[0] || {};
+      const tailItem = merged[merged.length - 1] || {};
+      const sig = `${merged.length}|${headItem.time || ''}|${tailItem.time || ''}|${tailItem.text || ''}`;
+      if (sig === lastRenderedLogSig && taskLogHost.childElementCount > 0) {
+        return;
+      }
+      const prevScrollTop = taskLogHost.scrollTop;
+      const wasEmpty = taskLogHost.childElementCount === 0;
+      const wasNearBottom = wasEmpty
+        || (taskLogHost.scrollHeight - taskLogHost.scrollTop - taskLogHost.clientHeight) < 48;
+      lastRenderedLogSig = sig;
       clear(taskLogHost);
       if (!merged.length) {
         taskLogHost.appendChild(el('div', 'muted', '暂无操作/任务日志。点击进入轮次、抓取课程、单选/退课或启动抢课任务后，每一步实时回执都会持续滚动追加在这里。'));
@@ -1035,14 +1120,16 @@ export async function renderNeusoftXkTab(host, { client, isCurrentSeq }) {
       }
       if (wasNearBottom) {
         taskLogHost.scrollTop = taskLogHost.scrollHeight;
+      } else {
+        taskLogHost.scrollTop = prevScrollTop;
       }
     };
 
-    const paintTaskMode = () => {
+    const paintTaskMode = ({ save = true } = {}) => {
       clear(modeRow);
       clear(modeDetailHost);
       syncParamVisibility();
-      savePlanLocal();
+      if (save) { savePlanLocal(); }
       [
         { id: 'targeted', label: '单轮次多选 / 备选志愿抢课' },
         { id: 'any_available', label: '任意未满课程自动选' },
@@ -1080,9 +1167,10 @@ export async function renderNeusoftXkTab(host, { client, isCurrentSeq }) {
         }
         const quotaInp = el('input', 'input mono');
         quotaInp.type = 'number'; quotaInp.min = '0'; quotaInp.max = '20';
-        quotaInp.value = String(targetedQuota);
+        quotaInp.value = String(planForm.targetedQuota);
         quotaInp.addEventListener('input', () => {
-          targetedQuota = Math.max(0, Number(quotaInp.value) || 0);
+          planForm.targetedQuota = Math.max(0, Number(quotaInp.value) || 0);
+          savePlanLocal();
         });
         modeDetailHost.appendChild(field(
           '目标抢课门数（0 = 全都要抢；填 1 或 2 = 备选志愿防崩盘，抢够即停）',
@@ -1188,8 +1276,8 @@ export async function renderNeusoftXkTab(host, { client, isCurrentSeq }) {
           { id: 'interleave', label: '⚡ 同开自动快速轮切（多轮交替抢，防卡死）' },
           { id: 'serial', label: '➡️ 按顺序接力（第1轮 → 第2轮 → 第3轮…）' },
         ].forEach((s) => {
-          stratRow.appendChild(btn(s.label, chainStrategy === s.id ? 'btn-primary btn-sm' : 'btn-soft btn-sm', () => {
-            chainStrategy = s.id;
+          stratRow.appendChild(btn(s.label, planForm.chainStrategy === s.id ? 'btn-primary btn-sm' : 'btn-soft btn-sm', () => {
+            planForm.chainStrategy = s.id;
             paintTaskMode();
           }));
         });
@@ -1538,7 +1626,6 @@ export async function renderNeusoftXkTab(host, { client, isCurrentSeq }) {
     const paintTaskSnapshot = (t) => {
       clear(taskBtnBar);
       clear(taskStatusHost);
-      clear(taskLogHost);
       const st = t || { status: 'idle', summary: '尚未启动任务', logs: [] };
       const running = st.status === 'running';
       const paused = st.status === 'paused';
@@ -1579,7 +1666,7 @@ export async function renderNeusoftXkTab(host, { client, isCurrentSeq }) {
         }));
         taskBtnBar.appendChild(btn(
           taskMode === 'chain'
-            ? (chainStrategy === 'interleave' ? '⚡ 启动多轮次同开快速切换' : '启动跨轮次顺序接力')
+            ? (planForm.chainStrategy === 'interleave' ? '⚡ 启动多轮次同开快速切换' : '启动跨轮次顺序接力')
             : '开始选课任务',
           'btn-primary btn-sm',
           async () => {
@@ -1600,42 +1687,10 @@ export async function renderNeusoftXkTab(host, { client, isCurrentSeq }) {
               toast('请先选择选课轮次和课程分类', 'warn');
               return;
             }
-            const cleanStages = chainStages.map((s) => ({
-              batch_id: s.batch_id,
-              batch_name: s.batch_name,
-              teaching_class_type: s.teaching_class_type || '',
-              mode: s.mode || 'targeted',
-              targets: s.targets || [],
-              target_count: Math.max(0, Number(s.target_count) || 0),
-              target_keywords: s.target_keywords || '',
-              keyword: s.keyword || s.target_keywords || '',
-              scheduled_start: s.scheduled_start || '',
-              end_time: s.end_time || '',
-              wait_for_open: false,
-              until_success: untilSuccessCb.checked,
-              max_rounds: untilSuccessCb.checked ? 0 : (Number(maxRoundsInp.value) || 50),
-            }));
             const payload = {
-              mode: taskMode,
-              chain_strategy: chainStrategy,
+              ...collectPlanSnapshot(),
               batch_id: xkState.active_batch_id,
               teaching_class_type: activeMenu,
-              scheduled_start: schedInp.value.trim(),
-              early_lead_minutes: Math.max(0, Number(earlyLeadInp.value) || 0),
-              rate_switch_at: rateSwitchInp.value.trim(),
-              rate_before_seconds: Math.max(0.3, Number(rateBeforeInp.value) || 30),
-              rate_after_seconds: Math.max(0.25, Number(rateAfterInp.value) || 1),
-              poll_interval_ms: Number(pollMsInp.value) || 2000,
-              click_interval_ms: Number(clickMsInp.value) || 500,
-              until_success: untilSuccessCb.checked,
-              max_rounds: untilSuccessCb.checked ? 0 : (Number(maxRoundsInp.value) || 50),
-              keep_alive: hbCb.checked,
-              keyword: kwInp.value.trim(),
-              targets: Array.from(selectedIds.values()),
-              target_count: targetedQuota,
-              swap_from: swapFrom,
-              swap_to: swapTo,
-              stages: cleanStages,
             };
             try {
               const snap = await client.controlNeusoftXkTask('start', payload);
@@ -1706,6 +1761,18 @@ export async function renderNeusoftXkTab(host, { client, isCurrentSeq }) {
       field('时间点 X 之前轮询间隔（秒）', rateBeforeInp),
       field('时间点 X 之后轮询间隔（秒）', rateAfterInp),
     );
+    const reportGrid = el('div', 'form-grid');
+    append(
+      reportGrid,
+      field('X 之前飞书战报间隔（分钟，0=仅到X点推一次）', feishuReportBeforeInp),
+      field('X 之后飞书战报间隔（分钟，0=关闭定时战报）', feishuReportAfterInp),
+    );
+    const syncReportVisibility = () => {
+      feishuAtSwitchLbl.hidden = !feishuReportCb.checked;
+      reportGrid.hidden = !feishuReportCb.checked;
+    };
+    feishuReportCb.addEventListener('change', syncReportVisibility);
+    syncReportVisibility();
     const paramGrid = el('div', 'form-grid');
     append(
       paramGrid,
@@ -1716,8 +1783,8 @@ export async function renderNeusoftXkTab(host, { client, isCurrentSeq }) {
       maxRoundsField,
     );
     syncParamVisibility();
-    append(taskWrap, modeRow, modeDetailHost, untilSuccessLbl, rateGrid, paramGrid, hbLbl, taskBtnBar, taskStatusHost, taskLogHost);
-    paintTaskMode();
+    append(taskWrap, modeRow, modeDetailHost, untilSuccessLbl, rateGrid, feishuReportLbl, feishuAtSwitchLbl, reportGrid, paramGrid, hbLbl, taskBtnBar, taskStatusHost, taskLogHost);
+    paintTaskMode({ save: false });
     paintTaskSnapshot(xkState.task);
     if (xkState.task && ['running', 'paused', 'need_relogin'].includes(xkState.task.status)) {
       ensureTaskPolling();

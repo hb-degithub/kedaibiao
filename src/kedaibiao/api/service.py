@@ -1674,8 +1674,8 @@ class ConsoleService:
                         console_base_url=cfg.feishu.console_base_url,
                     )
                     mon.feishu_client(cfg).send_card(card)
-            except Exception:  # noqa: BLE001
-                pass
+            except Exception as exc:  # noqa: BLE001
+                log.warning("东软选课飞书通知发送失败: %s", exc)
 
         with self._lock:
             if self._neusoft_xk is None:

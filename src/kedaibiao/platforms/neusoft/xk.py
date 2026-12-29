@@ -830,16 +830,11 @@ def _fmt_course_tag(item: dict[str, Any]) -> str:
 
 
 def _summarize_stage_courses(targets: list[dict[str, Any]], kw_list: list[str] | None = None) -> str:
-    """把一组待抢教学班汇总为紧凑可读串：如 ``Python语言程序设计基础×3、互联网应用开发技术×3``。"""
-    counts: dict[str, int] = {}
-    for t in targets:
-        n = str(t.get("course_name") or t.get("clazz_id") or "").strip()
-        if n:
-            counts[n] = counts.get(n, 0) + 1
-    parts = [f"{n}×{c}" if c > 1 else n for n, c in counts.items()]
+    """逐门列出本自选轮的全部待抢教学班（含课序号与教师），不再折叠成『×3』。"""
+    parts = [_fmt_course_tag(t) for t in targets]
     for kw in kw_list or []:
         parts.append(f"关键词:{kw}")
-    return "、".join(parts) if parts else "未指定课程"
+    return "、".join(p for p in parts if p) if parts else "未指定课程"
 
 
 def _is_already_enrolled_course_msg(msg: str) -> bool:
@@ -910,6 +905,120 @@ class XkTaskState:
             "succeeded_courses": list(self.succeeded_courses),
             "logs": list(self.logs[-300:]),
         }
+
+
+class _TaskReporter:
+    """抢课任务统计与分时段飞书状态战报推送器（任何异常独立实时告警，不受战报间隔影响）。"""
+
+    def __init__(
+        self,
+        notify_fn: Callable[[str, str, str], None],
+        *,
+        enabled: bool,
+        rate_switch_dt: datetime | None,
+        before_sec: float,
+        after_sec: float,
+        push_at_switch: bool = True,
+    ) -> None:
+        self._notify = notify_fn
+        self.enabled = enabled
+        self.rate_switch_dt = rate_switch_dt
+        self.before_sec = max(0.0, before_sec)
+        self.after_sec = max(0.0, after_sec)
+        self.push_at_switch = push_at_switch
+        self.attempts = 0
+        self.ok_count = 0
+        self.fail_count = 0
+        self.error_count = 0
+        self.major_round = 0
+        self.reasons: dict[str, int] = {}
+        self.stage_summary_fn: Callable[[], list[str]] | None = None
+        self.last_report_at = time.monotonic()
+        # 仅当任务在时间点 X 之前启动、真正跨过 X 时才触发“到达时间点 X”总结战报，避免 X 已过时一启动就误发
+        self._switch_pushed = bool(rate_switch_dt is not None and datetime.now() >= rate_switch_dt)
+        self._last_err_at: dict[str, float] = {}
+
+    def record_ok(self) -> None:
+        self.attempts += 1
+        self.ok_count += 1
+
+    def record_fail(self, reason: str) -> None:
+        self.attempts += 1
+        self.fail_count += 1
+        key = (reason or "未成功").strip()[:48]
+        self.reasons[key] = self.reasons.get(key, 0) + 1
+
+    def record_error(self, category: str, detail: str, *, count_as_attempt: bool = True) -> None:
+        if count_as_attempt:
+            self.attempts += 1
+            self.fail_count += 1
+        self.error_count += 1
+        key = (category or "请求异常").strip()[:48]
+        self.reasons[key] = self.reasons.get(key, 0) + 1
+        # 异常报告不受定时战报开关或间隔影响，任何报错都立即提醒（同类瞬时错 20s 轻防抖防打爆飞书限流）
+        now_m = time.monotonic()
+        if now_m - self._last_err_at.get(key, 0.0) >= 20.0:
+            self._last_err_at[key] = now_m
+            self._notify(
+                f"⚠️ 东软选课异常提醒 · {key}",
+                (
+                    f"详情：{detail}\n"
+                    f"累计统计：已尝试 **{self.attempts}** 次（成功 **{self.ok_count}** 次 / 未成功 **{self.fail_count}** 次 / 异常 **{self.error_count}** 次）\n"
+                    "后台已自动保护并继续运行（不会因单次网关抖动退出）。"
+                ),
+                "orange",
+            )
+
+    def build_report_body(self, phase_desc: str = "") -> str:
+        top_reasons = sorted(self.reasons.items(), key=lambda kv: (-kv[1], kv[0]))[:5]
+        reason_text = (
+            "、".join(f"{k}（{v}次）" for k, v in top_reasons)
+            if top_reasons
+            else "暂无失败记录"
+        )
+        lines = [
+            f"- 累计大轮：**第 {self.major_round} 大轮** ｜ 累计尝试：**{self.attempts}** 次",
+            f"- 成功：**{self.ok_count}** 次 ｜ 未成功：**{self.fail_count}** 次（其中异常/抖动 **{self.error_count}** 次）",
+            f"- 整体原因：{reason_text}",
+        ]
+        if phase_desc:
+            lines.append(f"- 当前节奏：{phase_desc}")
+        if self.stage_summary_fn is not None:
+            st_lines = self.stage_summary_fn()
+            if st_lines:
+                lines.append("\n**各轮次当前进度**")
+                lines.extend(st_lines)
+        return "\n".join(lines)
+
+    def push_status(self, title: str, *, phase_desc: str = "", template: str = "blue") -> None:
+        self.last_report_at = time.monotonic()
+        self._notify(title, self.build_report_body(phase_desc), template)
+
+    def maybe_push_periodic(self, *, phase: str, phase_desc: str) -> None:
+        if not self.enabled:
+            return
+        # 刚刚到达变速时间点 X 时，自动推送一次 X 之前阶段的完整整体状态战报
+        if self.rate_switch_dt is not None and phase == "after" and self.push_at_switch and not self._switch_pushed:
+            self._switch_pushed = True
+            self.push_status(
+                f"📊 到达时间点 {self.rate_switch_dt.strftime('%H:%M:%S')} · 选课整体状态战报",
+                phase_desc=phase_desc,
+                template="blue",
+            )
+            return
+        interval = (
+            self.before_sec
+            if (self.rate_switch_dt is not None and phase == "before")
+            else self.after_sec
+        )
+        if interval <= 0:
+            return
+        if time.monotonic() - self.last_report_at >= interval:
+            self.push_status(
+                "📊 东软选课定时状态战报",
+                phase_desc=phase_desc,
+                template="blue",
+            )
 
 
 class NeusoftXkSessionManager:
@@ -1398,7 +1507,9 @@ class NeusoftXkSessionManager:
                 ev.set()
                 st.status = "paused"
                 st.summary = "已暂停（点击继续可恢复）"
-                st.logs.append({"time": _now_hms(), "level": "warn", "text": "用户暂停任务"})
+                entry = {"time": _now_hms(), "level": "warn", "text": "用户暂停任务"}
+                st.logs.append(entry)
+                self._activity_logs.setdefault(owner_id, []).append(entry)
             return (st or XkTaskState()).to_dict()
 
     def resume_task(self, owner_id: int) -> dict[str, Any]:
@@ -1409,7 +1520,9 @@ class NeusoftXkSessionManager:
                 ev.clear()
                 st.status = "running"
                 st.summary = "已恢复运行"
-                st.logs.append({"time": _now_hms(), "level": "info", "text": "用户恢复任务"})
+                entry = {"time": _now_hms(), "level": "info", "text": "用户恢复任务"}
+                st.logs.append(entry)
+                self._activity_logs.setdefault(owner_id, []).append(entry)
             return (st or XkTaskState()).to_dict()
 
     def stop_task(self, owner_id: int) -> dict[str, Any]:
@@ -1428,7 +1541,9 @@ class NeusoftXkSessionManager:
                 st.status = "stopped"
                 st.finished_at = datetime.now().isoformat(timespec="seconds")
                 st.summary = "已手动停止"
-                st.logs.append({"time": _now_hms(), "level": "warn", "text": "用户停止任务"})
+                entry = {"time": _now_hms(), "level": "warn", "text": "用户停止任务"}
+                st.logs.append(entry)
+                self._activity_logs.setdefault(owner_id, []).append(entry)
             return (st or XkTaskState()).to_dict()
 
     def _wait_for_relogin(
@@ -1530,25 +1645,55 @@ class NeusoftXkSessionManager:
         rate_switch_dt = _parse_scheduled_start(str(payload.get("rate_switch_at") or ""))
         rate_before_sec = max(0.3, float(payload.get("rate_before_seconds") or 30.0))
         rate_after_sec = max(0.25, float(payload.get("rate_after_seconds") or 1.0))
+        feishu_report_enabled = bool(payload.get("feishu_report_enabled", True))
+        feishu_report_before_sec = max(0.0, float(payload.get("feishu_report_before_minutes") if payload.get("feishu_report_before_minutes") not in (None, "") else 30.0) * 60.0)
+        feishu_report_after_sec = max(0.0, float(payload.get("feishu_report_after_minutes") if payload.get("feishu_report_after_minutes") not in (None, "") else 5.0) * 60.0)
+        feishu_report_at_switch = bool(payload.get("feishu_report_at_switch", True))
+        reporter = _TaskReporter(
+            self._notify,
+            enabled=feishu_report_enabled,
+            rate_switch_dt=rate_switch_dt,
+            before_sec=feishu_report_before_sec,
+            after_sec=feishu_report_after_sec,
+            push_at_switch=feishu_report_at_switch,
+        )
         rate_phase = ""  # "", "before", "after"
         keyword = str(payload.get("keyword") or "").strip().lower()
         last_hb = time.monotonic()
         last_session_touch = time.monotonic()
 
+        def current_phase_desc(phase: str | None = None) -> str:
+            if rate_switch_dt is None:
+                return f"常规轮询（间隔 {poll_interval:g}s / 选课 {click_interval:g}s）"
+            eff_phase = phase or ("before" if datetime.now() < rate_switch_dt else "after")
+            if eff_phase == "before":
+                return f"时间点 {rate_switch_dt.strftime('%H:%M:%S')} 之前 · 每 {rate_before_sec:g}s 轮询（到点切每 {rate_after_sec:g}s）"
+            return f"已过时间点 {rate_switch_dt.strftime('%H:%M:%S')} · 每 {rate_after_sec:g}s 高频冲刺"
+
         def resolve_interval(default_sec: float, *, not_open: bool = False) -> float:
-            """根据分时段变频时间点 X，自动返回「X 之前间隔」或「X 之后间隔」，且绝不睡过时间点 X。"""
+            """根据分时段变频时间点 X，自动返回「X 之前间隔」或「X 之后间隔」，且绝不睡过时间点 X。
+
+            若在时间点 X 之前就已经探测到选课提前开放（``not_open=False``），立刻按高速间隔冲刺，
+            绝不按 X 前慢速间隔空睡耽误抢课！
+            """
             nonlocal rate_phase
             if rate_switch_dt is None:
+                reporter.maybe_push_periodic(phase="after", phase_desc=current_phase_desc("after"))
                 return max(3.0, default_sec) if not_open else default_sec
             now_dt = datetime.now()
             if now_dt < rate_switch_dt:
+                if not not_open:
+                    # 提前开放：不等到 X 点，立刻切换高速冲刺，同时保留战报周期检查
+                    reporter.maybe_push_periodic(phase="before", phase_desc=f"已提前开放 · 按高速每 {rate_after_sec:g}s 抢课中")
+                    return min(rate_after_sec, default_sec) if default_sec > 0 else rate_after_sec
                 if rate_phase != "before":
                     rate_phase = "before"
                     self._emit(
                         state,
                         "info",
-                        f"🐢 分时段变频：当前在 {rate_switch_dt.strftime('%Y-%m-%d %H:%M:%S')} 之前，按每 {rate_before_sec:g} 秒轮询一次（到点自动切每 {rate_after_sec:g} 秒）",
+                        f"🐢 分时段变频：当前在 {rate_switch_dt.strftime('%Y-%m-%d %H:%M:%S')} 之前，按每 {rate_before_sec:g} 秒轮询一次（到点自动切每 {rate_after_sec:g} 秒；若提前开放立即加速）",
                     )
+                reporter.maybe_push_periodic(phase="before", phase_desc=current_phase_desc("before"))
                 until_switch = max(0.1, (rate_switch_dt - now_dt).total_seconds())
                 return min(rate_before_sec, until_switch)
             if rate_phase != "after":
@@ -1558,10 +1703,15 @@ class NeusoftXkSessionManager:
                     "ok",
                     f"🚀 已到达变速时间点 {rate_switch_dt.strftime('%H:%M:%S')}！自动切换为每 {rate_after_sec:g} 秒轮询一次！",
                 )
+            reporter.maybe_push_periodic(phase="after", phase_desc=current_phase_desc("after"))
             return rate_after_sec
 
+        def mark_session_touched() -> None:
+            nonlocal last_session_touch
+            last_session_touch = time.monotonic()
+
         def sleep_with_heartbeat(seconds: float, active_bid: str = "") -> bool:
-            """等待指定秒数，长间隔期间仍定时保活，返回 True 表示收到停止信号。"""
+            """等待指定秒数，长间隔期间仍定时保活并检查定时战报推送，返回 True 表示收到停止信号。"""
             deadline = time.monotonic() + max(0.05, seconds)
             while not stop_ev.is_set():
                 remain = deadline - time.monotonic()
@@ -1569,6 +1719,8 @@ class NeusoftXkSessionManager:
                     return False
                 if not maybe_heartbeat(active_bid):
                     return True
+                cur_phase = "before" if (rate_switch_dt is not None and datetime.now() < rate_switch_dt) else "after"
+                reporter.maybe_push_periodic(phase=cur_phase, phase_desc=current_phase_desc(cur_phase))
                 if self._wait_or_pause(min(5.0, remain), stop_ev, pause_ev):
                     return True
             return True
@@ -1593,9 +1745,10 @@ class NeusoftXkSessionManager:
                 last_hb = time.monotonic()
                 last_session_touch = time.monotonic()
             except Exception as exc:  # noqa: BLE001
-                # 保活偶发 HTTP 502/503/504 或超时绝不中止主任务，推迟到下一心跳周期重试
+                # 保活偶发 HTTP 502/503/504 或超时绝不中止主任务，但实时推异常提醒到飞书
                 last_hb = now_m
                 self._emit(state, "warn", f"保活心跳短暂波动（{exc}），任务继续运行不受影响")
+                reporter.record_error("保活心跳波动", str(exc), count_as_attempt=False)
             return True
 
         try:
@@ -1640,6 +1793,8 @@ class NeusoftXkSessionManager:
                         maybe_heartbeat=maybe_heartbeat,
                         resolve_interval=resolve_interval,
                         sleep_with_heartbeat=sleep_with_heartbeat,
+                        reporter=reporter,
+                        mark_session_touched=mark_session_touched,
                     )
                 else:
                     self._run_interleave_chain_task(
@@ -1655,6 +1810,8 @@ class NeusoftXkSessionManager:
                         maybe_heartbeat=maybe_heartbeat,
                         resolve_interval=resolve_interval,
                         sleep_with_heartbeat=sleep_with_heartbeat,
+                        reporter=reporter,
+                        mark_session_touched=mark_session_touched,
                     )
                 return
 
@@ -1673,22 +1830,48 @@ class NeusoftXkSessionManager:
                 quota_desc = f"备选 {len(pending)} 门、抢够 {target_count} 门即停" if target_count > 0 else f"共 {len(pending)} 门全抢"
                 self._emit(state, "info", f"开始指定抢课：{quota_desc}（{round_desc}，未开放时自动轻柔探测直到开放）")
                 rnd = 0
-                last_wait_log = 0.0
+                need_secret_refresh = False
                 while not stop_ev.is_set() and pending:
                     rnd += 1
+                    reporter.major_round = rnd
                     if max_rounds > 0 and rnd > max_rounds:
                         break
                     if target_count > 0 and len(state.succeeded_courses) >= target_count:
                         break
                     if not maybe_heartbeat(batch_id):
                         return
+                    if need_secret_refresh:
+                        try:
+                            live_rows = asyncio.run(
+                                client.fetch_courses(batch_id, tct, campus=campus, only_available=False, interval_ms=1200)
+                            )
+                            by_id = {r["clazz_id"]: r for r in live_rows if r.get("clazz_id")}
+                            pending = [
+                                by_id.get(str(t.get("clazz_id") or ""), t)
+                                for t in pending
+                                if not (by_id.get(str(t.get("clazz_id") or ""), {}) or {}).get("enrolled")
+                            ]
+                            need_secret_refresh = False
+                            self._emit(state, "info", f"[第{rnd}轮] 已自动刷新目标课程最新选课令牌 secretVal")
+                        except NeusoftXkSessionExpired as exc:
+                            if not self._wait_for_relogin(owner_id, state, stop_ev, str(exc)):
+                                return
+                            continue
+                        except Exception as exc:  # noqa: BLE001
+                            reporter.record_error("拉取课程失败", str(exc), count_as_attempt=False)
+                            self._emit(state, "warn", f"[第{rnd}轮] 刷新令牌失败（{exc}），继续用现有令牌重试")
+                            need_secret_refresh = False
                     next_pending: list[dict[str, Any]] = []
                     not_open_this_round = False
+                    pruned_course_nos: set[str] = set()
                     for item in pending:
                         if stop_ev.is_set():
                             break
                         if target_count > 0 and len(state.succeeded_courses) >= target_count:
                             break
+                        cno_key = str(item.get("course_no") or "").strip()
+                        if cno_key and cno_key in pruned_course_nos:
+                            continue
                         while pause_ev.is_set() and not stop_ev.is_set():
                             stop_ev.wait(0.3)
                         state.attempts += 1
@@ -1707,20 +1890,27 @@ class NeusoftXkSessionManager:
                             next_pending.append(item)
                             if not self._wait_for_relogin(owner_id, state, stop_ev, str(exc)):
                                 return
+                            need_secret_refresh = True
                             try:
                                 asyncio.run(client.bind_batch(batch_id))
+                                mark_session_touched()
                             except Exception:  # noqa: BLE001
                                 pass
                             break
                         except Exception as exc:  # noqa: BLE001
-                            # 高峰期网络抖动/超时绝不直接崩掉任务，记录并退避 1 秒继续重试
+                            # 高峰期网络抖动/超时绝不直接崩掉任务，记录并实时推飞书异常提醒后继续重试
                             self._emit(state, "warn", f"[第{rnd}轮] {ctag} 请求异常（{exc}），1 秒后重试")
+                            reporter.record_error("选课请求异常", f"《{ctag}》：{exc}")
                             next_pending.append(item)
                             if self._wait_or_pause(1.0, stop_ev, pause_ev):
                                 return
                             continue
                         if res["ok"]:
+                            reporter.record_ok()
                             state.succeeded_courses.append(cname)
+                            if cno_key:
+                                pruned_course_nos.add(cno_key)
+                                next_pending = [t for t in next_pending if str(t.get("course_no") or "").strip() != cno_key]
                             self._emit(state, "ok", f"✅ 选中成功：{ctag}（{res['msg']}）")
                             self._notify("🎉 东软选课成功", f"课程：**{ctag}**\n结果：{res['msg']}", "green")
                             if target_count > 0 and len(state.succeeded_courses) >= target_count:
@@ -1728,8 +1918,19 @@ class NeusoftXkSessionManager:
                                 next_pending = []
                                 break
                         elif _is_already_enrolled_course_msg(res["msg"]) or "已选" in res["msg"]:
+                            reporter.record_fail(res["msg"])
+                            if cno_key:
+                                pruned_course_nos.add(cno_key)
+                                next_pending = [t for t in next_pending if str(t.get("course_no") or "").strip() != cno_key]
                             self._emit(state, "info", f"[第{rnd}轮] {ctag} 已在课表/同门课已选（{res['msg']}），移出待抢列表")
+                        elif _is_secret_invalid_msg(res["msg"]):
+                            need_secret_refresh = True
+                            reporter.record_error("令牌需刷新", f"《{ctag}》：{res['msg']}")
+                            self._emit(state, "warn", f"[第{rnd}轮] {ctag} 令牌需刷新（{res['msg']}），下轮自动重拉 secretVal")
+                            next_pending.append(item)
+                            break
                         elif _is_rate_limit_msg(res["msg"]):
+                            reporter.record_error("教务频控", f"《{ctag}》：{res['msg']}")
                             self._emit(state, "warn", f"[第{rnd}轮] {ctag} 触发频控（{res['msg']}），退避 3.5 秒并核验会话…")
                             next_pending.append(item)
                             if self._wait_or_pause(3.5, stop_ev, pause_ev):
@@ -1740,8 +1941,10 @@ class NeusoftXkSessionManager:
                             except NeusoftXkSessionExpired as exc:
                                 if not self._wait_for_relogin(owner_id, state, stop_ev, str(exc)):
                                     return
+                                need_secret_refresh = True
                                 try:
                                     asyncio.run(client.bind_batch(batch_id))
+                                    mark_session_touched()
                                 except Exception:  # noqa: BLE001
                                     pass
                                 break
@@ -1751,22 +1954,27 @@ class NeusoftXkSessionManager:
                             next_pending.append(item)
                             if not self._wait_for_relogin(owner_id, state, stop_ev, res["msg"]):
                                 return
+                            need_secret_refresh = True
                             try:
                                 asyncio.run(client.bind_batch(batch_id))
+                                mark_session_touched()
                             except Exception:  # noqa: BLE001
                                 pass
                             break
                         elif _is_not_open_yet_msg(res["msg"]):
                             # 轮次尚未开放：不中止、不刷爆其他备选，每轮探测滚动输出一条日志，一开放立刻全速开抢
                             not_open_this_round = True
+                            reporter.record_fail(res["msg"])
                             next_pending = list(pending)
                             pending_desc = _summarize_stage_courses(pending)
                             wait_msg = f"⏳ [第{rnd}轮] 探测《{ctag}》（待抢：{pending_desc}）→ 尚未开放（{res['msg']}），继续守候…"
                             self._emit(state, "info", wait_msg)
                             break
                         elif any(k in res["msg"] for k in ("冲突", "学分超出", "超出选课门数", "不可选")):
+                            reporter.record_fail(res["msg"])
                             self._emit(state, "warn", f"[第{rnd}轮] 跳过 {cname}（{res['msg']}），继续尝试其余备选课")
                         else:
+                            reporter.record_fail(res["msg"])
                             self._emit(state, "info", f"[第{rnd}轮] {cname}：{res['msg']}")
                             next_pending.append(item)
                         if self._wait_or_pause(click_interval, stop_ev, pause_ev):
@@ -1784,6 +1992,8 @@ class NeusoftXkSessionManager:
                         wait_s = resolve_interval(click_interval, not_open=False)
                         if sleep_with_heartbeat(wait_s, batch_id):
                             return
+                    else:
+                        reporter.maybe_push_periodic(phase="after", phase_desc=current_phase_desc("after"))
                 if not stop_ev.is_set():
                     state.status = "succeeded" if state.succeeded_courses else "stopped"
                     state.finished_at = datetime.now().isoformat(timespec="seconds")
@@ -1813,6 +2023,7 @@ class NeusoftXkSessionManager:
                         continue
                     except Exception as exc:  # noqa: BLE001
                         self._emit(state, "warn", f"[第{rnd}轮] 查表遇网关抖动（{exc}），2 秒后自动重试")
+                        reporter.record_error("查表异常", str(exc), count_as_attempt=False)
                         if self._wait_or_pause(2.0, stop_ev, pause_ev):
                             return
                         continue
@@ -1843,10 +2054,12 @@ class NeusoftXkSessionManager:
                             break
                         except Exception as exc:  # noqa: BLE001
                             self._emit(state, "warn", f"尝试 {cand['course_name']} 遇网关抖动（{exc}），2 秒后继续")
+                            reporter.record_error("选课请求异常", f"《{cand['course_name']}》：{exc}")
                             if self._wait_or_pause(2.0, stop_ev, pause_ev):
                                 return
                             continue
                         if res["ok"]:
+                            reporter.record_ok()
                             state.succeeded_courses.append(cand["course_name"])
                             state.status = "succeeded"
                             state.finished_at = datetime.now().isoformat(timespec="seconds")
@@ -1969,6 +2182,8 @@ class NeusoftXkSessionManager:
         maybe_heartbeat: Callable[..., Any],
         resolve_interval: Callable[..., float] | None = None,
         sleep_with_heartbeat: Callable[..., bool] | None = None,
+        reporter: _TaskReporter | None = None,
+        mark_session_touched: Callable[[], None] | None = None,
     ) -> None:
         """多轮次同开自动快速切换（防单轮卡死或备选抢空导致全线崩盘）。
 
@@ -2041,16 +2256,29 @@ class NeusoftXkSessionManager:
             )
 
         total = len(entries)
+        if reporter is not None:
+            def _stage_lines() -> list[str]:
+                out_l: list[str] = []
+                for ent in entries:
+                    st_tag = "✅ 已达标" if ent["done"] else ("⏹ 已结束" if ent["closed"] else ("⏳ 尚未开放" if ent["not_open"] else "🔥 抢课中"))
+                    c_desc = _summarize_stage_courses(ent["pre_targets"], ent["kw_list"])
+                    hit_part = f"（已中 {len(ent['succeeded'])} 门：{'、'.join(ent['succeeded'])}）" if ent["succeeded"] else ""
+                    out_l.append(f"- 自选轮{ent['idx']} [{ent['bname']}] {st_tag} · 待抢：{c_desc}{hit_part}")
+                return out_l
+            reporter.stage_summary_fn = _stage_lines
+        total_targets = sum(len(e["pre_targets"]) for e in entries)
         round_desc = "直到全部达标为止" if global_max_rounds == 0 else f"最多 {global_max_rounds} 轮"
-        stage_summaries = [
-            f"{e['bname']}({_summarize_stage_courses(e['pre_targets'], e['kw_list'])})"
-            for e in entries
-        ]
         self._emit(
             state,
             "info",
-            f"⚡ 启动多轮次同开快速切换：共 {total} 个轮次（{' ⇄ '.join(stage_summaries)}，{round_desc}）",
+            f"⚡ 启动多轮次同开快速切换：共 {total} 个自选轮 / {total_targets} 个待抢教学班（{round_desc}）",
         )
+        for e in entries:
+            self._emit(
+                state,
+                "info",
+                f"  • 自选轮{e['idx']} [{e['bname']}]（共 {len(e['pre_targets'])} 班）：{_summarize_stage_courses(e['pre_targets'], e['kw_list'])}",
+            )
 
         active_bound_bid = ""
         last_cd_log = 0.0
@@ -2100,12 +2328,22 @@ class NeusoftXkSessionManager:
 
             did_any_attempt = False
             all_not_open_yet = True
-            not_open_batches_this_round: set[str] = set()
+            not_open_batches_this_round: dict[str, str] = {}
+            if reporter is not None:
+                reporter.major_round = rnd
+            self._emit(state, "info", f"━━ 第 {rnd} 大轮抢课 ━━")
             for e in ready:
                 if stop_ev.is_set() or e["done"] or e["closed"]:
                     continue
+                slot_label = f"自选轮{e['idx']}"
                 if e["bid"] in not_open_batches_this_round:
-                    # 同一轮次的其他卡片本轮已确认尚未开放，避免重复探同一个 batchId
+                    # 同一教务轮次本大轮已确认尚未开放，不重复发请求，但清晰列出本自选轮状态
+                    c_desc = _summarize_stage_courses(e["pre_targets"], e["kw_list"])
+                    self._emit(
+                        state,
+                        "info",
+                        f"  {slot_label} [{e['bname']}] {c_desc} → 尚未开放（{not_open_batches_this_round[e['bid']]}）",
+                    )
                     continue
                 if not maybe_heartbeat(e["bid"]):
                     return
@@ -2125,6 +2363,8 @@ class NeusoftXkSessionManager:
                         e["campus"] = asyncio.run(client.bind_batch(bid))
                         active_bound_bid = bid
                         last_switch_at = time.monotonic()
+                        if mark_session_touched is not None:
+                            mark_session_touched()
                         sess["campus"] = e["campus"]
                         sess["active_batch_id"] = bid
                     if not e["tct"]:
@@ -2140,7 +2380,9 @@ class NeusoftXkSessionManager:
                         ent["force_refresh"] = True
                     continue
                 except Exception as exc:  # noqa: BLE001
-                    self._emit(state, "warn", f"[第{rnd}轮 · {bname}] 切换轮次暂未就绪（{exc}），先切往其他轮次")
+                    self._emit(state, "warn", f"  {slot_label} [{bname}] 切换轮次暂未就绪（{exc}），先切往其他轮次")
+                    if reporter is not None:
+                        reporter.record_error("切轮失败", f"{slot_label} [{bname}]：{exc}", count_as_attempt=False)
                     continue
 
                 tct = e["tct"]
@@ -2206,19 +2448,25 @@ class NeusoftXkSessionManager:
                                 ent["force_refresh"] = True
                             continue
                         except Exception as exc:  # noqa: BLE001
-                            self._emit(state, "warn", f"[第{rnd}轮 · {bname}] 拉取课程失败（{exc}），继续用已有目标尝试")
+                            self._emit(state, "warn", f"  {slot_label} [{bname}] 拉取课程失败（{exc}），继续用已有目标尝试")
+                            if reporter is not None:
+                                reporter.record_error("拉取课程失败", f"{slot_label} [{bname}]：{exc}", count_as_attempt=False)
                             e["last_refresh"] = time.monotonic()
 
                     if not active_targets:
                         if not pre_targets and not kw_list:
                             e["done"] = True
                         else:
-                            self._emit(state, "info", f"[第{rnd}轮 · {bname}] 暂未匹配到待选目标，切往下一轮次")
+                            self._emit(state, "info", f"  {slot_label} [{bname}] 暂未匹配到待选目标，切往下一自选轮")
                         continue
 
+                    pruned_course_nos: set[str] = set()
                     for item in active_targets:
                         if stop_ev.is_set() or e["done"] or e["closed"]:
                             break
+                        cno_key = str(item.get("course_no") or "").strip()
+                        if cno_key and cno_key in pruned_course_nos:
+                            continue
                         did_any_attempt = True
                         state.attempts += 1
                         cname = str(item.get("course_name") or item.get("clazz_id") or "")
@@ -2237,59 +2485,97 @@ class NeusoftXkSessionManager:
                                 ent["force_refresh"] = True
                             break
                         except Exception as exc:  # noqa: BLE001
-                            # 教务网关 502/503/504 或超时绝不中止任务：退避 2 秒切往下一轮次继续守候
+                            # 教务网关 502/503/504 或超时绝不中止任务：退避 2 秒切往下一轮次继续守候，同时立即飞书异常提醒
                             if not e["not_open"]:
                                 all_not_open_yet = False
-                            self._emit(state, "warn", f"[第{rnd}轮 · {bname}] 《{ctag}》教务网关抖动（{exc}），自动退避 2 秒继续运行")
+                            self._emit(state, "warn", f"  {slot_label} [{bname}] 《{ctag}》教务网关抖动（{exc}），退避 2 秒继续")
+                            if reporter is not None:
+                                reporter.record_error("教务网关/网络异常", f"{slot_label} [{bname}] 《{ctag}》：{exc}")
                             if self._wait_or_pause(2.0, stop_ev, pause_ev):
                                 return
                             break
                         if res["ok"]:
                             all_not_open_yet = False
+                            if e["not_open"]:
+                                # 刚从「未开放」翻转为「已开放」：重置刷新计时，避免 8:00:01 黄金首秒触发全量拉表
+                                e["last_refresh"] = time.monotonic()
                             e["not_open"] = False
+                            if reporter is not None:
+                                reporter.record_ok()
                             e["succeeded"].append(cname)
                             state.succeeded_courses.append(f"[{bname}] {cname}")
-                            self._emit(state, "ok", f"✅ [{bname}] 选中：《{ctag}》（{res['msg']}）")
+                            self._emit(state, "ok", f"  {slot_label} [{bname}] 选中《{ctag}》（{res['msg']}）")
                             self._notify(
-                                f"🎉 多轮次快切命中 · {bname}",
-                                f"轮次：**{bname}**\n课程：**{ctag}**\n结果：{res['msg']}",
+                                f"🎉 多轮次快切命中 · {slot_label}",
+                                f"轮次：**{bname}**（{slot_label}）\n课程：**{ctag}**\n结果：{res['msg']}",
                                 "green",
                             )
-                            # 移出已选教学班；同课程号(KCH)其余平行教学班在后续收到「已选/不能重复」时也会自动移出
-                            e["pre_targets"] = [t for t in e["pre_targets"] if t.get("clazz_id") != item.get("clazz_id")]
+                            # 移出已选教学班，并同步剪除同课程号(course_no)其余平行教学班，第一时间切往下一门课/下一自选轮
+                            if cno_key:
+                                pruned_course_nos.add(cno_key)
+                                e["pre_targets"] = [
+                                    t
+                                    for t in e["pre_targets"]
+                                    if t.get("clazz_id") != item.get("clazz_id")
+                                    and str(t.get("course_no") or "").strip() != cno_key
+                                ]
+                            else:
+                                e["pre_targets"] = [t for t in e["pre_targets"] if t.get("clazz_id") != item.get("clazz_id")]
                             e["kw_list"] = [k for k in e["kw_list"] if k not in cname.lower()]
                             if (tc > 0 and len(e["succeeded"]) >= tc) or (not e["pre_targets"] and not e["kw_list"]):
                                 e["done"] = True
-                                self._emit(state, "ok", f"🎯 轮次【{bname}】已达标（选中 {len(e['succeeded'])} 门），专注其余轮次！")
+                                self._emit(state, "ok", f"  🎯 {slot_label} [{bname}] 已达标（选中 {len(e['succeeded'])} 门），专注其余自选轮！")
                                 break
                         elif _is_already_enrolled_course_msg(res["msg"]) or "已选" in res["msg"]:
                             all_not_open_yet = False
+                            if e["not_open"]:
+                                e["last_refresh"] = time.monotonic()
                             e["not_open"] = False
-                            self._emit(state, "info", f"[第{rnd}轮 · {bname}] 《{ctag}》已选/同门课已有（{res['msg']}），移出队列")
-                            e["pre_targets"] = [t for t in e["pre_targets"] if t.get("clazz_id") != item.get("clazz_id")]
+                            if reporter is not None:
+                                reporter.record_fail(res["msg"])
+                            self._emit(state, "info", f"  {slot_label} [{bname}] 《{ctag}》已选/同门课已有（{res['msg']}），移出队列")
+                            if cno_key:
+                                pruned_course_nos.add(cno_key)
+                                e["pre_targets"] = [
+                                    t
+                                    for t in e["pre_targets"]
+                                    if t.get("clazz_id") != item.get("clazz_id")
+                                    and str(t.get("course_no") or "").strip() != cno_key
+                                ]
+                            else:
+                                e["pre_targets"] = [t for t in e["pre_targets"] if t.get("clazz_id") != item.get("clazz_id")]
                             if not e["pre_targets"] and not e["kw_list"]:
                                 e["done"] = True
-                                self._emit(state, "ok", f"🎯 轮次【{bname}】全部目标处理完成（共选中 {len(e['succeeded'])} 门）")
+                                self._emit(state, "ok", f"  🎯 {slot_label} [{bname}] 全部目标处理完成（共选中 {len(e['succeeded'])} 门）")
                                 break
                         elif _is_secret_invalid_msg(res["msg"]):
                             all_not_open_yet = False
-                            e["force_refresh"] = True
-                            self._emit(state, "warn", f"[第{rnd}轮 · {bname}] 《{ctag}》令牌需刷新（{res['msg']}），下轮自动重拉 secretVal")
+                            if e["not_open"]:
+                                e["last_refresh"] = time.monotonic()
+                            e["not_open"] = False
+                            for ent in entries:
+                                if ent["bid"] == bid:
+                                    ent["force_refresh"] = True
+                            if reporter is not None:
+                                reporter.record_error("令牌需刷新", f"{slot_label} [{bname}] 《{ctag}》：{res['msg']}")
+                            self._emit(state, "warn", f"  {slot_label} [{bname}] 《{ctag}》令牌需刷新（{res['msg']}），下轮自动重拉本轮次 secretVal")
                             break
                         elif _is_rate_limit_msg(res["msg"]):
                             all_not_open_yet = False
                             # 遇到「请求过快，请登录后再试」时，自动拉大跨轮切换间隔，退避 3.5 秒后用 heartbeat 确认是否真掉线
                             switch_cooldown = min(4.0, switch_cooldown + 0.8)
+                            if reporter is not None:
+                                reporter.record_error("教务频控", f"{slot_label} [{bname}] 《{ctag}》：{res['msg']}（已调稳切轮间隔至 {switch_cooldown:.1f}s）")
                             self._emit(
                                 state,
                                 "warn",
-                                f"[第{rnd}轮 · {bname}] 《{ctag}》触发频控（{res['msg']}），已将切轮间隔调稳至 {switch_cooldown:.1f}s，退避 3.5s 核验会话…",
+                                f"  {slot_label} [{bname}] 《{ctag}》触发频控（{res['msg']}），切轮间隔调稳至 {switch_cooldown:.1f}s，退避 3.5s 核验会话…",
                             )
                             if self._wait_or_pause(3.5, stop_ev, pause_ev):
                                 return
                             try:
                                 asyncio.run(client.heartbeat())
-                                self._emit(state, "info", "会话核验仍在线，继续稳态轮切抢课！")
+                                self._emit(state, "info", "  会话核验仍在线，继续稳态轮切抢课！")
                             except NeusoftXkSessionExpired as exc:
                                 active_bound_bid = ""
                                 if not self._wait_for_relogin(owner_id, state, stop_ev, str(exc)):
@@ -2297,7 +2583,7 @@ class NeusoftXkSessionManager:
                                 for ent in entries:
                                     ent["force_refresh"] = True
                             except Exception as exc:  # noqa: BLE001
-                                self._emit(state, "warn", f"会话核验遇网关波动（{exc}），继续稳态轮切抢课")
+                                self._emit(state, "warn", f"  会话核验遇网关波动（{exc}），继续稳态轮切抢课")
                             break
                         elif _is_relogin_msg(res["msg"]):
                             active_bound_bid = ""
@@ -2307,46 +2593,52 @@ class NeusoftXkSessionManager:
                                 ent["force_refresh"] = True
                             break
                         elif _is_not_open_yet_msg(res["msg"]):
-                            # 尚未到开放时间（或老师提前/延后开）：绝不中止，每轮探测滚动记录一条含课程名的日志，一开立刻全速开抢
+                            # 尚未到开放时间（或老师提前/延后开）：绝不中止，每大轮按自选轮清晰分行输出
                             e["not_open"] = True
-                            not_open_batches_this_round.add(bid)
+                            if reporter is not None:
+                                reporter.record_fail(res["msg"])
+                            not_open_batches_this_round[bid] = res["msg"]
                             if e["batch_end_dt"] is not None and datetime.now() >= e["batch_end_dt"]:
-                                self._emit(state, "warn", f"轮次【{bname}】已超过结束时间（{res['msg']}），停止该轮次")
+                                self._emit(state, "warn", f"  {slot_label} [{bname}] 已超过结束时间（{res['msg']}），停止该自选轮")
                                 e["closed"] = True
                             else:
-                                batch_targets = [
-                                    t
-                                    for ent in ready
-                                    if ent["bid"] == bid and not ent["done"] and not ent["closed"]
-                                    for t in ent["pre_targets"]
-                                ]
-                                batch_desc = _summarize_stage_courses(batch_targets)
-                                wait_msg = f"⏳ [第{rnd}轮 · {bname}] 探测《{ctag}》（本轮待抢：{batch_desc}）→ 尚未开放（{res['msg']}）"
+                                own_desc = _summarize_stage_courses(e["pre_targets"], e["kw_list"])
+                                wait_msg = f"  {slot_label} [{bname}] {own_desc} → 尚未开放（{res['msg']}）"
                                 self._emit(state, "info", wait_msg)
                             break
                         elif any(k in res["msg"] for k in ("已结束", "选课时间已过")):
                             all_not_open_yet = False
+                            if reporter is not None:
+                                reporter.record_fail(res["msg"])
                             if e["batch_end_dt"] is not None and datetime.now() < e["batch_end_dt"]:
                                 now_m = time.monotonic()
                                 if now_m - e["last_not_open_log"] >= 25.0:
-                                    self._emit(state, "info", f"⏳ [{bname}] 《{ctag}》提示「{res['msg']}」，但未到轮次截止时间，继续守候探测…")
+                                    self._emit(state, "info", f"  {slot_label} [{bname}] 《{ctag}》提示「{res['msg']}」，但未到截止时间继续守候…")
                                     e["last_not_open_log"] = now_m
                             else:
-                                self._emit(state, "warn", f"轮次【{bname}】提示「{res['msg']}」，停止该轮次并专注其余轮次")
+                                self._emit(state, "warn", f"  {slot_label} [{bname}] 提示「{res['msg']}」，停止该自选轮")
                                 e["closed"] = True
                             break
                         elif any(k in res["msg"] for k in ("冲突", "学分超出", "超出选课门数", "不可选")):
                             all_not_open_yet = False
+                            if e["not_open"]:
+                                e["last_refresh"] = time.monotonic()
                             e["not_open"] = False
-                            self._emit(state, "warn", f"[第{rnd}轮 · {bname}] 跳过《{ctag}》（{res['msg']}），立即试下一备选")
+                            if reporter is not None:
+                                reporter.record_fail(res["msg"])
+                            self._emit(state, "warn", f"  {slot_label} [{bname}] 跳过《{ctag}》（{res['msg']}），试下一备选")
                             e["pre_targets"] = [t for t in e["pre_targets"] if t.get("clazz_id") != item.get("clazz_id")]
                             if not e["pre_targets"] and not e["kw_list"]:
                                 e["done"] = True
                                 break
                         else:
                             all_not_open_yet = False
+                            if e["not_open"]:
+                                e["last_refresh"] = time.monotonic()
                             e["not_open"] = False
-                            self._emit(state, "info", f"[第{rnd}轮 · {bname}] 《{ctag}》：{res['msg']}")
+                            if reporter is not None:
+                                reporter.record_fail(res["msg"])
+                            self._emit(state, "info", f"  {slot_label} [{bname}] 《{ctag}》→ {res['msg']}")
                         if self._wait_or_pause(click_interval, stop_ev, pause_ev):
                             return
 
@@ -2366,6 +2658,8 @@ class NeusoftXkSessionManager:
                         continue
                     except Exception as exc:  # noqa: BLE001
                         self._emit(state, "warn", f"[第{rnd}轮 · {bname}] 查询未满课失败：{exc}，先切其他轮次")
+                        if reporter is not None:
+                            reporter.record_error("查表异常", f"{slot_label} [{bname}]：{exc}", count_as_attempt=False)
                         continue
                     cands = [
                         r
@@ -2390,9 +2684,13 @@ class NeusoftXkSessionManager:
                             break
                         except Exception as exc:  # noqa: BLE001
                             self._emit(state, "warn", f"[第{rnd}轮 · {bname}] 尝试 {cand['course_name']} 异常：{exc}")
+                            if reporter is not None:
+                                reporter.record_error("教务网关/网络异常", f"{slot_label} [{bname}] 《{cand['course_name']}》：{exc}")
                             continue
                         if res["ok"]:
                             all_not_open_yet = False
+                            if reporter is not None:
+                                reporter.record_ok()
                             e["succeeded"].append(cand["course_name"])
                             state.succeeded_courses.append(f"[{bname}] {cand['course_name']}")
                             self._emit(state, "ok", f"✅ [{bname}] 任意未满选中：{cand['course_name']}")
@@ -2406,7 +2704,8 @@ class NeusoftXkSessionManager:
                                 break
                         elif _is_not_open_yet_msg(res["msg"]):
                             e["not_open"] = True
-                            not_open_batches_this_round.add(bid)
+                            not_open_batches_this_round[bid] = res["msg"]
+                            self._emit(state, "info", f"  {slot_label} [{bname}] 任意未满课 → 尚未开放（{res['msg']}）")
                             break
                         elif _is_rate_limit_msg(res["msg"]):
                             all_not_open_yet = False
@@ -2443,6 +2742,8 @@ class NeusoftXkSessionManager:
                         return
                 elif self._wait_or_pause(wait_sec, stop_ev, pause_ev):
                     return
+            elif reporter is not None:
+                reporter.maybe_push_periodic(phase="after", phase_desc="高速抢课中")
 
         # 全部结束后刷新全轮次已选课程缓存
         try:
@@ -2476,6 +2777,8 @@ class NeusoftXkSessionManager:
         maybe_heartbeat: Callable[..., Any],
         resolve_interval: Callable[..., float] | None = None,
         sleep_with_heartbeat: Callable[..., bool] | None = None,
+        reporter: _TaskReporter | None = None,
+        mark_session_touched: Callable[[], None] | None = None,
     ) -> None:
         """跨轮次自动接力：轮次 A 完成或到截止时间后，自动切换绑定轮次 B 并继续选课。"""
         stages = [dict(s) for s in (payload.get("stages") or []) if isinstance(s, dict)]
@@ -2523,6 +2826,8 @@ class NeusoftXkSessionManager:
             # 自动绑定切换到当前阶段轮次并识别菜单
             try:
                 campus = asyncio.run(client.bind_batch(bid))
+                if mark_session_touched is not None:
+                    mark_session_touched()
                 sess["campus"] = campus
                 sess["active_batch_id"] = bid
                 if not tct:
@@ -2622,11 +2927,18 @@ class NeusoftXkSessionManager:
                             break
                         except Exception as exc:  # noqa: BLE001
                             self._emit(state, "warn", f"[阶段 {idx} 第{rnd}轮] 教务网关抖动（{exc}），2 秒后自动重试")
+                            if reporter is not None:
+                                reporter.record_error("教务网关/网络异常", f"[阶段 {idx} · {bname}] 《{cname}》：{exc}")
                             still_pending.append(item)
                             if self._wait_or_pause(2.0, stop_ev, pause_ev):
                                 return
                             continue
                         if res["ok"] or "已选" in res["msg"]:
+                            if reporter is not None:
+                                if res["ok"]:
+                                    reporter.record_ok()
+                                else:
+                                    reporter.record_fail(res["msg"])
                             stage_succeeded.append(cname)
                             state.succeeded_courses.append(f"[{bname}] {cname}")
                             self._emit(state, "ok", f"✅ [阶段 {idx}] 选中：{cname}（{res['msg']}）")
@@ -2643,6 +2955,8 @@ class NeusoftXkSessionManager:
                             batch_closed = True
                             break
                         else:
+                            if reporter is not None:
+                                reporter.record_fail(res["msg"])
                             self._emit(state, "info", f"[阶段 {idx} 第{rnd}轮] {cname}：{res['msg']}")
                             still_pending.append(item)
                         if self._wait_or_pause(click_interval, stop_ev, pause_ev):
@@ -2652,6 +2966,15 @@ class NeusoftXkSessionManager:
                         break
                     if not still_pending:
                         break
+                    if reporter is not None:
+                        reporter.major_round = rnd
+                    if resolve_interval is not None:
+                        wait_s = resolve_interval(poll_interval, not_open=False)
+                        if sleep_with_heartbeat is not None:
+                            if sleep_with_heartbeat(wait_s, bid):
+                                return
+                        elif self._wait_or_pause(wait_s, stop_ev, pause_ev):
+                            return
 
             elif sub_mode == "any_available":
                 kw = str(stage.get("keyword") or "").strip().lower()
