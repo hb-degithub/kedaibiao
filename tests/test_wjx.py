@@ -305,6 +305,95 @@ class TestWjxSolverAndFiller(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(q1.answer, 1)
         self.assertFalse(q1.needs_human)
 
+    def test_service_start_wjx_job_registers_and_finishes(self) -> None:
+        """回归：start_wjx_job 不能出现 NameError(uuid) 且能正常入队、执行并释放槽位。"""
+        import tempfile
+        import time
+        from pathlib import Path
+        from unittest.mock import patch
+
+        from kedaibiao.api.service import ConsoleService
+
+        survey = parse_survey_html(SAMPLE_WJX_HTML, url="https://ks.wjx.com/vm/test.aspx")
+
+        async def fake_fill(*args: Any, **kwargs: Any) -> dict[str, Any]:
+            emit = kwargs.get("emit")
+            if emit:
+                emit("ok", "模拟干跑完成")
+            return {"ok": True, "submitted": False, "filled": 1, "manual": [], "failed": [], "summary": "干跑完成"}
+
+        with tempfile.TemporaryDirectory() as tmp:
+            svc = ConsoleService(root=Path(tmp))
+            with patch("kedaibiao.platforms.wjx.runner.run_fill_session", side_effect=fake_fill):
+                job = svc.start_wjx_job(
+                    {
+                        "url": survey.url,
+                        "survey": survey.to_dict(),
+                        "answers": {"div1": 1},
+                        "confirm": False,
+                    }
+                )
+                self.assertTrue(job["job_id"].startswith("w-"))
+                for _ in range(40):
+                    snap = svc.job(job["job_id"])
+                    if snap["status"] != "running":
+                        break
+                    time.sleep(0.05)
+                snap = svc.job(job["job_id"])
+                self.assertEqual(snap["status"], "succeeded")
+                self.assertEqual(snap["summary"], "干跑完成")
+
+    def test_pointer_down_moves_before_pressing(self) -> None:
+        """回归：实时画面单击发送 down/up 时必须先 move 到目标坐标再按下/抬起。"""
+        import tempfile
+        import threading
+        from pathlib import Path
+        from types import SimpleNamespace
+
+        from kedaibiao.api.service import ConsoleService
+
+        events: list[tuple[str, float, float]] = []
+
+        class FakeMouse:
+            async def move(self, x: float, y: float) -> None:
+                events.append(("move", x, y))
+
+            async def down(self) -> None:
+                events.append(("down", 0.0, 0.0))
+
+            async def up(self) -> None:
+                events.append(("up", 0.0, 0.0))
+
+        loop = asyncio.new_event_loop()
+        t = threading.Thread(target=loop.run_forever, daemon=True)
+        t.start()
+        try:
+            with tempfile.TemporaryDirectory() as tmp:
+                svc = ConsoleService(root=Path(tmp))
+                fake_page = SimpleNamespace(
+                    raw=SimpleNamespace(
+                        viewport_size={"width": 1000, "height": 500},
+                        mouse=FakeMouse(),
+                    )
+                )
+                svc._chaoxing_live["w-1"] = {"page": fake_page, "loop": loop, "frame": None, "at": 0.0}
+                self.assertTrue(svc.chaoxing_pointer("w-1", "down", 0.6, 0.4)["ok"])
+                self.assertTrue(svc.chaoxing_pointer("w-1", "up", 0.6, 0.4)["ok"])
+        finally:
+            loop.call_soon_threadsafe(loop.stop)
+            t.join(timeout=2)
+            loop.close()
+
+        self.assertEqual(
+            events,
+            [
+                ("move", 600.0, 200.0),
+                ("down", 0.0, 0.0),
+                ("move", 600.0, 200.0),
+                ("up", 0.0, 0.0),
+            ],
+        )
+
 
 if __name__ == "__main__":
     unittest.main()

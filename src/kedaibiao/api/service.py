@@ -4321,16 +4321,27 @@ class ConsoleService:
         x = max(0.0, min(1.0, float(nx))) * float(viewport.get("width", 1440))
         y = max(0.0, min(1.0, float(ny))) * float(viewport.get("height", 900))
         mouse = page.raw.mouse
-        if kind == "move":
-            coro = mouse.move(x, y)
-        elif kind == "down":
-            coro = mouse.down()
-        elif kind == "up":
-            coro = mouse.up()
-        else:
+
+        async def _act() -> None:
+            if kind == "move":
+                await mouse.move(x, y)
+            elif kind == "down":
+                # 必须先移动到 (x, y) 再按下：单击不会触发 pointermove，
+                # 只调 mouse.down() 会一直点在 (0, 0) 而点不中弹窗按钮。
+                await mouse.move(x, y)
+                await mouse.down()
+            elif kind == "up":
+                await mouse.move(x, y)
+                await mouse.up()
+            elif kind == "click":
+                await mouse.click(x, y)
+            else:
+                raise ValueError(f"未知的鼠标动作 {kind!r}")
+
+        if kind not in {"move", "down", "up", "click"}:
             return {"ok": False, "error": f"未知的鼠标动作 {kind!r}"}
         try:
-            future = asyncio.run_coroutine_threadsafe(coro, loop)
+            future = asyncio.run_coroutine_threadsafe(_act(), loop)
             future.result(timeout=5)
         except Exception as exc:  # noqa: BLE001 - 页面可能已关闭
             return {"ok": False, "error": f"{type(exc).__name__}: {exc}"}
@@ -4478,31 +4489,31 @@ class ConsoleService:
                 status=400,
             )
 
-        job_id = uuid.uuid4().hex[:12]
         owner_id = viewer.user_id if (viewer and viewer.authenticated) else 0
-        job: dict[str, Any] = {
-            "job_id": job_id,
-            "kind": "wjx-fill",
-            "platform": "wjx",
-            "title": f"问卷星 · {(survey.title or '问卷')[:28]}（{'提交' if confirm else '干跑'}）",
-            "status": "running",
-            "started_at": _now(),
-            "finished_at": None,
-            "logs": [],
-            "has_live": False,
-            "human": "",
-            "submitted": False,
-            "score_text": "",
-            "manual": [],
-            "failed": [],
-            "summary": "正在打开问卷页面…",
-            "error": "",
-            "owner_id": owner_id,
-        }
+        slot_key = f"wjx:{owner_id}"
         with self._lock:
-            self._jobs.insert(0, job)
-            self._jobs_by_id[job_id] = job
-            self._jobs = self._jobs[:50]
+            self._seq += 1
+            job_id = f"w-{self._seq}"
+            job: dict[str, Any] = {
+                "job_id": job_id,
+                "kind": "wjx-fill",
+                "platform": "wjx",
+                "title": f"问卷星 · {(survey.title or '问卷')[:28]}（{'提交' if confirm else '干跑'}）",
+                "status": "running",
+                "started_at": _now(),
+                "finished_at": None,
+                "logs": [],
+                "has_live": False,
+                "human": "",
+                "submitted": False,
+                "score_text": "",
+                "manual": [],
+                "failed": [],
+                "summary": "正在打开问卷页面…",
+                "error": "",
+                "owner_id": owner_id,
+            }
+            self._register_job_locked(job, slot_key, acct_label="问卷星")
 
         thread = threading.Thread(
             target=self._run_wjx_job,
@@ -4598,6 +4609,7 @@ class ConsoleService:
             )
         finally:
             self._cancel_requested.discard(job_id)
+            self._release_job_slot(job_id)
 
     def _chaoxing_summary(self, job_id: str) -> str:
         with self._lock:

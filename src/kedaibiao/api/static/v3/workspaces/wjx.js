@@ -538,9 +538,24 @@ export function renderWjxView(root, { client, trackJob }) {
     liveFrame.appendChild(liveImg);
     append(liveWrap, liveFrame, el('div', 'small muted', '可在画面上直接点击或拖动完成需要人工处理的题目 / 智能验证，完成后点下方「我已完成，继续」。'));
 
+    let ptrChain = Promise.resolve();
+    const refreshLiveSoon = () => {
+      if (!wjxState.jobId || liveWrap.hidden) { return; }
+      setTimeout(() => {
+        if (wjxState.jobId && !liveWrap.hidden) {
+          liveImg.src = `/api/wjx/live?job=${encodeURIComponent(wjxState.jobId)}&t=${Date.now()}`;
+        }
+      }, 280);
+    };
     const sendPtr = (type, nx, ny) => {
       if (!wjxState.jobId) { return; }
-      client.wjxPointer({ job: wjxState.jobId, type, nx, ny }).catch(() => {});
+      // 串行发送指针事件，防止 down/up 并发乱序导致点击失效
+      ptrChain = ptrChain.then(() =>
+        client.wjxPointer({ job: wjxState.jobId, type, nx, ny }).catch(() => {}),
+      );
+      if (type === 'up' || type === 'click') {
+        ptrChain.then(refreshLiveSoon);
+      }
     };
     let dragging = false;
     let lastMove = 0;
