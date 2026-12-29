@@ -20,10 +20,16 @@ AES 原语复用 ``platforms/unipus/crypto.py`` 里的纯 Python 实现（同样
 from __future__ import annotations
 
 import base64
+import time
 import uuid as uuid_module
 
 from kedaibiao.platforms.neusoft.errors import NeusoftProtocolError
-from kedaibiao.platforms.unipus.crypto import BLOCK_SIZE, aes128_cbc_encrypt
+from kedaibiao.platforms.unipus.crypto import (
+    BLOCK_SIZE,
+    aes128_cbc_encrypt,
+    aes128_decrypt_block,
+    strip_trailing_zeros,
+)
 
 #: 平台固定密钥，**key 与 iv 是同一个值**。
 ID_CODE_KEY = b"neuedu_nse_12345"
@@ -55,6 +61,24 @@ def aes_cbc_zero_padding_b64(text: str) -> str:
     except Exception as exc:  # noqa: BLE001 - 底层抛的是 UnipusCryptoError
         raise NeusoftProtocolError(f"Id-Code 加密失败: {exc}") from exc
     return base64.b64encode(cipher).decode("ascii")
+
+
+def aes_cbc_zero_padding_decrypt_b64(cipher_b64: str) -> str:
+    """``aes_cbc_zero_padding_b64`` 的逆运算（对应前端 ``tW``）。"""
+    try:
+        raw = base64.b64decode(cipher_b64)
+        if not raw or len(raw) % BLOCK_SIZE != 0:
+            raise ValueError(f"密文长度不是 16 的倍数: {len(raw)}")
+        prev = ID_CODE_KEY
+        plain = bytearray()
+        for offset in range(0, len(raw), BLOCK_SIZE):
+            block = raw[offset : offset + BLOCK_SIZE]
+            decrypted = aes128_decrypt_block(ID_CODE_KEY, block)
+            plain.extend(b ^ p for b, p in zip(decrypted, prev, strict=True))
+            prev = block
+        return strip_trailing_zeros(bytes(plain)).decode("utf-8")
+    except Exception as exc:  # noqa: BLE001
+        raise NeusoftProtocolError(f"东软 AES-CBC 解密失败: {exc}") from exc
 
 
 def normalize_sign_path(path: str) -> str:
@@ -92,3 +116,13 @@ def build_id_code_with_uuid(
 def build_id_code(user_id: str | None, path: str) -> str:
     """构造 ``Id-Code`` 请求头。每次调用用新的随机 uuid。"""
     return build_id_code_with_uuid(user_id, path, str(uuid_module.uuid4()))
+
+
+def build_encrypted_timestamp(timestamp_ms: int | None = None) -> str:
+    """构造 ``X-Encrypted-Timestamp`` 请求头。
+
+    明文为 13 位毫秒级 Unix 时间戳，使用与 ``Id-Code`` 相同的
+    AES-128-CBC + 零填充 + Base64（key = iv = ``neuedu_nse_12345``）。
+    """
+    ms = int(time.time() * 1000) if timestamp_ms is None else int(timestamp_ms)
+    return aes_cbc_zero_padding_b64(str(ms))

@@ -486,6 +486,15 @@ def cmd_web(args: argparse.Namespace) -> int:
             f"👁  文件热重载监听已启用（{w_info.get('watched_files', 0)} 个文件，"
             f"debounce={w_info.get('debounce_ms', 400)}ms）"
         )
+    mon_info = service.start_monitor()
+    mon_cfg = mon_info.get("config") or {}
+    mon_feishu = mon_cfg.get("feishu") or {}
+    if mon_cfg.get("enabled") or mon_feishu.get("can_poll_commands"):
+        print(
+            f"🔔 智能提醒轮询：{'开启' if mon_cfg.get('enabled') else '关闭'}"
+            f"（每 {mon_cfg.get('interval_minutes', 30)} 分钟）｜"
+            f"飞书远程指令监听：{'开启' if mon_feishu.get('can_poll_commands') else '关闭'}"
+        )
     try:
         serve(
             service,
@@ -495,6 +504,7 @@ def cmd_web(args: argparse.Namespace) -> int:
             stop_jobs_on_exit=bool(getattr(args, "stop_jobs_on_exit", False)),
         )
     finally:
+        service.stop_monitor()
         service.stop_file_watcher()
         service.stop_schedule()
     return 0

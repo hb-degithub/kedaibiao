@@ -15,6 +15,11 @@ from __future__ import annotations
 #: 平台表示「登录态失效」的业务码。401 也会以 HTTP 状态码形式出现，两处都要认。
 AUTH_FAILED_CODES = frozenset({401, 1004010001, 1010070001})
 
+#: 平台表示「时间戳缺失/已失效」（``X-Encrypted-Timestamp`` 校验未通过）的业务码。
+#: 实测登录接口回 ``1000001006``，刷新令牌/业务接口回 ``1009901004``，文案同为
+#: 「请求已失效，请刷新页面后重试。」。
+TIMESTAMP_EXPIRED_CODES = frozenset({1000001006, 1009901004})
+
 
 class NeusoftError(Exception):
     """本平台所有错误的基类。"""
@@ -40,6 +45,15 @@ class NeusoftApiError(NeusoftError):
             return int(self.code) in AUTH_FAILED_CODES
         except (TypeError, ValueError):
             return False
+
+    @property
+    def is_timestamp_error(self) -> bool:
+        try:
+            if int(self.code) in TIMESTAMP_EXPIRED_CODES:
+                return True
+        except (TypeError, ValueError):
+            pass
+        return "请求已失效" in (self.message or "")
 
 
 class NeusoftNotLoggedIn(NeusoftApiError):

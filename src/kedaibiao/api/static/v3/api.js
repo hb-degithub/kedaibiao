@@ -117,7 +117,10 @@ export class ConsoleClient {
       e.kind = (body && body.kind) || `http_${res.status}`;
       e.status = res.status;
       e.detail = (body && body.detail) || '';
-      if (res.status === 401 && !path.startsWith('/api/auth/') && this.onUnauthorized) {
+      const isUpstreamSession = e.kind === 'session_expired'
+        || path.startsWith('/api/neusoft/xk/')
+        || path.startsWith('/api/neusoft/jw/');
+      if (res.status === 401 && !path.startsWith('/api/auth/') && !isUpstreamSession && this.onUnauthorized) {
         this.onUnauthorized();
       }
       throw e;
@@ -177,8 +180,12 @@ export class ConsoleClient {
     }
   }
 
-  runAction(platform, action, params = {}) {
-    return this.post(`/api/platforms/${encodeURIComponent(platform)}/actions/${encodeURIComponent(action)}`, params);
+  runAction(platform, action, params = {}, opts = {}) {
+    return this.post(
+      `/api/platforms/${encodeURIComponent(platform)}/actions/${encodeURIComponent(action)}`,
+      params,
+      opts,
+    );
   }
 
   getPlatformLogs(platform, limit = 200) {
@@ -363,6 +370,84 @@ export class ConsoleClient {
 
   saveLlm(payload) { return this.post('/api/settings/llm', payload); }
   testLlm() { return this.post('/api/settings/llm/test', {}); }
+
+  /* ---------------- 智能提醒轮询与飞书远程控制 ---------------- */
+
+  getMonitorStatus() { return this.get('/api/monitor/status'); }
+  saveMonitorConfig(payload) { return this.post('/api/monitor/config', payload); }
+  runMonitorScan(payload = {}) { return this.post('/api/monitor/run', payload, { timeoutMs: 90000 }); }
+  testFeishuMonitor() { return this.post('/api/monitor/test-feishu', {}); }
+  getFeishuChats() { return this.get('/api/monitor/feishu/chats'); }
+  autodiscoverFeishu(payload = {}) {
+    return this.post('/api/monitor/feishu/autodiscover', payload, { timeoutMs: 30000 });
+  }
+  runMonitorCommand(command, { pushFeishu = false } = {}) {
+    return this.post('/api/monitor/command', { command, push_feishu: !!pushFeishu }, { timeoutMs: 90000 });
+  }
+
+  /* ---------------- 东软教务系统（teach.neusoft.edu.cn） ---------------- */
+
+  getNeusoftJwOverview(term = '') {
+    return this.get('/api/neusoft/jw/overview', term ? { term } : {}, { timeoutMs: 30000 });
+  }
+  loginNeusoftJw(payload) {
+    return this.post('/api/neusoft/jw/login', payload, { timeoutMs: 30000 });
+  }
+  startNeusoftJwQr() {
+    return this.post('/api/neusoft/jw/qr/start', {}, { timeoutMs: 20000 });
+  }
+  getNeusoftJwQrStatus(sid) {
+    return this.get(`/api/neusoft/jw/qr/${encodeURIComponent(sid)}`);
+  }
+  cancelNeusoftJwQr(sid) {
+    return this.post(`/api/neusoft/jw/qr/${encodeURIComponent(sid)}/cancel`, {});
+  }
+  logoutNeusoftJw() {
+    return this.post('/api/neusoft/jw/logout', {});
+  }
+
+  /* ---------------- 东软选课助手（xk.neusoft.edu.cn） ---------------- */
+
+  getNeusoftXkStatus() {
+    return this.get('/api/neusoft/xk/status');
+  }
+  fetchNeusoftXkCaptcha() {
+    return this.post('/api/neusoft/xk/captcha', {}, { timeoutMs: 20000 });
+  }
+  loginNeusoftXk(payload) {
+    return this.post('/api/neusoft/xk/login', payload, { timeoutMs: 25000 });
+  }
+  logoutNeusoftXk() {
+    return this.post('/api/neusoft/xk/logout', {});
+  }
+  selectNeusoftXkBatch(batchId) {
+    return this.post('/api/neusoft/xk/batch', { batch_id: batchId }, { timeoutMs: 25000 });
+  }
+  fetchNeusoftXkCourses(payload) {
+    return this.post('/api/neusoft/xk/courses', payload, { timeoutMs: 90000 });
+  }
+  fetchNeusoftXkEnrolled({ batchId = '', allBatches = true } = {}) {
+    return this.post(
+      '/api/neusoft/xk/enrolled',
+      { batch_id: batchId, all_batches: !!allBatches },
+      { timeoutMs: 45000 },
+    );
+  }
+  fetchNeusoftXkBatchCourses(payload) {
+    return this.post('/api/neusoft/xk/batch-courses', payload, { timeoutMs: 90000 });
+  }
+  selectNeusoftXkCourse(payload) {
+    return this.post('/api/neusoft/xk/select', payload, { timeoutMs: 20000 });
+  }
+  dropNeusoftXkCourse(payload) {
+    return this.post('/api/neusoft/xk/drop', payload, { timeoutMs: 20000 });
+  }
+  saveNeusoftXkPlan(payload) {
+    return this.post('/api/neusoft/xk/plan', payload, { timeoutMs: 15000 });
+  }
+  controlNeusoftXkTask(op, payload = {}) {
+    return this.post(`/api/neusoft/xk/task/${encodeURIComponent(op)}`, payload, { timeoutMs: 20000 });
+  }
 
   /* ---------------- 模块热插拔管理 ---------------- */
 

@@ -19,6 +19,7 @@ from __future__ import annotations
 
 import json
 import logging
+import time
 import urllib.parse
 import uuid as uuid_module
 from collections.abc import Callable, Mapping
@@ -33,7 +34,12 @@ from kedaibiao.platforms.neusoft.errors import (
     NeusoftProtocolError,
 )
 from kedaibiao.platforms.neusoft.models import Session, as_str
-from kedaibiao.platforms.neusoft.signing import build_id_code_with_uuid
+from kedaibiao.platforms.neusoft.signing import (
+    aes_cbc_zero_padding_decrypt_b64,
+    build_encrypted_timestamp,
+    build_id_code_with_uuid,
+    normalize_sign_path,
+)
 
 log = logging.getLogger(__name__)
 
@@ -53,6 +59,7 @@ class NeusoftClient:
         tenant_id: str = "",
         session: Session | None = None,
         uuid_factory: Callable[[], str] | None = None,
+        now_ms_factory: Callable[[], int] | None = None,
     ) -> None:
         #: 真实实现是 ``net.http.HttpClient``；测试里注入假 Transport 的同一个类。
         self._http = http
@@ -61,6 +68,10 @@ class NeusoftClient:
         self.session = session or Session()
         #: 签名里的 uuid 来源。测试注入固定值以取得可复现的 ``Id-Code``。
         self._uuid_factory = uuid_factory or (lambda: str(uuid_module.uuid4()))
+        #: 当前毫秒时间戳来源。测试注入固定值以复现 ``X-Encrypted-Timestamp``。
+        self._now_ms_factory = now_ms_factory or (lambda: int(time.time() * 1000))
+        #: 与服务端 ``/infra/common/current-date-time`` 对齐后的时钟偏移（毫秒）。
+        self._time_offset_ms = 0
         #: 自动重登用的凭据。账号库不存密码，所以这里通常只在本次进程内有效。
         self._username = ""
         self._password = ""
@@ -102,6 +113,10 @@ class NeusoftClient:
                 self.session.user_id, path, self._uuid_factory()
             ),
         }
+        if normalize_sign_path(path) != ep.CURRENT_DATE_TIME:
+            headers[ep.HEADER_ENCRYPTED_TIMESTAMP] = build_encrypted_timestamp(
+                self._now_ms_factory() + self._time_offset_ms
+            )
         if self.tenant_id:
             headers[ep.HEADER_TENANT] = self.tenant_id
         if auth and self.session.access_token:
@@ -155,6 +170,42 @@ class NeusoftClient:
                 timeout=timeout,
             )
 
+    async def sync_server_time(self) -> bool:
+        """从 ``/web-api/infra/common/current-date-time`` 同步服务端时钟偏移。
+
+        平台新增的 ``X-Encrypted-Timestamp`` 头对本机时钟漂移敏感；当请求返回
+        「请求已失效」（1000001006 / 1009901004）时自动调用本方法校时并重试一次。
+        """
+        url = f"{self.base_url}{ep.CURRENT_DATE_TIME}"
+        headers = {
+            "Accept": ep.ACCEPT_JSON,
+            "Cache-Control": "no-cache",
+            ep.HEADER_USER_AGENT: ep.APP_USER_AGENT,
+        }
+        if self.tenant_id:
+            headers[ep.HEADER_TENANT] = self.tenant_id
+        try:
+            t0 = self._now_ms_factory()
+            response = await self._http.request("GET", url, headers=headers)
+            t1 = self._now_ms_factory()
+            if not response.ok:
+                return False
+            payload = response.json()
+            if not isinstance(payload, dict) or _as_code(payload.get("code")) not in (0, 200):
+                return False
+            raw_data = payload.get("data")
+            if payload.get("encrypt") == 1 and isinstance(raw_data, str):
+                raw_data = json.loads(aes_cbc_zero_padding_decrypt_b64(raw_data))
+            ts_str = str(raw_data).strip()
+            if not (ts_str.isdigit() and len(ts_str) == 13):
+                return False
+            self._time_offset_ms = round(int(ts_str) - (t0 + t1) / 2)
+            log.info("已同步东软服务端时钟偏移: %+d ms", self._time_offset_ms)
+            return True
+        except Exception as exc:  # noqa: BLE001 - 校时失败不影响主错误透传
+            log.info("同步东软服务端时钟失败: %s", exc)
+            return False
+
     async def _send(
         self,
         method: str,
@@ -164,6 +215,7 @@ class NeusoftClient:
         body: Any | None = None,
         auth: bool,
         allow_reauth: bool = True,
+        allow_time_sync: bool = True,
         timeout: float | None = None,
     ) -> Any:
         url = f"{self.base_url}{path}"
@@ -189,7 +241,26 @@ class NeusoftClient:
             payload = response.json()
         except ResponseNotJson as exc:
             raise NeusoftProtocolError(f"{path} 返回的不是 JSON: {text[:200]!r}") from exc
-        return _unwrap(payload, path)
+        try:
+            return _unwrap(payload, path)
+        except NeusoftApiError as exc:
+            if (
+                allow_time_sync
+                and exc.is_timestamp_error
+                and normalize_sign_path(path) != ep.CURRENT_DATE_TIME
+                and await self.sync_server_time()
+            ):
+                return await self._send(
+                    method,
+                    path,
+                    params=params,
+                    body=body,
+                    auth=auth,
+                    allow_reauth=allow_reauth,
+                    allow_time_sync=False,
+                    timeout=timeout,
+                )
+            raise
 
     # -- 鉴权 -------------------------------------------------------------
 

@@ -8,7 +8,7 @@
  *   5. 账号与设置 (settings) —— 平台账号（智能向导）| 大模型配置 | 系统与定时任务 | 用户管理(超管)
  */
 
-import { ConsoleClient } from './api.js?v=27';
+import { ConsoleClient } from './api.js?v=37';
 import {
   $, el, clear, append, btn, safeActionBtn, pill, statusDot,
   progressBar, widthClass, renderBars, card, emptyState, skeleton, field,
@@ -410,11 +410,26 @@ function renderShell() {
   wjxItem.addEventListener('click', () => navigate('wjx'));
   pNav.appendChild(wjxItem);
 
+  // 东软教务系统（成绩 / GPA / 课表 / 考试，支持企业微信扫码或账号密码登录）
+  const jwActive = state.route.view === 'platform' && state.route.platform === 'neusoft' && state.route.tab === 'jw';
+  const jwItem = el('button', `plat-nav-item ${jwActive ? 'active' : ''}`);
+  jwItem.type = 'button';
+  append(jwItem, statusDot('ok'), el('span', 'truncate', '东软教务成绩'));
+  jwItem.addEventListener('click', () => navigate('platform', { platform: 'neusoft', tab: 'jw' }));
+  pNav.appendChild(jwItem);
+
+  const xkActive = state.route.view === 'platform' && state.route.platform === 'neusoft' && state.route.tab === 'xk';
+  const xkItem = el('button', `plat-nav-item ${xkActive ? 'active' : ''}`);
+  xkItem.type = 'button';
+  append(xkItem, statusDot('ok'), el('span', 'truncate', '东软选课助手'));
+  xkItem.addEventListener('click', () => navigate('platform', { platform: 'neusoft', tab: 'xk' }));
+  pNav.appendChild(xkItem);
+
   const bc = $('topbar-breadcrumb');
   clear(bc);
   const titleMap = { hub: '工作台', accounts: '多账号管理', jobs: '任务与记录', bank: '题库', settings: '设置', wjx: '问卷星' };
   if (state.route.view === 'platform') {
-    const tabMap = { assignments: '待办与作业', courses: '课程与刷课', attendance: '考勤签到' };
+    const tabMap = { assignments: '待办与作业', courses: '课程与刷课', attendance: '考勤签到', jw: '教务成绩与课表', xk: '选课助手' };
     append(
       bc,
       el('span', '', platformLabel(state.route.platform)),
@@ -1195,19 +1210,21 @@ async function renderPlatformView(root, seq) {
   }
 
   if (!plat.has_credentials || expired) {
-    root.appendChild(card(null, emptyState(
-      '🔑',
-      expired ? '该平台会话已过期' : '还没有绑定该平台的账号',
-      expired ? '点击下方按钮原地重新登录，完成后自动恢复当前页面。' : '只需完成一次绑定，即可自动拉取课程、作业与考勤。',
-      [btn(expired ? '原地重新登录' : '立即绑定登录', 'btn-primary', () => {
-        openAccountWizard({
-          client, platforms: state.platforms, defaultPlatform: platName,
-          reloginAccount: expired ? acct : null,
-          onSuccess: () => { client.clearCache(platName); reloadBootstrap(); },
-        });
-      })],
-    )));
-    return;
+    if (!(platName === 'neusoft' && (state.route.tab === 'jw' || state.route.tab === 'xk'))) {
+      root.appendChild(card(null, emptyState(
+        '🔑',
+        expired ? '该平台会话已过期' : '还没有绑定该平台的账号',
+        expired ? '点击下方按钮原地重新登录，完成后自动恢复当前页面。' : '只需完成一次绑定，即可自动拉取课程、作业与考勤。',
+        [btn(expired ? '原地重新登录' : '立即绑定登录', 'btn-primary', () => {
+          openAccountWizard({
+            client, platforms: state.platforms, defaultPlatform: platName,
+            reloginAccount: expired ? acct : null,
+            onSuccess: () => { client.clearCache(platName); reloadBootstrap(); },
+          });
+        })],
+      )));
+      return;
+    }
   }
 
   const hasCourses = plat.capabilities?.list_courses !== false;
@@ -1219,6 +1236,10 @@ async function renderPlatformView(root, seq) {
   }
   if (hasAttendance) {
     tabs.push({ id: 'attendance', label: '考勤签到' });
+  }
+  if (platName === 'neusoft') {
+    tabs.push({ id: 'jw', label: '教务成绩与课表' });
+    tabs.push({ id: 'xk', label: '选课助手' });
   }
 
   let currentTab = state.route.tab;
@@ -1242,6 +1263,24 @@ async function renderPlatformView(root, seq) {
     await renderCoursesTab(tabHost, platName, seq);
   } else if (currentTab === 'attendance') {
     await renderAttendanceTab(tabHost, platName, seq);
+  } else if (currentTab === 'jw' && platName === 'neusoft') {
+    try {
+      const mod = await import('./workspaces/neusoft_jw.js?v=3');
+      if (seq !== state.seq) { return; }
+      await mod.renderNeusoftJwTab(tabHost, { client, isCurrentSeq: () => seq === state.seq });
+    } catch (e) {
+      if (seq !== state.seq) { return; }
+      tabHost.appendChild(card('加载失败', emptyState('!', (e && e.message) || '加载东软教务成绩工作区失败')));
+    }
+  } else if (currentTab === 'xk' && platName === 'neusoft') {
+    try {
+      const mod = await import('./workspaces/neusoft_xk.js?v=18');
+      if (seq !== state.seq) { return; }
+      await mod.renderNeusoftXkTab(tabHost, { client, isCurrentSeq: () => seq === state.seq });
+    } catch (e) {
+      if (seq !== state.seq) { return; }
+      tabHost.appendChild(card('加载失败', emptyState('!', (e && e.message) || '加载东软选课助手失败')));
+    }
   }
 }
 
@@ -1740,6 +1779,8 @@ function openAssignmentDetailDrawer(platName, platLabel, list, index, onRefresh)
 
 /* ---------------- Tab 2：课程与刷课 ---------------- */
 
+const neusoftProgressCache = new Map();
+
 async function renderCoursesTab(host, platName, seq) {
   const platLabel = platformLabel(platName);
   clear(host);
@@ -1784,83 +1825,310 @@ async function renderCoursesTab(host, platName, seq) {
       host.appendChild(banner);
     }
 
-    const grid = el('div', 'course-grid');
-    for (const c of courses) {
-      const box = el('div', 'course-card');
-      const top = el('div', 'row-between');
-      top.appendChild(el('div', 'course-title', c.name));
-      const topBadges = el('div', 'row');
-      if (c.activated) {
-        topBadges.appendChild(pill(c.activated, c.activated === '已激活' ? 'ok' : 'warn'));
-      }
-      if (typeof c.pending === 'number') {
-        topBadges.appendChild(pill(c.pending ? `${c.pending} 项待办` : '已全部完成', c.pending ? 'warn' : 'ok'));
-      }
-      if (topBadges.childNodes.length) { top.appendChild(topBadges); }
+    const neusoftAcctKey = platName === 'neusoft'
+      ? String(activeAccountOf('neusoft')?.id || 'default')
+      : '';
+    const neusoftCacheKey = (cid) => `${neusoftAcctKey}:${cid}`;
 
-      const meta = el('div', 'course-meta');
-      if (c.teacher) { meta.appendChild(el('span', '', `教师：${c.teacher}`)); }
-      if (c.term) { meta.appendChild(el('span', '', c.term)); }
-
-      box.appendChild(top);
-      if (meta.childNodes.length) { box.appendChild(meta); }
-
-      if (typeof c.progress === 'number') {
-        const cap = c.progress_text
-          ? `${c.progress_text} · ${c.progress}%`
-          : (c.total_points ? `${c.done_points}/${c.total_points} · ${c.progress}%` : `${c.progress}%`);
-        box.appendChild(progressBar(c.progress, { label: '完成进度', caption: cap }));
-      } else if (c.progress_text) {
-        box.appendChild(el('div', 'small muted mono', `进度：${c.progress_text}`));
+    if (platName === 'neusoft') {
+      const savedCourses = activeAccountOf('neusoft')?.progress?.courses;
+      if (Array.isArray(savedCourses)) {
+        for (const sc of savedCourses) {
+          const cid = String(sc.id || '');
+          if (!cid || neusoftProgressCache.has(neusoftCacheKey(cid))) { continue; }
+          if (typeof sc.done === 'number' && typeof sc.total === 'number') {
+            const pending = Math.max(0, sc.total - sc.done);
+            neusoftProgressCache.set(neusoftCacheKey(cid), {
+              done: sc.done,
+              total: sc.total,
+              pending,
+              supported_pending: pending,
+              image_pending: 0,
+              total_resources: sc.total,
+              progress_pct: sc.total > 0 ? Math.round((sc.done / sc.total) * 100) : null,
+              status: sc.total === 0 ? '无资源' : (pending === 0 ? '已完成' : `待刷 ${pending} 项`),
+              error: '',
+              cached: true,
+            });
+          }
+        }
       }
-
-      const acts = el('div', 'row');
-      acts.appendChild(btn('查看这门课作业', 'btn-soft btn-sm', () => {
-        navigate('platform', { platform: platName, tab: 'assignments', courseFilter: c.id || c.name });
-      }));
-      if (platName === 'unipus') {
-        const curAcct = activeAccountOf('unipus');
-        const runningBrush = () => state.jobs.find(
-          (j) => j.status === 'running'
-            && j.platform === 'unipus'
-            && j.kind === 'brush'
-            && (!curAcct || !j.account_id || j.account_id === curAcct.id),
-        ) || null;
-        const otherRunning = () => state.jobs.filter(
-          (j) => j.status === 'running'
-            && (!curAcct || j.account_id !== curAcct.id),
-        );
-        acts.appendChild(btn('教材树 / 刷课', 'btn-primary btn-sm', async () => {
-          if (isModuleDisabled('unipus')) { toast('U校园模块当前已禁用或正在排水', 'danger'); return; }
-          const mod = await loadWorkspace('unipus');
-          mod.openUnipusBrushDrawer({
-            client, platLabel, course: c, account: curAcct, llm: state.overview?.llm || null,
-            trackJob, openJobLog: openJobLogDrawer,
-            initialMode: 'submit', getRunningJob: runningBrush, getOtherRunningJobs: otherRunning,
-            onViewAllJobs: () => navigate('jobs', { tab: 'active' }),
-          });
-        }));
-        acts.appendChild(btn('刷时长', 'btn-soft btn-sm', async () => {
-          if (isModuleDisabled('unipus')) { toast('U校园模块当前已禁用或正在排水', 'danger'); return; }
-          const mod = await loadWorkspace('unipus');
-          mod.openUnipusBrushDrawer({
-            client, platLabel, course: c, account: curAcct, llm: state.overview?.llm || null,
-            trackJob, openJobLog: openJobLogDrawer,
-            initialMode: 'duration', getRunningJob: runningBrush, getOtherRunningJobs: otherRunning,
-            onViewAllJobs: () => navigate('jobs', { tab: 'active' }),
-          });
-        }));
-      } else if (platName === 'neusoft') {
-        acts.appendChild(btn('刷课程资源', 'btn-primary btn-sm', async () => {
-          if (isModuleDisabled('neusoft')) { toast('东软智慧教育模块当前已禁用或正在排水', 'danger'); return; }
-          const mod = await loadWorkspace('neusoft');
-          mod.openNeusoftStudyDrawer({ client, platLabel, course: c });
-        }));
-      }
-      box.appendChild(acts);
-      grid.appendChild(box);
     }
-    host.appendChild(grid);
+
+    let neusoftFilter = 'all';
+    const neusoftBannerHost = platName === 'neusoft' ? el('div', 'stack-sm') : null;
+    if (neusoftBannerHost) { host.appendChild(neusoftBannerHost); }
+    const gridHost = el('div', '');
+    host.appendChild(gridHost);
+
+    const renderNeusoftToolbar = (scanning = false) => {
+      if (!neusoftBannerHost) { return; }
+      clear(neusoftBannerHost);
+      let checked = 0;
+      let withPending = 0;
+      let totalPending = 0;
+      let totalSupportedPending = 0;
+      let completedCourses = 0;
+      let emptyCourses = 0;
+      for (const c of courses) {
+        const info = neusoftProgressCache.get(neusoftCacheKey(c.id || c.name));
+        if (!info) { continue; }
+        checked += 1;
+        if (info.pending > 0) {
+          withPending += 1;
+          totalPending += info.pending;
+          totalSupportedPending += (typeof info.supported_pending === 'number' ? info.supported_pending : info.pending);
+        } else if (info.total > 0) {
+          completedCourses += 1;
+        } else if (!info.error) {
+          emptyCourses += 1;
+        }
+      }
+
+      const banner = el('div', 'alert row-between');
+      const left = el('div', 'stack-sm');
+      if (scanning) {
+        left.appendChild(el('span', 'small', `正在并发检测全部 ${courses.length} 门东软课程的视频/文档资源完成度，请稍候…`));
+      } else if (checked > 0) {
+        const scopeText = checked === courses.length ? `已检测全部 ${checked} 门课` : `已检测 ${checked}/${courses.length} 门课`;
+        left.appendChild(el(
+          'span',
+          'small',
+          `${scopeText}：${withPending} 门有待完成资源（共 ${totalPending} 项，其中可自动刷 ${totalSupportedPending} 项），${completedCourses} 门已全完，${emptyCourses} 门无学习资源。`,
+        ));
+      } else {
+        left.appendChild(el(
+          'span',
+          'small',
+          `东软课程列表接口不自带完成度；点击右侧按钮可并发检测全部 ${courses.length} 门课的视频/文档资源完成进度，也可对单门课点「检测完成度」。`,
+        ));
+      }
+
+      if (checked > 0 && !scanning) {
+        const filters = el('div', 'row');
+        [
+          { id: 'all', label: `全部课程 (${courses.length})` },
+          { id: 'pending', label: `仅有待完成 (${withPending})` },
+          { id: 'has_res', label: `仅有学习资源 (${withPending + completedCourses})` },
+        ].forEach((f) => {
+          filters.appendChild(btn(f.label, neusoftFilter === f.id ? 'btn-primary btn-sm' : 'btn-ghost btn-sm', () => {
+            neusoftFilter = f.id;
+            renderNeusoftToolbar(false);
+            renderGrid();
+          }));
+        });
+        left.appendChild(filters);
+      }
+
+      const scanBtn = btn(
+        scanning ? '检测中…' : (checked > 0 ? '重新检测全部完成度' : '检测全部课程完成度'),
+        'btn-primary btn-sm',
+        async () => {
+          if (isModuleDisabled('neusoft')) { toast('东软智慧教育模块当前已禁用或正在排水', 'danger'); return; }
+          renderNeusoftToolbar(true);
+          try {
+            const env = await client.runAction('neusoft', 'progress', {}, {
+              timeoutMs: 60000,
+              signal: activePageAbort?.signal,
+            });
+            if (seq !== state.seq) { return; }
+            for (const r of (env && env.rows) || []) {
+              const cid = String(r.id || r.name || '');
+              if (!cid) { continue; }
+              neusoftProgressCache.set(neusoftCacheKey(cid), {
+                done: Number(r.done || 0),
+                total: Number(r.total || 0),
+                pending: Number(r.pending || 0),
+                supported_pending: Number(r.supported_pending ?? r.pending ?? 0),
+                image_pending: Number(r.image_pending || 0),
+                total_resources: Number(r.total_resources || 0),
+                progress_pct: typeof r.progress_pct === 'number' ? r.progress_pct : null,
+                status: String(r.status || ''),
+                error: String(r.error || ''),
+              });
+            }
+            toast(env?.title || '东软全部课程完成度检测完成', 'ok');
+          } catch (e) {
+            if (seq !== state.seq || e.kind === 'aborted') { return; }
+            toast((e && e.message) || '检测东软课程完成度失败', 'danger');
+          }
+          if (seq === state.seq) {
+            renderNeusoftToolbar(false);
+            renderGrid();
+          }
+        },
+      );
+      scanBtn.disabled = scanning;
+      append(banner, left, scanBtn);
+      neusoftBannerHost.appendChild(banner);
+    };
+
+    const renderGrid = () => {
+      clear(gridHost);
+      let shownCourses = courses;
+      if (platName === 'neusoft') {
+        if (neusoftFilter === 'pending') {
+          shownCourses = courses.filter((c) => {
+            const info = neusoftProgressCache.get(neusoftCacheKey(c.id || c.name));
+            return info && info.pending > 0;
+          });
+        } else if (neusoftFilter === 'has_res') {
+          shownCourses = courses.filter((c) => {
+            const info = neusoftProgressCache.get(neusoftCacheKey(c.id || c.name));
+            return info && info.total > 0;
+          });
+        }
+        // 已检测时把有待完成资源的课程置顶，方便一眼找到要刷的课
+        shownCourses = [...shownCourses].sort((a, b) => {
+          const ia = neusoftProgressCache.get(neusoftCacheKey(a.id || a.name));
+          const ib = neusoftProgressCache.get(neusoftCacheKey(b.id || b.name));
+          const pa = ia ? (ia.pending > 0 ? 2 : (ia.total > 0 ? 1 : 0)) : -1;
+          const pb = ib ? (ib.pending > 0 ? 2 : (ib.total > 0 ? 1 : 0)) : -1;
+          return pb - pa;
+        });
+      }
+
+      if (!shownCourses.length) {
+        gridHost.appendChild(card(null, emptyState('📚', '当前筛选下没有课程', '可切换上方筛选条件查看全部课程。')));
+        return;
+      }
+
+      const grid = el('div', 'course-grid');
+      for (const c of shownCourses) {
+        const box = el('div', 'course-card');
+        const top = el('div', 'row-between');
+        top.appendChild(el('div', 'course-title', c.name));
+        const topBadges = el('div', 'row');
+        const nInfo = platName === 'neusoft'
+          ? neusoftProgressCache.get(neusoftCacheKey(c.id || c.name))
+          : null;
+
+        if (c.activated) {
+          topBadges.appendChild(pill(c.activated, c.activated === '已激活' ? 'ok' : 'warn'));
+        }
+        if (nInfo) {
+          if (nInfo.error) {
+            topBadges.appendChild(pill('检测失败', 'danger'));
+          } else if (nInfo.total === 0) {
+            topBadges.appendChild(pill('无学习资源', 'muted'));
+          } else if (nInfo.pending === 0) {
+            topBadges.appendChild(pill('已全部完成', 'ok'));
+          } else if (nInfo.supported_pending > 0) {
+            topBadges.appendChild(pill(`待刷 ${nInfo.supported_pending} 项`, 'warn'));
+          } else {
+            topBadges.appendChild(pill(`仅剩 ${nInfo.image_pending} 图`, 'warn'));
+          }
+        } else if (typeof c.pending === 'number') {
+          topBadges.appendChild(pill(c.pending ? `${c.pending} 项待办` : '已全部完成', c.pending ? 'warn' : 'ok'));
+        }
+        if (topBadges.childNodes.length) { top.appendChild(topBadges); }
+
+        const meta = el('div', 'course-meta');
+        if (c.teacher) { meta.appendChild(el('span', '', `教师：${c.teacher}`)); }
+        if (c.term) { meta.appendChild(el('span', '', c.term)); }
+
+        box.appendChild(top);
+        if (meta.childNodes.length) { box.appendChild(meta); }
+
+        if (nInfo) {
+          if (nInfo.error) {
+            box.appendChild(el('div', 'small muted', `完成度检测失败：${nInfo.error}`));
+          } else if (nInfo.total > 0) {
+            const pct = typeof nInfo.progress_pct === 'number'
+              ? nInfo.progress_pct
+              : Math.round((nInfo.done / nInfo.total) * 100);
+            const cap = `${nInfo.done}/${nInfo.total} · ${pct}%${nInfo.cached ? '（上次同步）' : ''}`;
+            box.appendChild(progressBar(pct, { label: '学习资源完成度', caption: cap }));
+            if (nInfo.image_pending > 0) {
+              box.appendChild(el('div', 'small muted', `其中 ${nInfo.image_pending} 项为图片资源（暂不支持自动刷）`));
+            }
+          } else {
+            box.appendChild(el(
+              'div',
+              'small muted',
+              nInfo.total_resources > 0
+                ? `无视频/文档打卡资源（共 ${nInfo.total_resources} 个其他附件）`
+                : '本课程暂无学习资源',
+            ));
+          }
+        } else if (typeof c.progress === 'number') {
+          const cap = c.progress_text
+            ? `${c.progress_text} · ${c.progress}%`
+            : (c.total_points ? `${c.done_points}/${c.total_points} · ${c.progress}%` : `${c.progress}%`);
+          box.appendChild(progressBar(c.progress, { label: '完成进度', caption: cap }));
+        } else if (c.progress_text) {
+          box.appendChild(el('div', 'small muted mono', `进度：${c.progress_text}`));
+        }
+
+        const acts = el('div', 'row');
+        acts.appendChild(btn('查看这门课作业', 'btn-soft btn-sm', () => {
+          navigate('platform', { platform: platName, tab: 'assignments', courseFilter: c.id || c.name });
+        }));
+        if (platName === 'unipus') {
+          const curAcct = activeAccountOf('unipus');
+          const runningBrush = () => state.jobs.find(
+            (j) => j.status === 'running'
+              && j.platform === 'unipus'
+              && j.kind === 'brush'
+              && (!curAcct || !j.account_id || j.account_id === curAcct.id),
+          ) || null;
+          const otherRunning = () => state.jobs.filter(
+            (j) => j.status === 'running'
+              && (!curAcct || j.account_id !== curAcct.id),
+          );
+          acts.appendChild(btn('教材树 / 刷课', 'btn-primary btn-sm', async () => {
+            if (isModuleDisabled('unipus')) { toast('U校园模块当前已禁用或正在排水', 'danger'); return; }
+            const mod = await loadWorkspace('unipus');
+            mod.openUnipusBrushDrawer({
+              client, platLabel, course: c, account: curAcct, llm: state.overview?.llm || null,
+              trackJob, openJobLog: openJobLogDrawer,
+              initialMode: 'submit', getRunningJob: runningBrush, getOtherRunningJobs: otherRunning,
+              onViewAllJobs: () => navigate('jobs', { tab: 'active' }),
+            });
+          }));
+          acts.appendChild(btn('刷时长', 'btn-soft btn-sm', async () => {
+            if (isModuleDisabled('unipus')) { toast('U校园模块当前已禁用或正在排水', 'danger'); return; }
+            const mod = await loadWorkspace('unipus');
+            mod.openUnipusBrushDrawer({
+              client, platLabel, course: c, account: curAcct, llm: state.overview?.llm || null,
+              trackJob, openJobLog: openJobLogDrawer,
+              initialMode: 'duration', getRunningJob: runningBrush, getOtherRunningJobs: otherRunning,
+              onViewAllJobs: () => navigate('jobs', { tab: 'active' }),
+            });
+          }));
+        } else if (platName === 'neusoft') {
+          const onProgressUpdated = (cid, info) => {
+            neusoftProgressCache.set(neusoftCacheKey(cid), info);
+            if (seq === state.seq) {
+              renderNeusoftToolbar(false);
+              renderGrid();
+            }
+          };
+          acts.appendChild(btn(nInfo ? '资源明细' : '检测完成度', 'btn-soft btn-sm', async () => {
+            if (isModuleDisabled('neusoft')) { toast('东软智慧教育模块当前已禁用或正在排水', 'danger'); return; }
+            const mod = await loadWorkspace('neusoft');
+            mod.openNeusoftResourcesDrawer({ client, platLabel, course: c, onProgressUpdated });
+          }));
+          acts.appendChild(btn('刷课程资源', 'btn-primary btn-sm', async () => {
+            if (isModuleDisabled('neusoft')) { toast('东软智慧教育模块当前已禁用或正在排水', 'danger'); return; }
+            const mod = await loadWorkspace('neusoft');
+            mod.openNeusoftStudyDrawer({
+              client,
+              platLabel,
+              course: c,
+              progressInfo: neusoftProgressCache.get(neusoftCacheKey(c.id || c.name)) || null,
+              onProgressUpdated,
+            });
+          }));
+        }
+        box.appendChild(acts);
+        grid.appendChild(box);
+      }
+      gridHost.appendChild(grid);
+    };
+
+    if (platName === 'neusoft') { renderNeusoftToolbar(false); }
+    renderGrid();
   } catch (e) {
     if (seq !== state.seq || e.kind === 'aborted') { return; }
     clear(host);
@@ -2850,6 +3118,7 @@ async function renderSettingsView(root, seq) {
 
   const tabs = [
     ['accounts', '平台账号'],
+    ['monitor', '智能提醒与飞书'],
     ['llm', '大模型 (LLM)'],
     ['modules', '模块管理'],
     ['system', '系统与定时任务'],
@@ -2867,6 +3136,25 @@ async function renderSettingsView(root, seq) {
 
   if (currentTab === 'accounts') {
     renderAccountsBoard(root, { standalone: false });
+    return;
+  }
+
+  if (currentTab === 'monitor') {
+    const monHost = el('div', 'stack-md');
+    root.appendChild(monHost);
+    try {
+      const mod = await import('./workspaces/monitor.js?v=5');
+      if (seq !== state.seq) { return; }
+      await mod.renderMonitorSettingsTab(monHost, {
+        client,
+        isSuper: state.isSuper,
+        seq,
+        isCurrentSeq: () => seq === state.seq,
+      });
+    } catch (e) {
+      if (seq !== state.seq) { return; }
+      monHost.appendChild(card('加载失败', emptyState('!', (e && e.message) || '加载智能提醒页面失败')));
+    }
     return;
   }
 
@@ -3145,6 +3433,9 @@ function renderPaletteItems(query) {
     { label: '账号管理 / 绑定新账号', tag: '设置', run: () => navigate('settings', { tab: 'accounts' }) },
     { label: '大模型 (LLM) 配置', tag: '设置', run: () => navigate('settings', { tab: 'llm' }) },
     { label: '模块热插拔与热重载管理', tag: '设置', run: () => navigate('settings', { tab: 'modules' }) },
+    { label: '智能提醒轮询与飞书远程控制', tag: '飞书', run: () => navigate('settings', { tab: 'monitor' }) },
+    { label: '东软教务系统 · 成绩 / GPA / 课表 / 考试（支持企微扫码）', tag: 'neusoft', run: () => navigate('platform', { platform: 'neusoft', tab: 'jw' }) },
+    { label: '东软选课助手 · 余量监控 / 抢课 / 任意未满 / A→B 换课', tag: 'neusoft', run: () => navigate('platform', { platform: 'neusoft', tab: 'xk' }) },
     { label: '问卷星 · 读取题目 / 多题型作答 / 人工接管', tag: 'wjx', run: () => navigate('wjx') },
     ...state.platforms.flatMap((p) => [
       { label: `${p.display_name || p.name} · 待办与作业`, tag: p.name, run: () => navigate('platform', { platform: p.name, tab: 'assignments' }) },

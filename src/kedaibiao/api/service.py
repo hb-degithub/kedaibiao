@@ -760,6 +760,12 @@ class ConsoleService:
         #: 定时跑批器（``tasks/schedule.py``）。只有 web 进程里才会启动，
         #: 其它入口（CLI/测试）保持为 None，``schedule_status`` 也能照常读配置。
         self._schedule_runner: Any = None
+        #: 作业/课程智能提醒轮询器与飞书远程控制器（``tasks/monitor.py``）
+        self._monitor: Any = None
+        #: 东软教务系统（teach.neusoft.edu.cn）企业微信扫码会话管理器
+        self._neusoft_jw_qr: Any = None
+        #: 东软选课系统（xk.neusoft.edu.cn）会话与抢课/监控任务管理器
+        self._neusoft_xk: Any = None
         # 动作与适配器注册表都是进程级的，重复登记会覆盖，这里调用是幂等的。
         # 必须显式调用：程序化使用 ConsoleService 时不会经过 CLI 的 main()，
         # 否则会出现「平台数 0」这种看起来像坏了的结果。
@@ -1471,6 +1477,388 @@ class ConsoleService:
             self._schedule_runner = None
         if runner is not None:
             runner.stop()
+
+    # -- 智能提醒轮询与飞书远程控制 ---------------------------------------
+
+    def _get_monitor(self) -> Any:
+        from kedaibiao.tasks.monitor import SmartMonitor
+
+        with self._lock:
+            if self._monitor is None:
+                self._monitor = SmartMonitor(self, self._db_path())
+            return self._monitor
+
+    def start_monitor(self) -> dict[str, Any]:
+        mon = self._get_monitor()
+        mon.start()
+        return mon.status()
+
+    def stop_monitor(self) -> None:
+        with self._lock:
+            mon = self._monitor
+        if mon is not None:
+            mon.stop()
+
+    def monitor_status(self, viewer: Viewer | None = None) -> dict[str, Any]:
+        return self._get_monitor().status()
+
+    def save_monitor_config(
+        self, payload: dict[str, Any], *, viewer: Viewer | None = None
+    ) -> dict[str, Any]:
+        if viewer is not None and viewer.authenticated and not viewer.is_superadmin:
+            raise ConsoleError(
+                "仅超级管理员可修改智能提醒与飞书配置", kind="forbidden", status=403
+            )
+        return self._get_monitor().save_config(payload)
+
+    def run_monitor_scan(
+        self, payload: dict[str, Any] | None = None, *, viewer: Viewer | None = None
+    ) -> dict[str, Any]:
+        body = payload or {}
+        return self._get_monitor().scan_once(
+            force_notify=bool(body.get("force_notify", False)),
+            trigger="manual",
+        )
+
+    def test_feishu_monitor(self, *, viewer: Viewer | None = None) -> dict[str, Any]:
+        res = self._get_monitor().test_feishu()
+        if not res.get("ok"):
+            raise ConsoleError(
+                str(res.get("error") or "飞书测试消息发送失败"),
+                kind="upstream_error",
+                status=502,
+            )
+        return res
+
+    def list_feishu_chats(self, *, viewer: Viewer | None = None) -> dict[str, Any]:
+        try:
+            chats = self._get_monitor().list_feishu_chats()
+        except Exception as exc:  # noqa: BLE001
+            raise ConsoleError(str(exc), kind="upstream_error", status=502) from exc
+        return {"chats": chats}
+
+    def autodiscover_feishu(
+        self, payload: dict[str, Any], *, viewer: Viewer | None = None
+    ) -> dict[str, Any]:
+        if viewer is not None and viewer.authenticated and not viewer.is_superadmin:
+            raise ConsoleError("仅超级管理员可修改智能提醒与飞书配置", kind="forbidden", status=403)
+        try:
+            return self._get_monitor().autodiscover_feishu(payload)
+        except Exception as exc:  # noqa: BLE001
+            raise ConsoleError(str(exc), kind="upstream_error", status=400) from exc
+
+    def run_monitor_command(
+        self, payload: dict[str, Any], *, viewer: Viewer | None = None
+    ) -> dict[str, Any]:
+        text = str(payload.get("command") or payload.get("text") or "").strip()
+        if not text:
+            raise ConsoleError("请输入指令内容", kind="bad_request", status=400)
+        return self._get_monitor().execute_command_text(
+            text,
+            sender_id=(viewer.username if viewer and viewer.username else "console"),
+            push_feishu=bool(payload.get("push_feishu", False)),
+        )
+
+    def handle_feishu_event(self, payload: dict[str, Any]) -> dict[str, Any]:
+        return self._get_monitor().handle_feishu_event(payload)
+
+    def handle_feishu_card(self, payload: dict[str, Any]) -> dict[str, Any]:
+        return self._get_monitor().handle_feishu_card_action(payload)
+
+    # -- 东软教务系统（teach.neusoft.edu.cn：成绩 / 绩点 / 课表 / 考试） --
+
+    def _neusoft_jw_cookie_file(self, viewer: Viewer | None) -> Path:
+        settings = load_settings(root=self.root, environ=self.environ)
+        owner_id = viewer.user_id if (viewer and viewer.authenticated) else 0
+        return Path(settings.session_dir) / f"neusoft_jw_{owner_id}.cookies.json"
+
+    def _neusoft_jw_qr_mgr(self) -> Any:
+        from kedaibiao.platforms.neusoft.jw import WeComQRManager
+
+        with self._lock:
+            if self._neusoft_jw_qr is None:
+                self._neusoft_jw_qr = WeComQRManager()
+            return self._neusoft_jw_qr
+
+    def neusoft_jw_overview(
+        self, *, viewer: Viewer | None = None, term_code: str = ""
+    ) -> dict[str, Any]:
+        from kedaibiao.net.http import HttpClient
+        from kedaibiao.platforms.neusoft.jw import (
+            NeusoftJwClient,
+            NeusoftJwError,
+            NeusoftJwNotLoggedIn,
+        )
+
+        cookie_file = self._neusoft_jw_cookie_file(viewer)
+        if not cookie_file.is_file():
+            return {"logged_in": False}
+        client = NeusoftJwClient(HttpClient(), cookie_file=cookie_file)
+        try:
+            return asyncio.run(client.fetch_overview(term_code=term_code))
+        except NeusoftJwNotLoggedIn:
+            return {"logged_in": False, "expired": True}
+        except NeusoftJwError as exc:
+            raise ConsoleError(str(exc), kind="upstream_error", status=502) from exc
+
+    def neusoft_jw_login(
+        self, payload: dict[str, Any], *, viewer: Viewer | None = None
+    ) -> dict[str, Any]:
+        from kedaibiao.net.http import HttpClient
+        from kedaibiao.platforms.neusoft.jw import NeusoftJwClient, NeusoftJwError
+
+        username = str(payload.get("username") or "").strip()
+        password = str(payload.get("password") or "")
+        verify_code = str(payload.get("verify_code") or "").strip()
+        if not username or not password:
+            raise ConsoleError("学号和密码不能为空", kind="bad_request", status=400)
+        cookie_file = self._neusoft_jw_cookie_file(viewer)
+        client = NeusoftJwClient(HttpClient(), cookie_file=cookie_file)
+        try:
+            res = asyncio.run(
+                client.login_password(username, password, verify_code=verify_code)
+            )
+        except NeusoftJwError as exc:
+            raise ConsoleError(str(exc), kind="upstream_error", status=502) from exc
+        if not res.get("ok"):
+            return res
+        # 登录成功后顺手拉取首屏概览，免去前端再多等一轮
+        try:
+            overview = asyncio.run(client.fetch_overview())
+        except Exception:  # noqa: BLE001
+            overview = {"logged_in": True, "profile": res.get("profile")}
+        return {"ok": True, "profile": res.get("profile"), "overview": overview}
+
+    def neusoft_jw_qr_start(self, *, viewer: Viewer | None = None) -> dict[str, Any]:
+        from kedaibiao.platforms.neusoft.jw import NeusoftJwError
+
+        owner_id = viewer.user_id if (viewer and viewer.authenticated) else 0
+        cookie_file = self._neusoft_jw_cookie_file(viewer)
+        try:
+            return self._neusoft_jw_qr_mgr().start(
+                owner_id=owner_id, cookie_file=cookie_file
+            )
+        except NeusoftJwError as exc:
+            raise ConsoleError(str(exc), kind="upstream_error", status=502) from exc
+
+    def neusoft_jw_qr_status(self, sid: str) -> dict[str, Any]:
+        snap = self._neusoft_jw_qr_mgr().get(sid)
+        if snap is None:
+            raise ConsoleError("扫码会话不存在或已过期", kind="not_found", status=404)
+        return snap
+
+    def neusoft_jw_qr_cancel(self, sid: str) -> dict[str, Any]:
+        return {"ok": self._neusoft_jw_qr_mgr().cancel(sid)}
+
+    def neusoft_jw_logout(self, *, viewer: Viewer | None = None) -> dict[str, Any]:
+        cookie_file = self._neusoft_jw_cookie_file(viewer)
+        if cookie_file.is_file():
+            cookie_file.unlink(missing_ok=True)
+        return {"ok": True}
+
+    # -- 东软选课助手（xk.neusoft.edu.cn：人工验证码登录 / 余量监控 / 抢课 / 换课） --
+
+    def _neusoft_xk_mgr(self) -> Any:
+        from kedaibiao.notify.feishu import build_result_card
+        from kedaibiao.platforms.neusoft.xk import NeusoftXkSessionManager
+
+        def _notify_feishu(title: str, body: str, template: str) -> None:
+            try:
+                mon = self._get_monitor()
+                cfg = mon.config()
+                if cfg.feishu.has_any_sender:
+                    card = build_result_card(
+                        title,
+                        body,
+                        template=template,
+                        console_base_url=cfg.feishu.console_base_url,
+                    )
+                    mon.feishu_client(cfg).send_card(card)
+            except Exception:  # noqa: BLE001
+                pass
+
+        with self._lock:
+            if self._neusoft_xk is None:
+                settings = load_settings(root=self.root, environ=self.environ)
+                self._neusoft_xk = NeusoftXkSessionManager(
+                    Path(settings.session_dir),
+                    on_notify=_notify_feishu,
+                )
+            return self._neusoft_xk
+
+    def _xk_owner(self, viewer: Viewer | None) -> int:
+        return viewer.user_id if (viewer and viewer.authenticated) else 0
+
+    def neusoft_xk_status(self, *, viewer: Viewer | None = None) -> dict[str, Any]:
+        return self._neusoft_xk_mgr().status(self._xk_owner(viewer))
+
+    def neusoft_xk_captcha(self) -> dict[str, Any]:
+        from kedaibiao.platforms.neusoft.xk import NeusoftXkError
+
+        try:
+            return self._neusoft_xk_mgr().fetch_captcha()
+        except NeusoftXkError as exc:
+            raise ConsoleError(str(exc), kind="upstream_error", status=502) from exc
+
+    def neusoft_xk_login(
+        self, payload: dict[str, Any], *, viewer: Viewer | None = None
+    ) -> dict[str, Any]:
+        from kedaibiao.platforms.neusoft.xk import NeusoftXkError
+
+        try:
+            return self._neusoft_xk_mgr().login(
+                self._xk_owner(viewer),
+                str(payload.get("username") or ""),
+                str(payload.get("password") or ""),
+                str(payload.get("captcha") or ""),
+                str(payload.get("uuid") or ""),
+            )
+        except NeusoftXkError as exc:
+            raise ConsoleError(str(exc), kind="bad_request", status=400) from exc
+
+    def neusoft_xk_logout(self, *, viewer: Viewer | None = None) -> dict[str, Any]:
+        self._neusoft_xk_mgr().clear_session(self._xk_owner(viewer))
+        return {"ok": True}
+
+    def neusoft_xk_select_batch(
+        self, payload: dict[str, Any], *, viewer: Viewer | None = None
+    ) -> dict[str, Any]:
+        from kedaibiao.platforms.neusoft.xk import NeusoftXkError, NeusoftXkSessionExpired
+
+        bid = str(payload.get("batch_id") or "").strip()
+        if not bid:
+            raise ConsoleError("请选择选课轮次", kind="bad_request", status=400)
+        try:
+            return self._neusoft_xk_mgr().select_batch(self._xk_owner(viewer), bid)
+        except NeusoftXkSessionExpired as exc:
+            raise ConsoleError(str(exc), kind="session_expired", status=401) from exc
+        except NeusoftXkError as exc:
+            raise ConsoleError(str(exc), kind="upstream_error", status=502) from exc
+
+    def neusoft_xk_courses(
+        self, payload: dict[str, Any], *, viewer: Viewer | None = None
+    ) -> dict[str, Any]:
+        from kedaibiao.platforms.neusoft.xk import NeusoftXkError, NeusoftXkSessionExpired
+
+        tct = str(payload.get("teaching_class_type") or "").strip()
+        if not tct:
+            raise ConsoleError("缺少课程分类 teaching_class_type", kind="bad_request", status=400)
+        try:
+            rows = self._neusoft_xk_mgr().fetch_courses(
+                self._xk_owner(viewer),
+                batch_id=str(payload.get("batch_id") or "").strip(),
+                teaching_class_type=tct,
+                only_available=bool(payload.get("only_available", False)),
+            )
+            return {"courses": rows, "total": len(rows)}
+        except NeusoftXkSessionExpired as exc:
+            raise ConsoleError(str(exc), kind="session_expired", status=401) from exc
+        except NeusoftXkError as exc:
+            raise ConsoleError(str(exc), kind="upstream_error", status=502) from exc
+
+    def neusoft_xk_enrolled(
+        self, payload: dict[str, Any], *, viewer: Viewer | None = None
+    ) -> dict[str, Any]:
+        from kedaibiao.platforms.neusoft.xk import NeusoftXkError, NeusoftXkSessionExpired
+
+        bid = str(payload.get("batch_id") or "").strip()
+        all_batches = bool(payload.get("all_batches", not bid))
+        try:
+            rows = self._neusoft_xk_mgr().fetch_enrolled(
+                self._xk_owner(viewer),
+                batch_id=bid,
+                all_batches=all_batches,
+            )
+            return {"enrolled": rows, "total": len(rows), "all_batches": all_batches}
+        except NeusoftXkSessionExpired as exc:
+            raise ConsoleError(str(exc), kind="session_expired", status=401) from exc
+        except NeusoftXkError as exc:
+            raise ConsoleError(str(exc), kind="upstream_error", status=502) from exc
+
+    def neusoft_xk_batch_courses(
+        self, payload: dict[str, Any], *, viewer: Viewer | None = None
+    ) -> dict[str, Any]:
+        from kedaibiao.platforms.neusoft.xk import NeusoftXkError, NeusoftXkSessionExpired
+
+        try:
+            return self._neusoft_xk_mgr().fetch_courses_for_batch(
+                self._xk_owner(viewer),
+                batch_id=str(payload.get("batch_id") or "").strip(),
+                teaching_class_type=str(payload.get("teaching_class_type") or "").strip(),
+                only_available=bool(payload.get("only_available", False)),
+            )
+        except NeusoftXkSessionExpired as exc:
+            raise ConsoleError(str(exc), kind="session_expired", status=401) from exc
+        except NeusoftXkError as exc:
+            raise ConsoleError(str(exc), kind="upstream_error", status=502) from exc
+
+    def neusoft_xk_select_one(
+        self, payload: dict[str, Any], *, viewer: Viewer | None = None
+    ) -> dict[str, Any]:
+        from kedaibiao.platforms.neusoft.xk import NeusoftXkError, NeusoftXkSessionExpired
+
+        try:
+            return self._neusoft_xk_mgr().select_one(
+                self._xk_owner(viewer),
+                batch_id=str(payload.get("batch_id") or "").strip(),
+                teaching_class_type=str(payload.get("teaching_class_type") or "").strip(),
+                clazz_id=str(payload.get("clazz_id") or "").strip(),
+                secret_val=str(payload.get("secret_val") or "").strip(),
+            )
+        except NeusoftXkSessionExpired as exc:
+            raise ConsoleError(str(exc), kind="session_expired", status=401) from exc
+        except NeusoftXkError as exc:
+            raise ConsoleError(str(exc), kind="bad_request", status=400) from exc
+
+    def neusoft_xk_drop_one(
+        self, payload: dict[str, Any], *, viewer: Viewer | None = None
+    ) -> dict[str, Any]:
+        from kedaibiao.platforms.neusoft.xk import NeusoftXkError, NeusoftXkSessionExpired
+
+        try:
+            return self._neusoft_xk_mgr().drop_one(
+                self._xk_owner(viewer),
+                batch_id=str(payload.get("batch_id") or "").strip(),
+                teaching_class_type=str(payload.get("teaching_class_type") or "").strip(),
+                clazz_id=str(payload.get("clazz_id") or "").strip(),
+                secret_val=str(payload.get("secret_val") or "").strip(),
+            )
+        except NeusoftXkSessionExpired as exc:
+            raise ConsoleError(str(exc), kind="session_expired", status=401) from exc
+        except NeusoftXkError as exc:
+            raise ConsoleError(str(exc), kind="bad_request", status=400) from exc
+
+    def neusoft_xk_save_plan(
+        self, payload: dict[str, Any], *, viewer: Viewer | None = None
+    ) -> dict[str, Any]:
+        mgr = self._neusoft_xk_mgr()
+        owner = self._xk_owner(viewer)
+        silent = bool(payload.get("_silent", False))
+        plan_body = {k: v for k, v in payload.items() if k != "_silent"}
+        saved = mgr.save_plan(owner, plan_body, silent=silent)
+        return {"ok": True, "plan": saved}
+
+    def neusoft_xk_task_action(
+        self, op: str, payload: dict[str, Any], *, viewer: Viewer | None = None
+    ) -> dict[str, Any]:
+        from kedaibiao.platforms.neusoft.xk import NeusoftXkError, NeusoftXkSessionExpired
+
+        mgr = self._neusoft_xk_mgr()
+        owner = self._xk_owner(viewer)
+        try:
+            if op == "start":
+                return mgr.start_task(owner, payload)
+            if op == "pause":
+                return mgr.pause_task(owner)
+            if op == "resume":
+                return mgr.resume_task(owner)
+            if op == "stop":
+                return mgr.stop_task(owner)
+            raise ConsoleError(f"未知选课任务操作：{op}", kind="bad_request", status=400)
+        except NeusoftXkSessionExpired as exc:
+            raise ConsoleError(str(exc), kind="session_expired", status=401) from exc
+        except NeusoftXkError as exc:
+            raise ConsoleError(str(exc), kind="bad_request", status=400) from exc
 
     def schedule_status(self) -> dict[str, Any]:
         """定时跑批的只读快照。没启动时也返回配置本身（``running=False``）。"""
@@ -3151,26 +3539,32 @@ class ConsoleService:
                         by_course[c.name or str(c.remote_id)] = items
 
                 # 东软补充每门课视频/文档资源进度
-                res_by_course: dict[str, tuple[int, int]] = {}
+                res_by_course: dict[str, tuple[int, int, int]] = {}
                 if scope == "neusoft" and hasattr(adapter, "list_course_resources") and courses:
                     points_label = "学习资源"
-                    sem_r = asyncio.Semaphore(4)
+                    sem_r = asyncio.Semaphore(6)
 
-                    async def _fetch_res(c: Any) -> tuple[str, int, int]:
+                    async def _fetch_res(c: Any) -> tuple[str, int, int, int]:
                         async with sem_r:
                             try:
                                 items = list(await adapter.list_course_resources(c))
                                 comp = [r for r in items if getattr(r, "is_completable", True)]
                                 done_r = sum(1 for r in comp if getattr(r, "is_completed", False))
-                                return str(c.remote_id), done_r, len(comp)
+                                sup_pend = sum(
+                                    1
+                                    for r in comp
+                                    if not getattr(r, "is_completed", False)
+                                    and getattr(r, "is_study_supported", True)
+                                )
+                                return str(c.remote_id), done_r, len(comp), sup_pend
                             except Exception:  # noqa: BLE001
-                                return str(c.remote_id), 0, 0
+                                return str(c.remote_id), 0, 0, 0
 
-                    for cid, r_done, r_tot in await asyncio.gather(
-                        *(_fetch_res(c) for c in courses[:12])
+                    for cid, r_done, r_tot, r_sup_pend in await asyncio.gather(
+                        *(_fetch_res(c) for c in courses)
                     ):
                         if r_tot > 0:
-                            res_by_course[cid] = (r_done, r_tot)
+                            res_by_course[cid] = (r_done, r_tot, r_sup_pend)
                             points_done += r_done
                             points_total += r_tot
 
@@ -3182,6 +3576,24 @@ class ConsoleService:
                     if not getattr(a, "finished", False) and getattr(a, "is_overdue", False)
                 )
                 assignment_pending = max(0, assignment_total - assignment_done - assignment_overdue)
+                pending_assignments: list[dict[str, Any]] = []
+                for a in assignments:
+                    if getattr(a, "finished", False) or getattr(a, "is_overdue", False):
+                        continue
+                    dl_val = getattr(a, "deadline", None)
+                    dl_str = dl_val.isoformat(timespec="minutes") if hasattr(dl_val, "isoformat") else str(dl_val or "")
+                    kind_val = getattr(a, "kind", None)
+                    kind_str = kind_val.value if hasattr(kind_val, "value") else str(kind_val or "homework")
+                    pending_assignments.append(
+                        {
+                            "id": str(getattr(a, "remote_id", "") or ""),
+                            "title": str(getattr(a, "title", "") or getattr(a, "remote_id", "") or ""),
+                            "course_name": str(getattr(a, "course_name", "") or ""),
+                            "course_id": str(getattr(a, "course_id", "") or ""),
+                            "kind": kind_str,
+                            "deadline": dl_str,
+                        }
+                    )
 
                 matched_names: set[str] = set()
                 for c in courses:
@@ -3196,7 +3608,7 @@ class ConsoleService:
                     else:
                         matched_names.add(cname)
 
-                    r_pair = res_by_course.get(str(c.remote_id))
+                    r_triple = res_by_course.get(str(c.remote_id))
                     c_a_tot = len(c_items)
                     c_a_done = sum(1 for a in c_items if getattr(a, "finished", False))
                     c_a_pend = sum(
@@ -3204,8 +3616,9 @@ class ConsoleService:
                         for a in c_items
                         if not getattr(a, "finished", False) and not getattr(a, "is_overdue", False)
                     )
-                    if r_pair:
-                        c_done, c_tot = r_pair
+                    c_sup_pend: int | None = None
+                    if r_triple:
+                        c_done, c_tot, c_sup_pend = r_triple
                         c_pct = round(c_done / c_tot * 100) if c_tot > 0 else 0
                         c_text = f"资源 {c_done}/{c_tot}" + (f" · 作业 {c_a_done}/{c_a_tot}" if c_a_tot else "")
                     elif c_a_tot > 0:
@@ -3214,7 +3627,7 @@ class ConsoleService:
                         c_text = f"{c_done}/{c_tot}"
                     else:
                         c_done, c_tot, c_pct, c_text = None, None, None, ""
-                    course_rows.append({
+                    row_entry: dict[str, Any] = {
                         "id": str(c.remote_id),
                         "name": cname,
                         "progress_pct": c_pct,
@@ -3222,7 +3635,10 @@ class ConsoleService:
                         "done": c_done,
                         "total": c_tot,
                         "pending": c_a_pend,
-                    })
+                    }
+                    if c_sup_pend is not None:
+                        row_entry["supported_pending"] = c_sup_pend
+                    course_rows.append(row_entry)
 
                 for k, v in by_course.items():
                     if k in matched_names or not v:
@@ -3266,6 +3682,7 @@ class ConsoleService:
                     "progress_pct": overall_pct,
                     "study_seconds": None,
                     "courses": course_rows,
+                    "pending_assignments": pending_assignments,
                 }
             except Exception as exc:  # noqa: BLE001
                 log.warning("账号 %s 同步进度失败: %s", account.id, exc)

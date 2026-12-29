@@ -41,6 +41,7 @@ DEFAULT_TENANT_HINT = "东软"
 # --------------------------------------------------------------------------
 
 HEADER_ID_CODE = "Id-Code"
+HEADER_ENCRYPTED_TIMESTAMP = "X-Encrypted-Timestamp"
 HEADER_TENANT = "Tenant-Id"
 HEADER_AUTHORIZATION = "Authorization"
 HEADER_CONTENT_TYPE = "Content-Type"
@@ -64,6 +65,8 @@ APP_LOGIN = f"{WEB_API}/system/auth/app/login"
 APP_REFRESH = f"{WEB_API}/system/auth/app/refresh"
 #: 当前用户资料，用来探测会话是否还有效，[C]
 USER_PROFILE = f"{WEB_API}/system/user/profile/get"
+#: 服务端毫秒时间戳，用于计算 ``X-Encrypted-Timestamp`` 的时钟偏移，[A]
+CURRENT_DATE_TIME = f"{WEB_API}/infra/common/current-date-time"
 
 # -- 学期 / 课程 / 资源 --
 TM = f"{WEB_API}/teachmanager"

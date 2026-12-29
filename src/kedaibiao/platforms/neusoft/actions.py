@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 from typing import Any
 
 from kedaibiao.api.actions import (
@@ -47,17 +48,24 @@ async def _neusoft_resources(adapter: Any, params: dict[str, Any]) -> dict[str, 
             "type": type_names.get(item.res_type, f"其他({item.res_type})"),
             "status": "已完成" if item.is_completed else "未完成",
             "completable": "是" if item.is_completable else "否",
+            "completed_bool": bool(item.is_completed),
+            "completable_bool": bool(item.is_completable),
+            "supported_bool": bool(getattr(item, "is_study_supported", item.is_completable)),
         }
         for item in items
     ]
-    pending = sum(
-        1 for item in items if item.is_completable and not item.is_completed
+    completable_total = sum(1 for item in items if item.is_completable)
+    completed_total = sum(
+        1 for item in items if item.is_completable and item.is_completed
     )
+    pending = completable_total - completed_total
+    pct = round(completed_total / completable_total * 100) if completable_total else None
+    pct_text = f" · {completed_total}/{completable_total} ({pct}%)" if completable_total else ""
     return table(
         platform=adapter.name,
         action="resources",
         label="课程资源",
-        title=f"{course.name} · 资源 {len(items)} 个（待完成 {pending}）",
+        title=f"{course.name} · 资源 {len(items)} 个{pct_text}（待完成 {pending}）",
         note="只读。刷课请用 study 动作 —— 它按回读的学习状态判定，不是看接口返回。",
         columns=[
             column("res_id", "资源号", mono=True),
@@ -68,6 +76,127 @@ async def _neusoft_resources(adapter: Any, params: dict[str, Any]) -> dict[str, 
         ],
         rows=rows,
         empty_hint="这门课没有资源。",
+    )
+
+
+async def _neusoft_progress(adapter: Any, params: dict[str, Any]) -> dict[str, Any]:
+    """并发检测全部（或指定学期/单门）东软课程的资源完成度（只读）。"""
+    term_filter = str(params.get("term") or "").strip()
+    course_filter = str(params.get("course") or "").strip()
+    courses = list(await adapter.list_courses())
+    if course_filter:
+        courses = [
+            c
+            for c in courses
+            if c.remote_id == course_filter or c.name == course_filter
+        ]
+        if not courses:
+            raise ActionInputError(
+                f"没有找到课程 {course_filter}（用 `action neusoft courses` 看课程号）"
+            )
+    elif term_filter:
+        courses = [
+            c
+            for c in courses
+            if term_filter in str(c.term or "")
+            or str((c.raw or {}).get("term_id") or "") == term_filter
+        ]
+
+    sem = asyncio.Semaphore(6)
+
+    async def _probe(c: Any) -> dict[str, Any]:
+        async with sem:
+            try:
+                items = list(await adapter.list_course_resources(c))
+            except Exception as exc:  # noqa: BLE001 - 单门课失败不拖垮整批检测
+                return {
+                    "id": c.remote_id,
+                    "name": c.name or c.remote_id,
+                    "term": c.term or "—",
+                    "teacher": c.teacher or "—",
+                    "done": 0,
+                    "total": 0,
+                    "pending": 0,
+                    "supported_pending": 0,
+                    "image_pending": 0,
+                    "total_resources": 0,
+                    "progress_pct": None,
+                    "progress": "检测失败",
+                    "status": "检测失败",
+                    "error": str(exc),
+                }
+        comp = [r for r in items if getattr(r, "is_completable", True)]
+        done = sum(1 for r in comp if getattr(r, "is_completed", False))
+        total = len(comp)
+        pending = total - done
+        supported_pending = sum(
+            1
+            for r in comp
+            if not getattr(r, "is_completed", False)
+            and getattr(r, "is_study_supported", True)
+        )
+        image_pending = max(0, pending - supported_pending)
+        pct = round(done / total * 100) if total > 0 else None
+        if total == 0:
+            status = "无资源"
+            progress_text = "无学习资源"
+        elif pending == 0:
+            status = "已完成"
+            progress_text = f"{done}/{total} (100%)"
+        elif supported_pending > 0:
+            status = (
+                f"待刷 {supported_pending} 项（含 {image_pending} 图）"
+                if image_pending
+                else f"待刷 {supported_pending} 项"
+            )
+            progress_text = f"{done}/{total} ({pct}%)"
+        else:
+            status = f"仅剩 {image_pending} 张图片"
+            progress_text = f"{done}/{total} ({pct}%)"
+        return {
+            "id": c.remote_id,
+            "name": c.name or c.remote_id,
+            "term": c.term or "—",
+            "teacher": c.teacher or "—",
+            "done": done,
+            "total": total,
+            "pending": pending,
+            "supported_pending": supported_pending,
+            "image_pending": image_pending,
+            "total_resources": len(items),
+            "progress_pct": pct,
+            "progress": progress_text,
+            "status": status,
+            "error": "",
+        }
+
+    rows = list(await asyncio.gather(*(_probe(c) for c in courses)))
+    with_pending = sum(1 for r in rows if r["pending"] > 0)
+    total_pending = sum(int(r["pending"]) for r in rows)
+    total_supported_pending = sum(int(r["supported_pending"]) for r in rows)
+    completed_courses = sum(1 for r in rows if r["total"] > 0 and r["pending"] == 0)
+    empty_courses = sum(1 for r in rows if r["total"] == 0 and not r["error"])
+    return table(
+        platform=adapter.name,
+        action="progress",
+        label="课程完成度",
+        title=(
+            f"东软课程完成度（共 {len(rows)} 门：待完成 {with_pending} 门 / "
+            f"{total_pending} 项，已全完 {completed_courses} 门，无资源 {empty_courses} 门）"
+        ),
+        note=(
+            f"只读检测：可自动刷视频/文档待完成 {total_supported_pending} 项；"
+            "图片类资源平台计入待完成但不支持自动刷，已单独标注。"
+        ),
+        columns=[
+            column("name", "课程"),
+            column("term", "学期"),
+            column("progress", "完成度", mono=True),
+            column("status", "状态"),
+            column("total_resources", "总资源", mono=True),
+        ],
+        rows=rows,
+        empty_hint="没有可检测的课程。",
     )
 
 
@@ -245,6 +374,19 @@ def get_actions() -> tuple[tuple[ActionSpec, Handler], ...]:
                 params=(ActionParam("course", "课程号或课程名", required=True),),
             ),
             _neusoft_resources,
+        ),
+        (
+            ActionSpec(
+                platform="neusoft",
+                name="progress",
+                label="课程完成度",
+                description="并发检测全部或指定学期课程的视频/文档资源完成度（只读）",
+                params=(
+                    ActionParam("term", "学期名或学期号", hint="留空 = 全部学期"),
+                    ActionParam("course", "课程号或课程名", hint="留空 = 全部课程"),
+                ),
+            ),
+            _neusoft_progress,
         ),
         (
             ActionSpec(

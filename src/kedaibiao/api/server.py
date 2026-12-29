@@ -56,6 +56,9 @@ PUBLIC_PATHS = {
     "/api/auth/login", "/api/auth/me",
     # 健康检查：排障时先确认服务活着（不返回任何数据）
     "/healthz",
+    # 飞书事件与互动卡片回调（由飞书服务端直连，内部校验 verification_token 与白名单）
+    "/api/feishu/events",
+    "/api/feishu/card",
 }
 PUBLIC_PREFIXES = ("/static/",)
 CSP = (
@@ -448,6 +451,19 @@ class ConsoleHandler(BaseHTTPRequestHandler):
             return self._json(200, svc.platforms())
         if path == "/api/schedule":
             return self._json(200, svc.schedule_status())
+        if path == "/api/monitor/status":
+            return self._json(200, svc.monitor_status(viewer=viewer))
+        if path == "/api/monitor/feishu/chats":
+            return self._json(200, svc.list_feishu_chats(viewer=viewer))
+        if path == "/api/neusoft/jw/overview":
+            term = (self._query().get("term") or [""])[0]
+            return self._json(200, svc.neusoft_jw_overview(viewer=viewer, term_code=term))
+        if path.startswith("/api/neusoft/jw/qr/"):
+            sid = path[len("/api/neusoft/jw/qr/") :].strip("/")
+            if sid and "/" not in sid:
+                return self._json(200, svc.neusoft_jw_qr_status(sid))
+        if path == "/api/neusoft/xk/status":
+            return self._json(200, svc.neusoft_xk_status(viewer=viewer))
         if path == "/api/runs":
             return self._json(200, svc.runs(self._int_param("limit", 50), scope, owner_id=self._owner_param(), viewer=viewer))
         if path == "/api/submissions":
@@ -516,6 +532,120 @@ class ConsoleHandler(BaseHTTPRequestHandler):
                     self._body_json()
                     return self._json(200, self.service.disable_module(viewer, mod_id))
             return self._error(404, f"没有这个路由: {path}", "not_found")
+
+        # -- 飞书事件订阅 / 互动卡片回调（免控制台 cookie，内部按 verification_token 鉴权） --
+        if path == "/api/feishu/events":
+            payload = self._body_json()
+            if not isinstance(payload, dict):
+                raise ConsoleError("请求体必须是 JSON 对象", kind="bad_request", status=400)
+            res = self.service.handle_feishu_event(payload)
+            status = int(res.pop("status", 200)) if isinstance(res, dict) and "status" in res else 200
+            return self._json(status, res)
+        if path == "/api/feishu/card":
+            payload = self._body_json()
+            if not isinstance(payload, dict):
+                raise ConsoleError("请求体必须是 JSON 对象", kind="bad_request", status=400)
+            res = self.service.handle_feishu_card(payload)
+            status = int(res.pop("status", 200)) if isinstance(res, dict) and "status" in res else 200
+            return self._json(status, res)
+
+        # -- 作业/课程智能提醒轮询与飞书远程控制 --
+        if path == "/api/monitor/config":
+            payload = self._body_json()
+            if not isinstance(payload, dict):
+                raise ConsoleError("请求体必须是 JSON 对象", kind="bad_request", status=400)
+            return self._json(200, self.service.save_monitor_config(payload, viewer=viewer))
+        if path == "/api/monitor/run":
+            payload = self._body_json()
+            if not isinstance(payload, dict):
+                raise ConsoleError("请求体必须是 JSON 对象", kind="bad_request", status=400)
+            return self._json(200, self.service.run_monitor_scan(payload, viewer=viewer))
+        if path == "/api/monitor/test-feishu":
+            self._body_json()
+            return self._json(200, self.service.test_feishu_monitor(viewer=viewer))
+        if path == "/api/monitor/feishu/autodiscover":
+            payload = self._body_json()
+            if not isinstance(payload, dict):
+                raise ConsoleError("请求体必须是 JSON 对象", kind="bad_request", status=400)
+            return self._json(200, self.service.autodiscover_feishu(payload, viewer=viewer))
+        if path == "/api/monitor/command":
+            payload = self._body_json()
+            if not isinstance(payload, dict):
+                raise ConsoleError("请求体必须是 JSON 对象", kind="bad_request", status=400)
+            return self._json(200, self.service.run_monitor_command(payload, viewer=viewer))
+
+        # -- 东软教务系统（teach.neusoft.edu.cn：账号密码 / 企业微信扫码 + 成绩课表考试） --
+        if path == "/api/neusoft/jw/login":
+            payload = self._body_json()
+            if not isinstance(payload, dict):
+                raise ConsoleError("请求体必须是 JSON 对象", kind="bad_request", status=400)
+            return self._json(200, self.service.neusoft_jw_login(payload, viewer=viewer))
+        if path == "/api/neusoft/jw/qr/start":
+            self._body_json()
+            return self._json(200, self.service.neusoft_jw_qr_start(viewer=viewer))
+        if path.startswith("/api/neusoft/jw/qr/") and path.endswith("/cancel"):
+            sid = path[len("/api/neusoft/jw/qr/") : -len("/cancel")].strip("/")
+            if sid and "/" not in sid:
+                self._body_json()
+                return self._json(200, self.service.neusoft_jw_qr_cancel(sid))
+        if path == "/api/neusoft/jw/logout":
+            self._body_json()
+            return self._json(200, self.service.neusoft_jw_logout(viewer=viewer))
+
+        # -- 东软选课助手（xk.neusoft.edu.cn） --
+        if path == "/api/neusoft/xk/captcha":
+            self._body_json()
+            return self._json(200, self.service.neusoft_xk_captcha())
+        if path == "/api/neusoft/xk/login":
+            payload = self._body_json()
+            if not isinstance(payload, dict):
+                raise ConsoleError("请求体必须是 JSON 对象", kind="bad_request", status=400)
+            return self._json(200, self.service.neusoft_xk_login(payload, viewer=viewer))
+        if path == "/api/neusoft/xk/logout":
+            self._body_json()
+            return self._json(200, self.service.neusoft_xk_logout(viewer=viewer))
+        if path == "/api/neusoft/xk/batch":
+            payload = self._body_json()
+            if not isinstance(payload, dict):
+                raise ConsoleError("请求体必须是 JSON 对象", kind="bad_request", status=400)
+            return self._json(200, self.service.neusoft_xk_select_batch(payload, viewer=viewer))
+        if path == "/api/neusoft/xk/courses":
+            payload = self._body_json()
+            if not isinstance(payload, dict):
+                raise ConsoleError("请求体必须是 JSON 对象", kind="bad_request", status=400)
+            return self._json(200, self.service.neusoft_xk_courses(payload, viewer=viewer))
+        if path == "/api/neusoft/xk/enrolled":
+            payload = self._body_json()
+            if not isinstance(payload, dict):
+                payload = {}
+            return self._json(200, self.service.neusoft_xk_enrolled(payload, viewer=viewer))
+        if path == "/api/neusoft/xk/batch-courses":
+            payload = self._body_json()
+            if not isinstance(payload, dict):
+                payload = {}
+            return self._json(200, self.service.neusoft_xk_batch_courses(payload, viewer=viewer))
+        if path == "/api/neusoft/xk/select":
+            payload = self._body_json()
+            if not isinstance(payload, dict):
+                raise ConsoleError("请求体必须是 JSON 对象", kind="bad_request", status=400)
+            return self._json(200, self.service.neusoft_xk_select_one(payload, viewer=viewer))
+        if path == "/api/neusoft/xk/drop":
+            payload = self._body_json()
+            if not isinstance(payload, dict):
+                raise ConsoleError("请求体必须是 JSON 对象", kind="bad_request", status=400)
+            return self._json(200, self.service.neusoft_xk_drop_one(payload, viewer=viewer))
+        if path == "/api/neusoft/xk/plan":
+            payload = self._body_json()
+            if not isinstance(payload, dict):
+                raise ConsoleError("请求体必须是 JSON 对象", kind="bad_request", status=400)
+            return self._json(200, self.service.neusoft_xk_save_plan(payload, viewer=viewer))
+        if path.startswith("/api/neusoft/xk/task/"):
+            op = path[len("/api/neusoft/xk/task/") :].strip("/")
+            if op in ("start", "pause", "resume", "stop"):
+                payload = self._body_json()
+                if not isinstance(payload, dict):
+                    payload = {}
+                return self._json(200, self.service.neusoft_xk_task_action(op, payload, viewer=viewer))
 
         # -- 用户管理 --
         if path == "/api/users":

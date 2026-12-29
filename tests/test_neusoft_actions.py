@@ -124,9 +124,10 @@ class ActionRegistryTest(unittest.TestCase):
 
     def test_registers_readonly_and_mutating(self) -> None:
         specs = {spec.name: spec for spec in actions.register_platform("neusoft")}
-        for name in ("resources", "attendance", "score", "study", "sign"):
+        for name in ("resources", "progress", "attendance", "score", "study", "sign"):
             self.assertIn(name, specs)
         self.assertFalse(specs["resources"].mutates)
+        self.assertFalse(specs["progress"].mutates)
         self.assertFalse(specs["attendance"].mutates)
         self.assertFalse(specs["score"].mutates, "成绩回读是只读动作")
         self.assertTrue(specs["study"].mutates)
@@ -187,6 +188,27 @@ class ResourceActionTest(unittest.IsolatedAsyncioTestCase):
     async def asyncSetUp(self) -> None:
         load_builtin_actions()
         self.adapter = FakeAdapter()
+
+    async def test_progress_aggregates_completion(self) -> None:
+        payload = await actions.get_handler("neusoft", "progress")(self.adapter, {})
+        self.assertEqual(payload["kind"], "table")
+        self.assertEqual(len(payload["rows"]), 1)
+        row = payload["rows"][0]
+        self.assertEqual(row["id"], COURSE.remote_id)
+        self.assertEqual(row["done"], 1)
+        self.assertEqual(row["total"], 2)
+        self.assertEqual(row["pending"], 1)
+        self.assertEqual(row["supported_pending"], 1)
+        self.assertEqual(row["image_pending"], 0)
+        self.assertEqual(row["total_resources"], 3)
+        self.assertEqual(row["progress_pct"], 50)
+        self.assertEqual(row["progress"], "1/2 (50%)")
+
+    async def test_progress_missing_course_raises(self) -> None:
+        with self.assertRaises(ActionInputError):
+            await actions.get_handler("neusoft", "progress")(
+                self.adapter, {"course": "不存在的课程"}
+            )
 
     async def test_table_shape_and_status(self) -> None:
         payload = await actions.get_handler("neusoft", "resources")(

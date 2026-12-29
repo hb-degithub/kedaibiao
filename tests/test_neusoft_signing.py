@@ -14,6 +14,8 @@ import unittest
 
 from kedaibiao.platforms.neusoft.signing import (
     ID_CODE_KEY,
+    aes_cbc_zero_padding_decrypt_b64,
+    build_encrypted_timestamp,
     build_id_code_with_uuid,
     normalize_sign_path,
     zero_pad,
@@ -128,6 +130,15 @@ class RandomnessTest(unittest.TestCase):
         first = build_id_code_with_uuid("1", "/p", "uuid-a")
         second = build_id_code_with_uuid("1", "/p", "uuid-b")
         self.assertNotEqual(first, second)
+
+
+class EncryptedTimestampTest(unittest.TestCase):
+    """``X-Encrypted-Timestamp`` 使用与 ``Id-Code`` 相同的 AES-CBC 零填充。"""
+
+    def test_round_trip_and_block_alignment(self) -> None:
+        token = build_encrypted_timestamp(1798541113006)
+        self.assertEqual(len(_decode(token)), 16)
+        self.assertEqual(aes_cbc_zero_padding_decrypt_b64(token), "1798541113006")
 
 
 if __name__ == "__main__":

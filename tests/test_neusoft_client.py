@@ -76,6 +76,9 @@ class HeaderTest(unittest.IsolatedAsyncioTestCase):
 
         headers = self.transport.headers_of("/listResource")
         self.assertTrue(headers.get(ep.HEADER_ID_CODE), "必须带 Id-Code")
+        self.assertTrue(
+            headers.get(ep.HEADER_ENCRYPTED_TIMESTAMP), "必须带 X-Encrypted-Timestamp"
+        )
         self.assertEqual(headers.get(ep.HEADER_TENANT), "0000000000000000000")
         self.assertEqual(headers.get(ep.HEADER_AUTHORIZATION), "Bearer fake-token")
         # 登录接口对 UA 敏感：必须是 App/uni-app 形态，不能是桌面浏览器
@@ -366,6 +369,90 @@ class SessionTest(unittest.IsolatedAsyncioTestCase):
         transport.api_error("GET", "/profile/get", 401, "unauthorized")
         client = make_client(transport)
         self.assertFalse(await client.is_logged_in())
+
+
+class EncryptedTimestampSyncTest(unittest.IsolatedAsyncioTestCase):
+    """时钟偏差触发 1000001006 / 1009901004 时自动校时并重试一次。"""
+
+    async def test_timestamp_error_triggers_server_time_sync_and_retry(self) -> None:
+        from kedaibiao.platforms.neusoft.signing import aes_cbc_zero_padding_decrypt_b64
+
+        class _SkewedTransport(FakeTransport):
+            def __init__(self) -> None:
+                super().__init__()
+                self.login_calls = 0
+
+            async def request(
+                self,
+                method: str,
+                url: str,
+                *,
+                headers: dict[str, str] | None = None,
+                body: bytes | None = None,
+                timeout: float = 15.0,
+            ) -> Response:
+                if url.endswith(ep.APP_LOGIN):
+                    self.login_calls += 1
+                    self.requests.append(
+                        RecordedRequest(method.upper(), url, dict(headers or {}), None)
+                    )
+                    if self.login_calls == 1:
+                        return Response(
+                            status=200,
+                            url=url,
+                            body=json.dumps(
+                                {"code": 1000001006, "msg": "请求已失效，请刷新页面后重试。"}
+                            ).encode("utf-8"),
+                        )
+                    return Response(
+                        status=200,
+                        url=url,
+                        body=json.dumps(
+                            {
+                                "code": 0,
+                                "msg": "",
+                                "data": {
+                                    "userId": "u1",
+                                    "tenantId": "t1",
+                                    "accessToken": "tok-after-sync",
+                                    "refreshToken": "ref-1",
+                                },
+                            }
+                        ).encode("utf-8"),
+                    )
+                return await super().request(
+                    method, url, headers=headers, body=body, timeout=timeout
+                )
+
+        transport = _SkewedTransport()
+        transport.json("GET", "/tenant/app/option", [{"tenantId": "t1", "name": "东软（外网）"}])
+        transport.json("GET", "/infra/common/current-date-time", 1798541113006)
+        # 本地时钟刻意慢 10 分钟
+        local_ms = 1798541113006 - 600_000
+        client = NeusoftClient(
+            transport,
+            base_url=TEST_BASE,
+            uuid_factory=lambda: "fixed-uuid",
+            now_ms_factory=lambda: local_ms,
+        )
+
+        session = await client.login("alice", "secret")
+
+        self.assertEqual(session.access_token, "tok-after-sync")
+        self.assertEqual(client._time_offset_ms, 600_000)
+        login_reqs = [r for r in transport.requests if r.path == ep.APP_LOGIN]
+        self.assertEqual(len(login_reqs), 2)
+        ts_first = aes_cbc_zero_padding_decrypt_b64(
+            login_reqs[0].headers[ep.HEADER_ENCRYPTED_TIMESTAMP]
+        )
+        ts_second = aes_cbc_zero_padding_decrypt_b64(
+            login_reqs[1].headers[ep.HEADER_ENCRYPTED_TIMESTAMP]
+        )
+        self.assertEqual(ts_first, str(local_ms))
+        self.assertEqual(ts_second, "1798541113006")
+        # 对时接口自身不带 X-Encrypted-Timestamp
+        time_req = [r for r in transport.requests if r.path == ep.CURRENT_DATE_TIME][0]
+        self.assertNotIn(ep.HEADER_ENCRYPTED_TIMESTAMP, time_req.headers)
 
 
 if __name__ == "__main__":
