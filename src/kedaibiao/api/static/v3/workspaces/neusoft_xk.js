@@ -291,6 +291,10 @@ export async function renderNeusoftXkTab(host, { client, isCurrentSeq }) {
   };
   // 跨 renderWorkspace 保留已加载的轮次课程缓存，无需重复拉取
   const batchCoursesCache = new Map();
+  // 本页面内存内临时记住学号与密码（密码绝不写入 localStorage/磁盘，刷新或关闭页面即清，方便中途掉线 1 秒重输验证码续抢）
+  let memLoginUser = '';
+  let memLoginPwd = '';
+  let rememberMemPwd = true;
 
   const loadStatus = async () => {
     stopNeusoftXkPolling();
@@ -337,14 +341,30 @@ export async function renderNeusoftXkTab(host, { client, isCurrentSeq }) {
     ));
 
     let captchaUuid = '';
+    let lastSavedUser = '';
+    try { lastSavedUser = localStorage.getItem('kedaibiao_xk_last_user') || ''; } catch { /* ignore */ }
     const userInp = el('input', 'input mono');
     userInp.placeholder = '输入学号（如 20250000001）';
     userInp.autocomplete = 'username';
+    userInp.value = memLoginUser || xkState?.username || lastSavedUser || '';
 
     const pwdInp = el('input', 'input mono');
     pwdInp.type = 'password';
     pwdInp.placeholder = '选课系统密码';
     pwdInp.autocomplete = 'current-password';
+    if (rememberMemPwd && memLoginPwd) {
+      pwdInp.value = memLoginPwd;
+    }
+
+    const memPwdCb = el('input', '');
+    memPwdCb.type = 'checkbox';
+    memPwdCb.checked = rememberMemPwd;
+    memPwdCb.addEventListener('change', () => {
+      rememberMemPwd = memPwdCb.checked;
+      if (!rememberMemPwd) { memLoginPwd = ''; }
+    });
+    const memPwdLbl = el('label', 'row small');
+    append(memPwdLbl, memPwdCb, el('span', '', '本次页面内临时记住密码（仅存浏览器内存，刷新即清，中途掉线可直接输验证码秒登）'));
 
     const capInp = el('input', 'input mono');
     capInp.placeholder = '输入右侧图形验证码';
@@ -369,6 +389,9 @@ export async function renderNeusoftXkTab(host, { client, isCurrentSeq }) {
         capImg.hidden = !res.captcha_image;
         capStatus.textContent = '看不清可点图片换一张';
         capInp.value = '';
+        if (userInp.value && pwdInp.value) {
+          capInp.focus();
+        }
       } catch (e) {
         if (!isCurrentSeq()) { return; }
         capImg.hidden = true;
@@ -391,6 +414,9 @@ export async function renderNeusoftXkTab(host, { client, isCurrentSeq }) {
       const captcha = capInp.value.trim();
       if (!username || !password) { toast('请填写学号和密码', 'warn'); return; }
       if (!captcha || !captchaUuid) { toast('请先填写图形验证码', 'warn'); return; }
+      memLoginUser = username;
+      memLoginPwd = rememberMemPwd ? password : '';
+      try { localStorage.setItem('kedaibiao_xk_last_user', username); } catch { /* ignore */ }
       errBox.hidden = true;
       submitBtn.disabled = true; submitBtn.textContent = '登录中…';
       try {
@@ -421,6 +447,7 @@ export async function renderNeusoftXkTab(host, { client, isCurrentSeq }) {
       wrap,
       field('学号', userInp),
       field('密码', pwdInp),
+      memPwdLbl,
       field('图形验证码（人工识别）', capRow, ''),
       capStatus,
       errBox,

@@ -1090,6 +1090,99 @@ class XkTaskModesTest(unittest.TestCase):
                 # 开选瞬间绝不能触发重型全表 fetch_courses
                 self.assertEqual(fetch_calls, 0)
 
+    def test_cross_stage_course_no_prune_and_live_config_hot_reload(self) -> None:
+        """验证：自选轮1命中后跨轮同步剪除自选轮3的同课号兜底班，且运行中 save_plan 可热更新变频参数。"""
+        from datetime import datetime, timedelta
+
+        with tempfile.TemporaryDirectory() as tmp:
+            mgr = NeusoftXkSessionManager(Path(tmp))
+            mgr.save_session(
+                1,
+                {
+                    "token": "tok-1",
+                    "username": "u1",
+                    "campus": "1",
+                    "batches": [{"code": "MAJOR", "name": "专业选修课（限选课）选课"}],
+                },
+            )
+            selected_cids: list[str] = []
+            tries = 0
+
+            async def fake_bind(self_c: Any, bid: str) -> str:
+                return "1"
+
+            async def fake_select(self_c: Any, bid: str, tct: str, cid: str, sec: str) -> dict[str, Any]:
+                nonlocal tries
+                tries += 1
+                selected_cids.append(cid)
+                if tries == 1:
+                    return {"ok": False, "code": 500, "msg": "本轮次选课暂未开始"}
+                return {"ok": True, "code": 200, "msg": "选课成功"}
+
+            async def fake_enrolled(self_c: Any, bid: str, **kwargs: Any) -> list[dict[str, Any]]:
+                return []
+
+            far_x = (datetime.now() + timedelta(hours=2)).strftime("%Y-%m-%d %H:%M:%S")
+            past_x = (datetime.now() - timedelta(seconds=5)).strftime("%Y-%m-%d %H:%M:%S")
+            with (
+                patch.object(NeusoftXkClient, "bind_batch", fake_bind),
+                patch.object(NeusoftXkClient, "select_course", fake_select),
+                patch.object(NeusoftXkClient, "fetch_enrolled_in_batch", fake_enrolled),
+            ):
+                mgr.start_task(
+                    1,
+                    {
+                        "mode": "chain",
+                        "chain_strategy": "interleave",
+                        "until_success": True,
+                        "keep_alive": False,
+                        "rate_switch_at": far_x,
+                        "rate_before_seconds": 60,
+                        "rate_after_seconds": 0.25,
+                        "stages": [
+                            {
+                                "batch_id": "MAJOR",
+                                "batch_name": "专业选修课（限选课）选课",
+                                "teaching_class_type": "TJKC",
+                                "mode": "targeted",
+                                "target_count": 0,
+                                "targets": [
+                                    {"clazz_id": "PY001", "secret_val": "s1", "course_no": "C_PY", "course_name": "Python", "class_no": "001"},
+                                ],
+                            },
+                            {
+                                "batch_id": "MAJOR",
+                                "batch_name": "专业选修课（限选课）选课",
+                                "teaching_class_type": "TJKC",
+                                "mode": "targeted",
+                                "target_count": 0,
+                                "targets": [
+                                    {"clazz_id": "PY002", "secret_val": "s2", "course_no": "C_PY", "course_name": "Python", "class_no": "002"},
+                                    {"clazz_id": "PY003", "secret_val": "s3", "course_no": "C_PY", "course_name": "Python", "class_no": "003"},
+                                ],
+                            },
+                        ],
+                    },
+                )
+                # 等待进入 60 秒休眠后，在线热更新 rate_switch_at 到已过期时间，应立刻唤醒并命中 PY001
+                time.sleep(0.35)
+                t0 = time.monotonic()
+                mgr.save_plan(1, {"rate_switch_at": past_x, "rate_before_seconds": 60, "rate_after_seconds": 0.25}, silent=True)
+                for _ in range(100):
+                    st = mgr.status(1)["task"]
+                    if st["status"] not in ("running", "paused"):
+                        break
+                    time.sleep(0.05)
+                elapsed = time.monotonic() - t0
+                st = mgr.status(1)["task"]
+                self.assertEqual(st["status"], "succeeded")
+                # 热更新立刻唤醒，无需等满 60 秒！
+                self.assertLess(elapsed, 4.0)
+                # 自选轮1 命中 PY001 后，自选轮2 的同课号兜底 PY002/PY003 同步剪除，零浪费！
+                self.assertNotIn("PY002", selected_cids)
+                self.assertNotIn("PY003", selected_cids)
+                self.assertTrue(any("已热更新运行参数" in l["text"] for l in st["logs"]))
+
 
 if __name__ == "__main__":
     unittest.main()

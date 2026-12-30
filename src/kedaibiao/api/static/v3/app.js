@@ -1274,7 +1274,7 @@ async function renderPlatformView(root, seq) {
     }
   } else if (currentTab === 'xk' && platName === 'neusoft') {
     try {
-      const mod = await import('./workspaces/neusoft_xk.js?v=20');
+      const mod = await import('./workspaces/neusoft_xk.js?v=21');
       if (seq !== state.seq) { return; }
       await mod.renderNeusoftXkTab(tabHost, { client, isCurrentSeq: () => seq === state.seq });
     } catch (e) {

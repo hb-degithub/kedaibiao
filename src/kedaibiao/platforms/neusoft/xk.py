@@ -720,6 +720,22 @@ class NeusoftXkClient:
         if resp.status == 401 or _looks_like_login_page(resp.text(), resp.url):
             raise NeusoftXkSessionExpired("保活检测到选课会话已失效")
 
+    async def fetch_online_count(self) -> int | None:
+        """轻量查询 `/web/now` 获取教务全校在线人数（0 通常代表教务正在清会话/维护）。"""
+        try:
+            resp = await self._http.request(
+                "POST", f"{self.api}/web/now", headers=self._headers(), timeout=8.0
+            )
+            if resp.status != 200:
+                return None
+            body = json.loads(resp.text())
+            data = body.get("data") if isinstance(body, dict) else None
+            if isinstance(data, dict) and data.get("onlineCount") is not None:
+                return int(data["onlineCount"])
+        except Exception:  # noqa: BLE001
+            return None
+        return None
+
     async def select_course(
         self,
         batch_id: str,
@@ -1040,6 +1056,7 @@ class NeusoftXkSessionManager:
         self._clients: dict[int, NeusoftXkClient] = {}
         self._relogin_events: dict[int, threading.Event] = {}
         self._activity_logs: dict[int, list[dict[str, str]]] = {}
+        self._live_configs: dict[int, dict[str, Any]] = {}
 
     def _record_log(self, owner_id: int, level: str, text: str) -> None:
         with self._lock:
@@ -1070,6 +1087,25 @@ class NeusoftXkSessionManager:
         path = self._plan_path(owner_id)
         path.parent.mkdir(parents=True, exist_ok=True)
         path.write_text(json.dumps(clean, ensure_ascii=False, indent=2), encoding="utf-8")
+        # 若该用户当前有运行中的选课任务，将变频与飞书战报节奏参数写入热更新槽，无需停机重启任务即可生效
+        with self._lock:
+            th = self._threads.get(owner_id)
+            if th is not None and th.is_alive():
+                self._live_configs[owner_id] = {
+                    k: clean[k]
+                    for k in (
+                        "rate_switch_at",
+                        "rate_before_seconds",
+                        "rate_after_seconds",
+                        "feishu_report_enabled",
+                        "feishu_report_at_switch",
+                        "feishu_report_before_minutes",
+                        "feishu_report_after_minutes",
+                        "click_interval_ms",
+                        "poll_interval_ms",
+                    )
+                    if k in clean
+                }
         if not silent:
             stages = clean.get("stages") or []
             targets = clean.get("targets") or []
@@ -1136,7 +1172,12 @@ class NeusoftXkSessionManager:
 
     def login(self, owner_id: int, username: str, password: str, captcha: str, captcha_uuid: str) -> dict[str, Any]:
         client = NeusoftXkClient(HttpClient())
-        res = asyncio.run(client.login(username, password, captcha, captcha_uuid))
+        try:
+            res = asyncio.run(client.login(username, password, captcha, captcha_uuid))
+        except Exception as exc:  # noqa: BLE001
+            log.warning("东软选课登录失败（user=%s）: %s", (username or "").strip(), exc)
+            self._record_log(owner_id, "warn", f"登录选课系统未成功：{exc}")
+            raise
         sess = {
             **res,
             "active_batch_id": "",
@@ -1553,19 +1594,41 @@ class NeusoftXkSessionManager:
         stop_ev: threading.Event,
         reason: str = "选课登录会话已过期",
     ) -> bool:
-        """遇到登录掉线时不丢队列、不直接崩盘：挂起任务并立刻发飞书紧急告警，重登验证码后自动无缝续抢。"""
+        """遇到登录掉线时不丢队列、不直接崩盘：挂起任务并立刻发飞书紧急告警，重登验证码后自动无缝续抢。
+
+        挂起期间每 15 秒轻量监测 `/web/now` 的全校在线人数：若学校刚清零会话（onlineCount=0），
+        一旦检测到 onlineCount 恢复 >0，第一时间推送飞书通知提醒用户立刻重登抢占前排。
+        """
         with self._lock:
             re_ev = self._relogin_events.setdefault(owner_id, threading.Event())
             re_ev.clear()
             state.status = "need_relogin"
-        msg = f"🚨 {reason}！任务已自动挂起并保留全部选课队列，请在控制台重新输入验证码登录，登录后自动无缝续抢！"
+            live_client = self._clients.get(owner_id)
+
+        def _probe_online() -> int | None:
+            if live_client is None:
+                return None
+            try:
+                return asyncio.run(live_client.fetch_online_count())
+            except Exception:  # noqa: BLE001
+                return None
+
+        init_online = _probe_online()
+        saw_zero_online = init_online == 0
+        extra_hint = (
+            "（检测到教务当前全校在线 0 人，可能正在清会话维护，后台将每 15 秒自动监测恢复并第一时间喊你重登！）"
+            if saw_zero_online
+            else ""
+        )
+        msg = f"🚨 {reason}！任务已自动挂起并保留全部选课队列，请在控制台重新输入验证码登录，登录后自动无缝续抢！{extra_hint}"
         self._emit(state, "error", msg)
         self._notify(
             "🚨 东软选课掉线提醒（请立刻重登验证码）",
-            f"原因：{reason}\n\n你的多轮次抢课队列已完整保留并挂起；打开控制台输入验证码重新登录后，系统会自动注入新会话并继续抢课，无需重新挑课！",
+            f"原因：{reason}\n{extra_hint}\n\n你的多轮次抢课队列已完整保留并挂起；打开控制台输入验证码重新登录后，系统会自动注入新会话并继续抢课，无需重新挑课！",
             "red",
         )
         last_alert_at = time.monotonic()
+        last_online_probe_at = time.monotonic()
         alert_count = 1
         while not stop_ev.is_set():
             if re_ev.wait(timeout=0.5):
@@ -1573,13 +1636,31 @@ class NeusoftXkSessionManager:
                     return False
                 self._emit(state, "ok", "✅ 新会话已注入，立即恢复抢课！")
                 return True
+            now_m = time.monotonic()
+            # 每 15 秒轻量监测教务 onlineCount，发现学校从 0 人恢复立刻抢先提醒！
+            if now_m - last_online_probe_at >= 15.0:
+                last_online_probe_at = now_m
+                cur_online = _probe_online()
+                if cur_online == 0:
+                    saw_zero_online = True
+                elif saw_zero_online and cur_online is not None and cur_online > 0:
+                    saw_zero_online = False
+                    last_alert_at = now_m
+                    rec_msg = f"🚨 学校选课系统已恢复登录（全校在线人数从 0 回升至 {cur_online} 人），请立刻输入验证码重登抢占前排！"
+                    self._emit(state, "warn", rec_msg)
+                    self._notify(
+                        "🚨 学校已恢复登录！快去输验证码续抢",
+                        f"{rec_msg}\n\n你的多轮次抢课队列仍完整挂起，登录成功后自动无缝续抢！",
+                        "red",
+                    )
             # 若仍未重登，每 2 分钟重复推送一次飞书告警（最多 10 次），防漏看
-            if alert_count < 10 and (time.monotonic() - last_alert_at) >= 120.0:
+            if alert_count < 10 and (now_m - last_alert_at) >= 120.0:
                 alert_count += 1
-                last_alert_at = time.monotonic()
+                last_alert_at = now_m
+                wait_note = "（教务当前仍显示 0 人在线，正持续监测恢复）" if saw_zero_online else ""
                 self._notify(
                     f"🚨 东软选课仍在等待重登（第 {alert_count} 次提醒）",
-                    f"选课队列仍挂起等待新验证码会话（{reason}）。请尽快打开控制台输入验证码重登，系统会自动无缝续抢！",
+                    f"选课队列仍挂起等待新验证码会话（{reason}）{wait_note}。请尽快打开控制台输入验证码重登，系统会自动无缝续抢！",
                     "red",
                 )
         return False
@@ -1661,6 +1742,74 @@ class NeusoftXkSessionManager:
         keyword = str(payload.get("keyword") or "").strip().lower()
         last_hb = time.monotonic()
         last_session_touch = time.monotonic()
+        with self._lock:
+            self._live_configs.pop(owner_id, None)
+
+        def apply_live_config() -> bool:
+            """运行中检测到用户保存了新的变频/飞书战报参数时热生效，无需停止重启任务。"""
+            nonlocal rate_switch_dt, rate_before_sec, rate_after_sec, rate_phase
+            nonlocal click_interval, poll_interval
+            with self._lock:
+                upd = self._live_configs.pop(owner_id, None)
+            if not upd:
+                return False
+            changed: list[str] = []
+            if "rate_switch_at" in upd:
+                try:
+                    new_dt = _parse_scheduled_start(str(upd.get("rate_switch_at") or ""))
+                except NeusoftXkError:
+                    new_dt = rate_switch_dt
+                if new_dt != rate_switch_dt:
+                    rate_switch_dt = new_dt
+                    rate_phase = ""
+                    reporter.rate_switch_dt = new_dt
+                    reporter._switch_pushed = bool(new_dt is not None and datetime.now() >= new_dt)
+                    payload["rate_switch_at"] = str(upd.get("rate_switch_at") or "")
+                    changed.append(f"时间点 X={new_dt.strftime('%Y-%m-%d %H:%M:%S') if new_dt else '不限'}")
+            if "rate_before_seconds" in upd:
+                nv = max(0.3, float(upd.get("rate_before_seconds") or 30.0))
+                if nv != rate_before_sec:
+                    rate_before_sec = nv
+                    changed.append(f"X前={nv:g}s")
+            if "rate_after_seconds" in upd:
+                nv = max(0.25, float(upd.get("rate_after_seconds") or 1.0))
+                if nv != rate_after_sec:
+                    rate_after_sec = nv
+                    changed.append(f"X后={nv:g}s")
+            if "feishu_report_enabled" in upd:
+                nv_b = bool(upd.get("feishu_report_enabled"))
+                if nv_b != reporter.enabled:
+                    reporter.enabled = nv_b
+                    changed.append(f"飞书战报={'开' if nv_b else '关'}")
+            if "feishu_report_at_switch" in upd:
+                nv_s = bool(upd.get("feishu_report_at_switch"))
+                if nv_s != reporter.push_at_switch:
+                    reporter.push_at_switch = nv_s
+                    changed.append(f"X点总结={'开' if nv_s else '关'}")
+            if "feishu_report_before_minutes" in upd and upd.get("feishu_report_before_minutes") not in (None, ""):
+                nv_m = max(0.0, float(upd.get("feishu_report_before_minutes")) * 60.0)
+                if nv_m != reporter.before_sec:
+                    reporter.before_sec = nv_m
+                    changed.append(f"X前战报={nv_m/60:g}分钟")
+            if "feishu_report_after_minutes" in upd and upd.get("feishu_report_after_minutes") not in (None, ""):
+                nv_m = max(0.0, float(upd.get("feishu_report_after_minutes")) * 60.0)
+                if nv_m != reporter.after_sec:
+                    reporter.after_sec = nv_m
+                    changed.append(f"X后战报={nv_m/60:g}分钟")
+            if "click_interval_ms" in upd and upd.get("click_interval_ms") not in (None, ""):
+                nv_c = max(0.25, float(upd.get("click_interval_ms")) / 1000.0)
+                if nv_c != click_interval:
+                    click_interval = nv_c
+                    changed.append(f"单课间隔={int(nv_c*1000)}ms")
+            if "poll_interval_ms" in upd and upd.get("poll_interval_ms") not in (None, ""):
+                nv_p = max(1.5, float(upd.get("poll_interval_ms")) / 1000.0)
+                if nv_p != poll_interval:
+                    poll_interval = nv_p
+                    changed.append(f"守候间隔={int(nv_p*1000)}ms")
+            if changed:
+                self._emit(state, "info", f"⚙️ 已热更新运行参数（无需重启任务）：{'，'.join(changed)}")
+                return True
+            return False
 
         def current_phase_desc(phase: str | None = None) -> str:
             if rate_switch_dt is None:
@@ -1677,6 +1826,7 @@ class NeusoftXkSessionManager:
             绝不按 X 前慢速间隔空睡耽误抢课！
             """
             nonlocal rate_phase
+            apply_live_config()
             if rate_switch_dt is None:
                 reporter.maybe_push_periodic(phase="after", phase_desc=current_phase_desc("after"))
                 return max(3.0, default_sec) if not_open else default_sec
@@ -1711,9 +1861,12 @@ class NeusoftXkSessionManager:
             last_session_touch = time.monotonic()
 
         def sleep_with_heartbeat(seconds: float, active_bid: str = "") -> bool:
-            """等待指定秒数，长间隔期间仍定时保活并检查定时战报推送，返回 True 表示收到停止信号。"""
+            """等待指定秒数，长间隔期间仍定时保活、响应参数热更新并检查定时战报推送，返回 True 表示收到停止信号。"""
             deadline = time.monotonic() + max(0.05, seconds)
             while not stop_ev.is_set():
+                if apply_live_config():
+                    # 参数热更新时立即唤醒重算间隔（比如刚把 X 调早/调晚立刻生效）
+                    return False
                 remain = deadline - time.monotonic()
                 if remain <= 0:
                     return False
@@ -1721,7 +1874,7 @@ class NeusoftXkSessionManager:
                     return True
                 cur_phase = "before" if (rate_switch_dt is not None and datetime.now() < rate_switch_dt) else "after"
                 reporter.maybe_push_periodic(phase=cur_phase, phase_desc=current_phase_desc(cur_phase))
-                if self._wait_or_pause(min(5.0, remain), stop_ev, pause_ev):
+                if self._wait_or_pause(min(2.0, remain), stop_ev, pause_ev):
                     return True
             return True
 
@@ -2510,15 +2663,24 @@ class NeusoftXkSessionManager:
                                 f"轮次：**{bname}**（{slot_label}）\n课程：**{ctag}**\n结果：{res['msg']}",
                                 "green",
                             )
-                            # 移出已选教学班，并同步剪除同课程号(course_no)其余平行教学班，第一时间切往下一门课/下一自选轮
+                            # 移出已选教学班，并跨全部自选轮同步剪除同课程号(course_no)其余平行/兜底教学班，防止重复白撞
                             if cno_key:
                                 pruned_course_nos.add(cno_key)
-                                e["pre_targets"] = [
-                                    t
-                                    for t in e["pre_targets"]
-                                    if t.get("clazz_id") != item.get("clazz_id")
-                                    and str(t.get("course_no") or "").strip() != cno_key
-                                ]
+                                for ent in entries:
+                                    before_len = len(ent["pre_targets"])
+                                    ent["pre_targets"] = [
+                                        t
+                                        for t in ent["pre_targets"]
+                                        if t.get("clazz_id") != item.get("clazz_id")
+                                        and str(t.get("course_no") or "").strip() != cno_key
+                                    ]
+                                    if ent is not e and before_len > 0 and not ent["pre_targets"] and not ent["kw_list"] and not ent["done"]:
+                                        ent["done"] = True
+                                        self._emit(
+                                            state,
+                                            "ok",
+                                            f"  🎯 自选轮{ent['idx']} [{ent['bname']}] 兜底目标已在其他自选轮全部命中，自动收尾！",
+                                        )
                             else:
                                 e["pre_targets"] = [t for t in e["pre_targets"] if t.get("clazz_id") != item.get("clazz_id")]
                             e["kw_list"] = [k for k in e["kw_list"] if k not in cname.lower()]
@@ -2536,12 +2698,21 @@ class NeusoftXkSessionManager:
                             self._emit(state, "info", f"  {slot_label} [{bname}] 《{ctag}》已选/同门课已有（{res['msg']}），移出队列")
                             if cno_key:
                                 pruned_course_nos.add(cno_key)
-                                e["pre_targets"] = [
-                                    t
-                                    for t in e["pre_targets"]
-                                    if t.get("clazz_id") != item.get("clazz_id")
-                                    and str(t.get("course_no") or "").strip() != cno_key
-                                ]
+                                for ent in entries:
+                                    before_len = len(ent["pre_targets"])
+                                    ent["pre_targets"] = [
+                                        t
+                                        for t in ent["pre_targets"]
+                                        if t.get("clazz_id") != item.get("clazz_id")
+                                        and str(t.get("course_no") or "").strip() != cno_key
+                                    ]
+                                    if ent is not e and before_len > 0 and not ent["pre_targets"] and not ent["kw_list"] and not ent["done"]:
+                                        ent["done"] = True
+                                        self._emit(
+                                            state,
+                                            "ok",
+                                            f"  🎯 自选轮{ent['idx']} [{ent['bname']}] 目标均已在课表，自动完成！",
+                                        )
                             else:
                                 e["pre_targets"] = [t for t in e["pre_targets"] if t.get("clazz_id") != item.get("clazz_id")]
                             if not e["pre_targets"] and not e["kw_list"]:
